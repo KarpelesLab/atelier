@@ -135,6 +135,67 @@ When `--local` (or `/local`) starts its server during a session, the
 oxinfer tools that a server found at startup would have brought are added
 then.
 
+## Images and vision
+
+| Tool | What it does | Writes |
+|------|--------------|--------|
+| `image_generate` | a prompt to PNG images (`size`, `n`, `seed`, `steps`, `guidance`, `negative_prompt`) | the PNGs (default `images/<words of the prompt>.png`, numbered past existing files) |
+| `image_edit` | images of the project and a prompt (with a `mask`, a `strength`) to a PNG | `<name>-edited.png` beside the first image |
+| `ocr` | the text of an image: plain, Markdown or JSON (lines, boxes, confidences) | nothing |
+| `depth` | metric depth of an image (a color map, and the focal length, fields of view and depth range), or of a video (its depth preview) | `<name>-depth.png` / `.mp4` beside the input |
+
+Their parameters are in [Built-in tools](tools.md#oxinfer-images-and-vision).
+
+```toml
+[oxinfer]
+image = "kromoss-dmd2"               # a model id, repository or catalog preset
+ocr = "llamaindex/OCRia-nano-1"
+depth = "apple/DepthPro2-S"
+```
+
+**What the agent sees.** A picture a tool made comes back twice: its path
+and size, and the image itself, so a model that takes images looks at what
+it made (as `read` shows one, up to 3.75 MB: a 1024x1024 PNG fits). A model
+that does not take images gets the path.
+
+**Images.** `POST /v1/images/generations` (JSON) and `/v1/images/edits`
+(multipart: `image`, or `image[]` for several, and `mask`), answered as
+`b64_json`. Generation is slow next to the other tools — loading an image
+model takes tens of seconds to minutes, and a step of a large one can take
+seconds (13 s at 512x512 for Kromoss on the machine below) — so a call
+waits up to an hour (three when the model is
+downloaded first). The server's per-step progress (`stream: true`) is not
+used: a tool call has no way to show it yet. Catalog presets (`kromoss-dmd2`,
+a LoRA over `lodestones/Kromoss`) are named like models; the approval prompt
+counts a preset's own files and its base when that is not cached.
+
+**OCR.** `POST /v1/ocr` with the image as `file`; `format` is its
+`response_format`. `markdown` needs the model loaded with its layout network
+(`layoutnet=1`), and the server says so otherwise. PDFs are not rendered:
+`read` gives a PDF's text, and a scanned page is an image to OCR.
+
+**Depth.** `POST /v1/images/depth` with `response_format: json`: the color
+map (`png`) is written, and the figures said (`focal length 273 px
+(estimated), field of view 92.8° x 18.7°, depth 1.66 m to 1.73 m (5th to
+95th percentile)`). A video goes to `/v1/videos/depth` as `mp4`, the color
+preview of every frame.
+
+**Models a request cannot fetch.** oxinfer fetches most models on their
+first request, but some only once it lists them (OCRia-nano's ONNX files:
+"is not listed, and cannot be fetched"). With an admin key, such a call —
+approved for its download — has the server list the model
+(`POST /api/web/models/load`) and asks again.
+
+Tried against oxinfer 0.0.27 and 0.0.28 on a CUDA machine, 2026-12-01:
+`lodestones/Kromoss` drew a 512x512 lighthouse in 8 steps in 114-129 s
+(about 13 s a step there), OCRia-nano-1 read a two-line invoice back word
+for word, and DepthPro2-S mapped it in 0.4 s once loaded; `atelier -p` with
+`Qwen/Qwen3-8B-GGUF:Q4_K_M` asked for a sailboat and got `boat.png` in
+134 s. Asked to name models the server did not have, it was refused each
+download with the prompt saying so. `image_edit` has met only a fake server
+in the test suite (the server's one image model, Kromoss, draws from text
+only).
+
 ## Audio, video and embeddings
 
 | Tool | What it does | Writes |

@@ -22,7 +22,7 @@ use super::{
 
 /// Largest image returned inline (the model API's per-image limit, with
 /// headroom for base64's growth).
-const MAX_IMAGE_BYTES: u64 = 3_750_000;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 3_750_000;
 
 pub struct ReadTool;
 

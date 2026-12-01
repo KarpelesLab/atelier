@@ -36,6 +36,7 @@ the model verbatim as the tool result.
 | `peer_ask`  | **required** | no (sets another instance's agent to work) |
 | `peer_answer` | auto (answers a question already admitted) | n/a |
 | `peer_lock` | auto (a notice to your own instances) | n/a |
+| `image_generate`, `image_edit`, `ocr`, `depth` | auto; **required** when the model would be downloaded ([oxinfer](oxinfer.md#images-and-vision)) | yes (the images read and written) |
 | `speech`, `transcribe`, `isolate_voice`, `video_generate`, `semantic_search` | auto; **required** when the model would be downloaded ([oxinfer](oxinfer.md)) | yes (the files read and written; the oxinfer server is a provider) |
 | `video_job` | auto (acts on jobs `video_generate` started) | yes |
 
@@ -1024,6 +1025,67 @@ result.
 | `action` | string | yes      | `acquire`, `release` or `list` |
 | `path`   | string | for `acquire` | A file or directory, relative to the project root or absolute. With `release`, omitted means every lock this instance holds |
 | `note`   | string | no       | With `acquire`: what is being done there |
+
+## oxinfer: images and vision
+
+Offered with the audio tools below when an [oxinfer](oxinfer.md) server is
+among the providers at startup (`src/oxinfer/image.rs`). Each runs on the
+model the call names in `model`, else `[oxinfer]`'s for its kind (`image`,
+`ocr`, `depth`), else one the server has; each runs without asking unless
+that model would be downloaded. Paths are confined to the project. A
+picture a tool made comes back as an image as well as a path, so a model
+that sees images sees it (up to the 3.75 MB `read` shows).
+
+### `image_generate`
+
+| Param             | Type    | Required | Meaning |
+|-------------------|---------|----------|---------|
+| `prompt`          | string  | yes      | What to draw |
+| `path`            | string  | no       | The PNG to write (default `images/<words of the prompt>.png`, numbered past an existing one); several images are numbered `-1`, `-2`, … |
+| `size`            | string  | no       | `WIDTHxHEIGHT` (default: the model's) |
+| `n`               | integer | no       | How many (1-8, default 1) |
+| `seed`, `steps`, `guidance` | number | no | Sampling (defaults: the model's) |
+| `negative_prompt` | string  | no       | What to keep out |
+| `model`           | string  | no       | An image model or catalog preset (`kromoss-dmd2`) |
+
+Returns `generated 1 image with lodestones/Kromoss in 113.6 s:` and a line
+per file (`- images/a-lighthouse-at-dusk.png (512x512, 787 kB)`), with the
+images.
+
+### `image_edit`
+
+| Param      | Type            | Required | Meaning |
+|------------|-----------------|----------|---------|
+| `image`    | string or array | yes      | The image to edit, or several for models that combine them |
+| `prompt`   | string          | yes      | The edit |
+| `path`     | string          | no       | Where to write (default `<image>-edited.png` beside the first) |
+| `mask`     | string          | no       | Inpainting: white where to repaint |
+| `strength` | number          | no       | Image to image: how far to stray (0-1) |
+| `size`, `n`, `seed`, `steps`, `guidance`, `negative_prompt`, `model` | | no | As `image_generate` |
+
+### `ocr`
+
+| Param    | Type   | Required | Meaning |
+|----------|--------|----------|---------|
+| `path`   | string | yes      | An image (PNG, JPEG, WebP, GIF, BMP) |
+| `format` | string | no       | `text` (default), `markdown` (needs the model loaded with `layoutnet=1`), `json` (lines with boxes and confidences) |
+| `model`  | string | no       | An OCR model |
+
+Returns the text (cut at 100 000 bytes). Writes nothing.
+
+### `depth`
+
+| Param      | Type   | Required | Meaning |
+|------------|--------|----------|---------|
+| `path`     | string | yes      | An image, or a video (MP4, MOV, MKV, WebM, AVI) |
+| `out`      | string | no       | Where to write (default `<name>-depth.png`, a video's `<name>-depth.mp4`, beside the input) |
+| `focal_px` | number | no       | The focal length in pixels, when known |
+| `model`    | string | no       | A depth model |
+
+An image returns `depth of room.jpg with apple/DepthPro2-S in 0.4 s: focal
+length 273 px (estimated), field of view 92.8° x 18.7°, depth 1.66 m to
+1.73 m (5th to 95th percentile)` and the color map (near is warm, far is
+cool).
 
 ## oxinfer: audio, video and embeddings
 

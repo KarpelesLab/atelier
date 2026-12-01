@@ -37,6 +37,7 @@ pub mod call;
 pub mod cluster;
 pub mod command;
 pub mod embed;
+pub mod image;
 pub mod progress;
 pub mod running;
 pub mod tools;

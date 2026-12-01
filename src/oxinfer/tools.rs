@@ -17,6 +17,7 @@ use crate::tools::ToolRegistry;
 
 /// Add the oxinfer tools to `reg`.
 pub fn register(reg: &mut ToolRegistry) {
+    super::image::register(reg);
     reg.register(Box::new(super::audio::SpeechTool));
     reg.register(Box::new(super::audio::TranscribeTool));
     reg.register(Box::new(super::audio::IsolateVoiceTool));

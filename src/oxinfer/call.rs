@@ -84,12 +84,16 @@ pub fn needs_download(tool: &str, kind: Kind, root: &Path, args: &Value) -> bool
     if target.present || !target.server.admin() {
         return false;
     }
+    let size = download_size(&target.server, &target.model);
+    // A catalog preset whose files are all cached: nothing to fetch.
+    if size.is_some_and(|gb| gb <= 0.0) {
+        return false;
+    }
     let note = format!(
         "{} is not on {} yet: this downloads it{}",
         target.model,
         target.server.label(),
-        download_size(&target.server, &target.model)
-            .map(|gb| format!(" ({gb:.1} GB)"))
+        size.map(|gb| format!(" ({gb:.1} GB)"))
             .unwrap_or_else(|| " (a size the catalog does not know)".to_string())
     );
     let mut notes = lock_notes();
@@ -162,7 +166,25 @@ fn catalog_size(catalog: &Value, model: &str) -> Option<f64> {
             .find(|m| m["model"] == id)
             .and_then(|m| m["download_gb"].as_f64())
     };
-    gb(model).or_else(|| gb(model.split_once(':')?.0))
+    gb(model)
+        .or_else(|| gb(model.split_once(':')?.0))
+        .or_else(|| preset_size(catalog, model, &gb))
+}
+
+/// A catalog preset's download (`kromoss-dmd2`: a LoRA over a base model):
+/// its own files, and its base unless that is cached. The server cannot
+/// tell whether the preset's own files are cached already, so they count.
+fn preset_size(catalog: &Value, id: &str, gb: &dyn Fn(&str) -> Option<f64>) -> Option<f64> {
+    let preset = catalog["presets"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == id)?;
+    let extra = preset["extra_download_gb"].as_f64().unwrap_or(0.0);
+    let base = match preset["base_cached"] == true {
+        true => 0.0,
+        false => gb(preset["base"].as_str()?)?,
+    };
+    Some(extra + base)
 }
 
 /// A file of the project to send: its path, bytes and content type.
@@ -451,6 +473,18 @@ pub mod tests {
             Some(2.5)
         );
         assert_eq!(catalog_size(&catalog, "nobody/knows"), None);
+        // Presets: their own files, and their base when it is not cached.
+        let catalog = json!({
+            "models": [{"model": "big/base", "download_gb": 12.0}],
+            "presets": [
+                {"id": "turbo", "base": "big/base", "extra_download_gb": 1.2, "base_cached": true},
+                {"id": "fresh", "base": "big/base", "extra_download_gb": 0.5, "base_cached": false},
+                {"id": "plain", "base": "big/base", "extra_download_gb": 0.0, "base_cached": true},
+            ]
+        });
+        assert_eq!(catalog_size(&catalog, "turbo"), Some(1.2));
+        assert_eq!(catalog_size(&catalog, "fresh"), Some(12.5));
+        assert_eq!(catalog_size(&catalog, "plain"), Some(0.0));
     }
 
     #[test]

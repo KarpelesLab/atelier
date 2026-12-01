@@ -45,6 +45,7 @@ mod multiedit;
 mod notebook;
 mod pty;
 mod read;
+pub(crate) use read::MAX_IMAGE_BYTES;
 mod skill;
 pub mod spill;
 mod symbols;
