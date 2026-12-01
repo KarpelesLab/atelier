@@ -35,6 +35,7 @@ use crate::settings::OxinferSettings;
 pub mod audio;
 pub mod call;
 pub mod tools;
+pub mod video;
 
 /// How long [`detect`] waits for a connection, and for the answer: short,
 /// as startup waits on it (see [`spawn_detect`]). A server on this machine
