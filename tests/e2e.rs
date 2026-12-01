@@ -86,10 +86,15 @@ impl Mock {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let n = counter.fetch_add(1, Ordering::SeqCst);
                         // Ignore per-connection errors: a flaky/aborted
                         // connection must never bring the server down.
-                        let _ = handle_conn(stream, n, &responder, &bodies_thread, &heads_thread);
+                        let _ = handle_conn(
+                            stream,
+                            &counter,
+                            &responder,
+                            &bodies_thread,
+                            &heads_thread,
+                        );
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -140,9 +145,19 @@ impl Drop for Mock {
 
 /// Read one HTTP request off `stream` (headers, then the `Content-Length`
 /// body) and write the scripted response for request index `n`.
+/// atelier's startup asks every provider whether it is an oxinfer server;
+/// a mock is not one, and the question is not one of its scripted turns.
+fn is_oxinfer_probe(head: &str) -> bool {
+    head.starts_with("get ")
+        && head
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("/api/web/info"))
+}
+
 fn handle_conn(
     stream: TcpStream,
-    n: usize,
+    counter: &AtomicUsize,
     responder: &AnyResponder,
     bodies: &Mutex<Vec<String>>,
     heads: &Mutex<Vec<String>>,
@@ -172,14 +187,18 @@ fn handle_conn(
         head.push_str(&lower);
         head.push('\n');
     }
-    heads.lock().unwrap().push(head);
-
     // Drain the body so the client's write completes before we reply, and
     // keep it for tests that assert on what was sent.
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
+    if is_oxinfer_probe(&head) {
+        writer.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")?;
+        return Ok(());
+    }
+    heads.lock().unwrap().push(head);
     let body = String::from_utf8_lossy(&body).into_owned();
     bodies.lock().unwrap().push(body.clone());
+    let n = counter.fetch_add(1, Ordering::SeqCst);
 
     let response = responder(n, &body);
     writer.write_all(&response)?;

@@ -60,8 +60,7 @@ impl Mock {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let n = counter.fetch_add(1, Ordering::SeqCst);
-                        let _ = handle_conn(stream, n, &script, &bodies_thread);
+                        let _ = handle_conn(stream, &counter, &script, &bodies_thread);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -96,9 +95,15 @@ impl Drop for Mock {
     }
 }
 
+/// atelier's startup asks every provider whether it is an oxinfer server;
+/// a mock is not one, and the question is not one of its scripted turns.
+fn is_oxinfer_probe(request_line: &str) -> bool {
+    request_line.starts_with("GET ") && request_line.contains("/api/web/info")
+}
+
 fn handle_conn(
     stream: TcpStream,
-    n: usize,
+    counter: &AtomicUsize,
     script: &impl Fn(usize, &str) -> Vec<u8>,
     bodies: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -108,10 +113,14 @@ fn handle_conn(
     let mut reader = BufReader::new(stream);
     let mut content_length = 0usize;
     let mut line = String::new();
+    let mut request_line = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
             break;
+        }
+        if request_line.is_empty() {
+            request_line = line.clone();
         }
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
@@ -119,8 +128,13 @@ fn handle_conn(
     }
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
+    if is_oxinfer_probe(&request_line) {
+        writer.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")?;
+        return Ok(());
+    }
     let body = String::from_utf8_lossy(&body).into_owned();
     bodies.lock().unwrap().push(body.clone());
+    let n = counter.fetch_add(1, Ordering::SeqCst);
     writer.write_all(&script(n, &body))?;
     writer.flush()?;
     let _ = writer.shutdown(Shutdown::Write);

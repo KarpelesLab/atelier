@@ -375,7 +375,11 @@ fn model_answering(reply: String) -> (String, std::sync::Arc<std::sync::atomic::
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut length = 0;
             let mut line = String::new();
+            let mut first = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line.trim() != "" {
+                if first.is_empty() {
+                    first = line.clone();
+                }
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = v.trim().parse().unwrap_or(0);
                 }
@@ -383,6 +387,14 @@ fn model_answering(reply: String) -> (String, std::sync::Arc<std::sync::atomic::
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
+            // atelier asks whether this is an oxinfer server: it is not.
+            if first.starts_with("GET ") && first.contains("/api/web/info") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                );
+                continue;
+            }
             count.fetch_add(1, Ordering::SeqCst);
             let chunk = json!({"choices": [{"index": 0, "delta": {"content": reply}}]});
             let _ = write!(
