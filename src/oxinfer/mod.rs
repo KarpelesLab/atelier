@@ -437,7 +437,15 @@ fn send(
     let mut req = rsurl::Request::new(method, url)
         .context("building request")?
         .connect_timeout(connect)
-        .max_time(total);
+        .max_time(total)
+        // A server loading a model, or generating an image, says nothing
+        // for minutes: the whole request's limit is the only one (rsurl
+        // would otherwise give up after a minute without a byte).
+        .read_timeout(Some(total))
+        // rsurl 0.1.22 sets a socket's read timeout when it connects and
+        // not when a later request reuses it from its pool: a request may
+        // only reuse the connections made with its own timeout.
+        .partition(&format!("atelier-oxinfer-{}", total.as_millis()));
     for (name, value) in &provider.headers {
         req = req.header(name, value);
     }
