@@ -299,6 +299,9 @@ pub fn processes() -> Vec<Process> {
 
 /// How long a port gets to answer as oxinfer.
 const PROBE: Duration = Duration::from_secs(2);
+/// The probes' own connection pool: rsurl keeps a socket's read timeout
+/// when it reuses it, and no longer request may get one of these.
+const PROBE_POOL: &str = "atelier-oxinfer-probe";
 
 /// `GET http://addr/api/web/info`, when it answers as oxinfer.
 fn probe(root: &str) -> Option<Value> {
@@ -307,6 +310,7 @@ fn probe(root: &str) -> Option<Value> {
         .connect_timeout(PROBE)
         .read_timeout(Some(PROBE))
         .max_time(PROBE)
+        .partition(PROBE_POOL)
         .send()
         .ok()?;
     let info: Value = serde_json::from_slice(&resp.body).ok()?;
@@ -390,7 +394,11 @@ fn admits(root: &str, key: Option<&str>) -> bool {
     let Ok(mut req) = rsurl::Request::new("GET", &format!("{root}/v1/keys")) else {
         return false;
     };
-    req = req.connect_timeout(PROBE).max_time(PROBE);
+    req = req
+        .connect_timeout(PROBE)
+        .read_timeout(Some(PROBE))
+        .max_time(PROBE)
+        .partition(PROBE_POOL);
     if let Some(key) = key {
         req = req.header("authorization", &format!("Bearer {key}"));
     }
