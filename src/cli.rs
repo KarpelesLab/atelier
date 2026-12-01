@@ -36,6 +36,7 @@ usage: atelier [--claude | --local] [--continue] [--mode MODE]
        atelier acp [--claude] [--mode MODE] [--max-turns N]
        atelier update | coordinator [status|stop]
        atelier local [status|download|update|stop]
+       atelier oxinfer [status|models [KIND]|catalog [KIND]|requests] [--json]
        atelier permissions check [--mode MODE] -- <command...>
        atelier permissions reviewer-policy
        atelier stats [--days N] [--project] [--json]

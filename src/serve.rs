@@ -1126,6 +1126,11 @@ impl Ui for ServeUi<'_> {
         self.emit("activity", events::text(text));
     }
 
+    /// Every one, as data: the client decides what to show.
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, _milestone: bool) {
+        self.emit("progress", progress.to_json());
+    }
+
     fn notice(&mut self, text: &str) {
         self.emit("notice", events::text(text));
     }

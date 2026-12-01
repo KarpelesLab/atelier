@@ -676,6 +676,7 @@ mod tests {
                 .handle_event(&ev, &mut |e| match e {
                     StreamEvent::Reasoning(r) => reasoning.push_str(r),
                     StreamEvent::Content(c) => content.push_str(c),
+                    StreamEvent::Progress(_) => {}
                 })
                 .expect("no error event");
         }

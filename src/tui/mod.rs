@@ -552,6 +552,10 @@ enum UiEvent {
     Info(String),
     /// A subagent's progress line.
     Activity(String),
+    /// What the model's server is doing before the answer starts (see
+    /// [`agent::Ui::progress`]): shown in the status strip until the next
+    /// event.
+    Progress(String),
     Notice(String),
     /// A note from the parallel reviewer ("subconscious").
     Subconscious(String),
@@ -641,6 +645,7 @@ fn run_turn(
     });
 
     r.working = None;
+    r.progress = None;
     r.approval_pending = false;
     r.question = None;
     // A worker that died mid-command leaves the keyboard here.
@@ -821,7 +826,12 @@ fn approval_key(k: Key) -> Option<agent::Approval> {
 /// dimmed, the answer is normal, tool activity is annotated — mirroring
 /// [`crate::agent::StdoutUi`].
 fn apply_event(r: &mut Renderer, ev: UiEvent) {
+    // Progress stands until anything else happens.
+    if !matches!(ev, UiEvent::Progress(_)) {
+        r.progress = None;
+    }
     match ev {
+        UiEvent::Progress(t) => r.progress = Some(t),
         UiEvent::Reasoning(t) => r.emit(&t, true),
         UiEvent::Content(t) => r.emit(&t, false),
         UiEvent::ToolStart { name, arguments } => {
@@ -930,6 +940,12 @@ impl Ui for ChanUi {
     fn activity(&mut self, text: &str) {
         remote::event("activity", || events::text(text));
         self.send(UiEvent::Activity(text.to_string()));
+    }
+    /// In the status strip, every one of them; the remotes get them all
+    /// too, as data.
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, _milestone: bool) {
+        remote::event("progress", || progress.to_json());
+        self.send(UiEvent::Progress(progress.text()));
     }
     /// Put to this terminal and to every remote; whoever answers first has
     /// answered, and the others are told.
@@ -1102,6 +1118,10 @@ struct Renderer {
     /// When the running turn started; `None` while idle. Drives the spinner
     /// and elapsed counter in the status strip.
     working: Option<Instant>,
+    /// What the model's server said it is doing, until the answer starts
+    /// (see [`UiEvent::Progress`]): in the status strip in place of
+    /// "working".
+    progress: Option<String>,
     /// The worker is blocked on an approval prompt: keys answer it instead of
     /// editing the line.
     approval_pending: bool,
@@ -1135,6 +1155,7 @@ impl Renderer {
             pending_dim: false,
             live_height: 0,
             working: None,
+            progress: None,
             approval_pending: false,
             question: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -1358,8 +1379,9 @@ impl Renderer {
         } else if let Some(t0) = self.working {
             let elapsed = t0.elapsed();
             parts.push(format!(
-                "{} working {}s",
+                "{} {} {}s",
                 spinner_frame(elapsed),
+                self.progress.as_deref().unwrap_or("working"),
                 elapsed.as_secs()
             ));
         }
@@ -1762,6 +1784,15 @@ mod tests {
         assert!(line.contains("working"), "{line}");
         assert!(line.contains("1 queued"), "{line}");
         assert!(line.ends_with(" m · d"), "{line}");
+        // The server's progress stands in for "working" until the answer.
+        apply_event(&mut r, UiEvent::Progress("loading qwen".into()));
+        assert!(
+            r.status_line().contains(" loading qwen 0s"),
+            "{}",
+            r.status_line()
+        );
+        apply_event(&mut r, UiEvent::Content("Hi".into()));
+        assert!(r.status_line().contains("working"), "{}", r.status_line());
         assert_eq!(r.pop_queued().as_deref(), Some("later"));
         assert_eq!(r.pop_queued(), None);
         assert_eq!(r.clear_queue(), 0);

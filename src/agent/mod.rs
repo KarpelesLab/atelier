@@ -129,6 +129,19 @@ pub trait Ui {
     fn activity(&mut self, text: &str) {
         self.info(text);
     }
+    /// What the model's server is doing before the first token of its
+    /// answer — an oxinfer server downloading or loading the model, waiting
+    /// for it, reading the prompt (see [`crate::oxinfer::progress`]) — as
+    /// it goes, about once a second. `milestone`: one worth a line of its
+    /// own where lines stay (a new stage, a quarter more of it, or a while
+    /// since the last). The default shows only those, as
+    /// [`activity`](Ui::activity); an interface with a status line shows
+    /// each in place, until the answer starts.
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, milestone: bool) {
+        if milestone {
+            self.activity(&progress.text());
+        }
+    }
     /// Ask the user to approve a side-effecting tool call before it runs.
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval;
     /// Whether nobody is there to answer an approval prompt. Asked before
@@ -300,6 +313,14 @@ const HELP: &[(&str, &str)] = &[
     (
         "/local",
         "run a model on this machine (oxinfer): no key, no\nsubscription; downloads what it needs, after asking",
+    ),
+    (
+        "/oxinfer [status|models|catalog]",
+        "the oxinfer server among the providers: its cluster,\nits models, the catalog (/oxinfer requests: in flight)",
+    ),
+    (
+        "/oxinfer load|unload|download|cancel",
+        "manage its models (an admin key; a download of a\ngigabyte or more asks first)",
     ),
     ("/tools", "list available tools"),
     (
@@ -599,6 +620,7 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             )),
             Err(e) => ui.info(&format!("error: {e:#}")),
         },
+        "/oxinfer" => crate::oxinfer::command::run(&session.layered().oxinfer, &args, ui),
         "/logout" => {
             let _ = auth::logout();
             session.logout_chatgpt();
@@ -1352,6 +1374,23 @@ impl Session {
             provider::Provider::local(server.base_url.clone(), server.key.clone()),
             &server.id,
         );
+        // The local server is oxinfer: known as one, chat requests to it
+        // ask for its progress (see `oxinfer::progress`). And oxinfer's
+        // tools come with an oxinfer server: one found among the providers
+        // at startup brought them; this one brings them now if none did.
+        let local = self
+            .cfg
+            .providers()
+            .iter()
+            .find(|p| p.name == provider::LOCAL_PROVIDER);
+        if let Some(local) = local {
+            crate::oxinfer::detect(local);
+        }
+        if crate::oxinfer::server(&self.layered().oxinfer).is_ok() {
+            let mut extra = ToolRegistry::new();
+            crate::oxinfer::tools::register(&mut extra);
+            self.tools.absorb(extra);
+        }
         // The main model is the local one now, not the ChatGPT plan's.
         self.chatgpt = None;
         self.local = Some(server);
@@ -2133,10 +2172,12 @@ impl Session {
 
             let (messages, specs) = self.next_request(wrapping_up);
             // Stream into the UI, stopping early if the user asks (Ctrl-C).
+            let mut milestones = crate::oxinfer::progress::Milestones::new();
             let mut on_event = |ev: StreamEvent| {
                 match ev {
                     StreamEvent::Reasoning(t) => ui.reasoning(t),
                     StreamEvent::Content(t) => ui.content(t),
+                    StreamEvent::Progress(p) => ui.progress(p, milestones.milestone(p)),
                 }
                 if ui.interrupted() {
                     ControlFlow::Break(())
@@ -3097,6 +3138,9 @@ impl Ui for PeerUi<'_> {
     }
     fn activity(&mut self, text: &str) {
         self.inner.activity(text);
+    }
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, milestone: bool) {
+        self.inner.progress(progress, milestone);
     }
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
         self.inner.ask_approval(tool, arguments)

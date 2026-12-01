@@ -34,7 +34,10 @@ use crate::settings::OxinferSettings;
 
 pub mod audio;
 pub mod call;
+pub mod cluster;
+pub mod command;
 pub mod embed;
+pub mod progress;
 pub mod tools;
 pub mod video;
 
@@ -177,6 +180,23 @@ fn ask_info(provider: &Provider, root: &str) -> Option<Value> {
     .ok()?;
     let info: Value = serde_json::from_slice(&reply.body).ok()?;
     (reply.status == 200 && info["oxinfer"] == true).then_some(info)
+}
+
+/// Whether `provider` is known to be an oxinfer server: found so by an
+/// earlier [`detect`], never asking it now. What the chat request asks of
+/// it rests on this (see [`progress`]): a provider nobody looked at yet is
+/// sent exactly what any other provider is.
+pub fn known(provider: &Provider) -> bool {
+    let root = root_of(&provider.base_url);
+    matches!(lock(detected()).get(&root), Some(Some(_)))
+}
+
+/// Have the server at `root` taken for oxinfer, as [`detect`] would once it
+/// answered.
+#[cfg(test)]
+pub fn mark_known(root: &str) {
+    let info = serde_json::json!({"oxinfer": true});
+    lock(detected()).insert(root.to_string(), Some(info));
 }
 
 /// The oxinfer server to use: the provider `[oxinfer] provider` names, else

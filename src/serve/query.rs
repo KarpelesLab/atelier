@@ -1,6 +1,6 @@
 //! The queries of the protocol: methods that answer with data where a slash
 //! command prints lines — the models, the MCP servers, the other instances,
-//! usage, memory, the commands, the background jobs.
+//! usage, memory, the commands, the background jobs, the oxinfer server.
 //!
 //! An interface that wants a model picker or a list of servers could run
 //! `/models` or `/mcp` through `command/run` and read the `event/info`
@@ -21,11 +21,12 @@
 use serde_json::Value;
 
 use crate::agent::Session;
+use crate::oxinfer::cluster::Query as OxQuery;
 use crate::rpc::Failure;
 
 /// The query methods, as `initialize` advertises them
 /// (`capabilities.queries`).
-pub(crate) const METHODS: [&str; 7] = [
+pub(crate) const METHODS: [&str; 10] = [
     "models/list",
     "mcp/list",
     "peers/list",
@@ -33,6 +34,9 @@ pub(crate) const METHODS: [&str; 7] = [
     "memory/list",
     "commands/list",
     "jobs/list",
+    "oxinfer/status",
+    "oxinfer/models",
+    "oxinfer/catalog",
 ];
 
 /// A query, with its parameters checked.
@@ -47,6 +51,16 @@ pub(crate) enum Query {
     Memory,
     Commands,
     Jobs,
+    /// The oxinfer server among the providers (see
+    /// [`crate::oxinfer::cluster`]).
+    OxinferStatus,
+    /// `kind`: only the models of that kind.
+    OxinferModels {
+        kind: Option<String>,
+    },
+    OxinferCatalog {
+        kind: Option<String>,
+    },
 }
 
 impl Query {
@@ -67,6 +81,13 @@ impl Query {
             "memory/list" => Query::Memory,
             "commands/list" => Query::Commands,
             "jobs/list" => Query::Jobs,
+            "oxinfer/status" => Query::OxinferStatus,
+            "oxinfer/models" => Query::OxinferModels {
+                kind: kind(params)?,
+            },
+            "oxinfer/catalog" => Query::OxinferCatalog {
+                kind: kind(params)?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -81,8 +102,24 @@ impl Query {
             Query::Memory => session.memory_data(),
             Query::Commands => session.commands_data(),
             Query::Jobs => session.jobs_data(),
+            Query::OxinferStatus => oxinfer(session, OxQuery::Status),
+            Query::OxinferModels { kind } => oxinfer(session, OxQuery::Models(kind.as_deref())),
+            Query::OxinferCatalog { kind } => oxinfer(session, OxQuery::Catalog(kind.as_deref())),
         }
     }
+}
+
+/// `kind`, a string when given.
+fn kind(params: &Value) -> Result<Option<String>, Failure> {
+    match &params["kind"] {
+        Value::Null => Ok(None),
+        Value::String(kind) => Ok(Some(kind.clone())),
+        _ => Err(Failure::params("\"kind\" must be a string")),
+    }
+}
+
+fn oxinfer(session: &Session, what: OxQuery) -> Value {
+    crate::oxinfer::cluster::query(&session.layered().oxinfer, what)
 }
 
 #[cfg(test)]
@@ -102,5 +139,9 @@ mod tests {
         assert!(matches!(Query::parse("models/get", &Value::Null), Ok(None)));
         let bad = Query::parse("models/list", &json!({"fetch": "no"}));
         assert!(bad.is_err());
+        let bad = Query::parse("oxinfer/models", &json!({"kind": 3}));
+        assert!(bad.is_err());
+        let chat = Query::parse("oxinfer/catalog", &json!({"kind": "chat"}));
+        assert!(matches!(chat, Ok(Some(Query::OxinferCatalog { kind: Some(k) })) if k == "chat"));
     }
 }

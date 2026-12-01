@@ -118,6 +118,11 @@ pub fn run(args: &[String]) -> Result<u8> {
     if args.first().map(String::as_str) == Some("local") {
         return local::run_command(&args[1..]).map(|()| 0);
     }
+    // `atelier oxinfer [status|models|catalog|requests]`: the oxinfer
+    // server among the providers, from a shell (see `oxinfer::command`).
+    if args.first().map(String::as_str) == Some("oxinfer") {
+        return crate::oxinfer::command::run_command(&args[1..]);
+    }
     // `atelier doctor`: check the setup a session here would run with,
     // without starting one (see `doctor`).
     if args.first().map(String::as_str) == Some("doctor") {

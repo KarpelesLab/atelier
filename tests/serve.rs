@@ -1772,7 +1772,10 @@ fn queries_are_advertised_and_wait_for_the_session_to_be_idle() {
             "usage/get",
             "memory/list",
             "commands/list",
-            "jobs/list"
+            "jobs/list",
+            "oxinfer/status",
+            "oxinfer/models",
+            "oxinfer/catalog"
         ])
     );
 

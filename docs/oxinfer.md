@@ -1,16 +1,38 @@
-# oxinfer
+# oxinfer servers
 
-[oxinfer](https://github.com/KarpelesLab/oxinfer) is a local inference server
-that serves the OpenAI API and much besides: images, speech, transcription,
-embeddings, voice isolation, video. When one is among the providers — a
-`[[provider]]`, the `env` endpoint (`ATELIER_BASE_URL`), or the server
-`atelier --local` runs — atelier finds it at startup (it answers
-`GET /api/web/info` with `"oxinfer": true`) and offers the agent tools for
-what it does besides chat. Without one, those tools are not offered.
+[oxinfer](https://github.com/KarpelesLab/oxinfer) is a local inference
+server: the OpenAI API, and besides chat image generation, speech,
+transcription, embeddings, OCR, depth, voice isolation, video — and a
+cluster of machines sharing their models. atelier is a client of all of
+it.
+
+Any provider can be an oxinfer server: a `[[provider]]` of `atelier.toml`,
+the `env` endpoint (`ATELIER_BASE_URL`), or the server [`--local`](local.md)
+runs. atelier recognizes one by asking it once, at startup:
+`GET /api/web/info` answers `{"oxinfer": true, …}` (a server that is not
+oxinfer answers 404, or nothing, and is left alone). When several
+providers are, `[oxinfer] provider` names the one to use:
+
+```toml
+[[provider]]
+name = "ox"
+base_url = "http://192.168.0.25:10000/v1"
+api_key_env = "OXINFER_KEY"
+
+[oxinfer]
+provider = "ox"          # default: the first provider that is one
+image = "kromoss-dmd2"   # a model per kind; unset: the server's best of that kind
+```
+
+Requests carry the provider's key (`Authorization: Bearer`). What the key
+may do is the server's call: an **admin** key manages the server (loads,
+unloads, downloads, cancels); a **user** key runs the models and reads
+their state.
+
+## The tools' models
 
 ```toml
 [oxinfer]
-provider = "gpu"        # which provider, when several are oxinfer servers
 speech = "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M"
 transcription = "openai/whisper-small"
 embedding = "BAAI/bge-small-en-v1.5"
@@ -29,6 +51,85 @@ downloads it (0.3 GB)`, the size from the server's catalog). With a key that
 may not download (a user key), such a call fails saying so instead. Every
 other call runs without asking: these tools read and write files of the
 project only.
+
+## Cluster and models
+
+`/oxinfer` shows the server and its cluster; with an admin key it manages
+the cluster's models.
+
+| Command | |
+|---|---|
+| `/oxinfer`, `/oxinfer status` | The server (version, host, provider, the key's role), its health (`/health`: degraded, warnings), whether a newer oxinfer is out; the cluster's totals (members up and down, memory, VRAM, tokens/s, requests); per member its state, version, device and backend, memory budget and what is free for models, VRAM, load (tokens/s now and at best, requests, forwarded), the models loaded there, and a pending self-update; the downloads of every member with their progress; the requests in flight |
+| `/oxinfer models [kind]` | Every model the cluster has — loaded, being loaded, or only on a member's disk — with its kind, where it is, and the size of its files (`GET /v1/cluster/models`). `kind`: `chat`, `image`, `speech`, `transcription`, `embedding`, `ocr`, … |
+| `/oxinfer catalog [kind]` | The models oxinfer can fetch (`GET /api/web/catalog`), by kind, smallest download first: parameters, download size, whether it is on this server's disk, the speed expected on this hardware, the number of variants; then the presets |
+| `/oxinfer requests` | The requests in flight: id, kind, model, stage (queued, downloading, loading, prompt, generating), elapsed time, progress, client |
+| `/oxinfer load <model> [member]` | Load a model where the cluster would put it, or on the member named (its name, the start of its id, or `self`); the load is followed until the model is ready |
+| `/oxinfer unload <model>` | Unload it on every member that has it loaded or loading |
+| `/oxinfer download <model> [member]` | Fetch a model's files; followed until done, with a line at every tenth |
+| `/oxinfer cancel <id>` | Cancel a request in flight (`req-N`, a video job) or a running download (`dl-N`, or its model) |
+
+**Downloads are asked first.** A download of a gigabyte or more — the
+server's own plan says how much is missing — starts only on your yes, as
+`/local` asks: *Download Qwen/Qwen3-235B-A22B (470.2 GB)?* So does a load
+that would download the model first. Where nobody can answer (a headless
+run), the answer is no. A download that has started goes on if atelier
+stops following it; `/oxinfer status` shows it, `/oxinfer cancel` stops it.
+
+**Admin only.** Load, unload, download and cancel need an admin key. With a
+user key they say so (*this needs an admin key: the key of provider 'ox' is
+a user key…*), and a server that listens beyond its machine without any
+key takes no change from anyone (*read-only*), which is said too.
+
+From a shell, `atelier oxinfer` shows the same, read only, for scripts:
+
+```sh
+atelier oxinfer                  # status
+atelier oxinfer models chat
+atelier oxinfer catalog image
+atelier oxinfer requests
+atelier oxinfer status --json    # the data, as the serve protocol's oxinfer/status answers it
+```
+
+It finds the server among the providers a session in the current
+directory would have (the project's `atelier.toml` once trusted, the
+user's, `ATELIER_BASE_URL`). The server `--local` runs is a session's own
+and is not among them: ask it from the session, with `/oxinfer`. The exit
+status is 1 when there is no server.
+
+Front ends get the same as data through the [serve protocol's
+queries](protocol.md#oxinferstatus-oxinfermodels-oxinfercatalog):
+`oxinfer/status`, `oxinfer/models` and `oxinfer/catalog`, which pass
+oxinfer's own answers on.
+
+## Progress
+
+oxinfer says what it is doing before the first token of a streamed chat:
+that it is downloading the model, loading it, waiting for it (another
+request has it), reading a long prompt. When the main model's provider is
+an oxinfer server, atelier asks for these as events
+(`"stream_options": {"progress": true}`, an oxinfer extension) and shows
+them instead of a silent wait:
+
+- **The terminal interface** shows each in the status strip, in place of
+  *working*: `⠋ downloading qwen: model.safetensors 42% (735 MB of 1.8 GB) 12s`,
+  `⠋ reading the prompt: 512 of 1219 tokens 30s`. It is gone once the
+  answer starts.
+- **The line interface and `--print`** print a line now and then (dim;
+  on standard error with `--print`, an `info` event in `stream-json`): at
+  each new stage or file, every quarter of a download or a prompt, and
+  every 20 seconds otherwise.
+- **The serve protocol** sends every one as
+  [`event/progress`](protocol.md#notifications-atelier--client), with the
+  server's fields (`stage`, `model`, `file`, `index`, `count`, `done`,
+  `total`) and the line (`text`).
+
+The extension is only sent to a provider known to be oxinfer (found so at
+startup, or the `--local` server once it is used); every other provider
+gets exactly the request it always got.
+
+When `--local` (or `/local`) starts its server during a session, the
+oxinfer tools that a server found at startup would have brought are added
+then.
 
 ## Audio, video and embeddings
 

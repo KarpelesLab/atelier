@@ -183,7 +183,8 @@ Result:
                  "command_input":true,
                  "approval_timeout":null,
                  "queries":["models/list","mcp/list","peers/list","usage/get",
-                            "memory/list","commands/list","jobs/list"]}}
+                            "memory/list","commands/list","jobs/list",
+                            "oxinfer/status","oxinfer/models","oxinfer/catalog"]}}
 ```
 
 - `protocol` is the version atelier speaks — `1`. It answers with its own
@@ -819,6 +820,43 @@ The work running in the background: the `bash` jobs the model started with
 | `agents[].worktree` | The git worktree it works in, when it has one of its own |
 | `claude_background` | As `session/status`'s `background`: tasks running in claude |
 
+### `oxinfer/status`, `oxinfer/models`, `oxinfer/catalog`
+
+The [oxinfer server](oxinfer.md) among the providers: what `/oxinfer`,
+`/oxinfer models` and `/oxinfer catalog` show. Each passes oxinfer's own
+answers on as they came, so that a front end has every field the server
+gives (see oxinfer's `docs/cluster.md` and `docs/web.md`); fields a newer
+oxinfer adds appear here too. Each asks the server over the network.
+
+| Param | | |
+|-------|-|-|
+| `kind` | optional, `oxinfer/models` and `oxinfer/catalog` | Only the models of that kind (`chat`, `image`, `speech`, …); for the catalog, the presets of those models |
+
+Every answer has `server`: `label`, `provider` (the provider's name),
+`url` (the server's root), `version`, `hostname`, `admin` (the server can
+be managed at all), `role` (`admin`, `user`, or `null`: what the
+provider's key is). With no oxinfer server among the providers, or one
+that could not be read, the answer is `{"server": null, "error": "…"}`.
+
+```json
+{"server":{"label":"oxinfer 0.0.27 on shiro (ox)","provider":"ox","url":"http://192.168.0.25:10000",
+           "version":"0.0.27","hostname":"shiro","admin":true,"role":"admin"},
+ "cluster":{"object":"cluster.node","version":"0.0.27","device":{…},"memory":{…},"load":{…},
+            "cluster":{"enabled":true,"members":[…],"totals":{…}}, "…":"…"},
+ "health":{"status":"ok","degraded":false,"warnings":[]},
+ "update":{"state":"up_to_date","current":"0.0.27","latest":"0.0.27", "…":"…"},
+ "downloads":[{"id":"dl-1","model":"org/m","status":"downloading","done":1,"total":2,
+               "member":{"id":"772c…","name":"shiro","self":true}, "…":"…"}],
+ "requests":[{"id":"req-4","kind":"image","model":"…","stage":"generating","elapsed":26.4, "…":"…"}],
+ "errors":[]}
+```
+
+| Method | Fields besides `server` |
+|--------|---------|
+| `oxinfer/status` | `cluster`: `GET /v1/cluster` (this member; under `cluster`, every member and the totals). `health`: `GET /health`. `update`: `GET /api/web/update`, `null` unless the key is an admin's. `downloads`: every member's (`GET /v1/cluster/downloads`). `requests`: the requests in flight (`GET /api/web/requests`). `errors`: what could not be read, the part being `null` |
+| `oxinfer/models` | `GET /v1/cluster/models`: `members`, `models` (`id`, `kind`, `state`: `loaded_here`, `loaded`, `split`, `loading`, `disk_here`, `disk`, `listed`; `size`, `loaded`, `disk`, `place`, …), `downloads`. From a server without a cluster's list, `models` is `GET /v1/models`'s |
+| `oxinfer/catalog` | `GET /api/web/catalog`: `hardware`, `models` (`model`, `kind`, `params_b`, `download_gb`, `on_disk`, `variants`, …), `presets`, `calibrated` |
+
 ## Requests (atelier → client)
 
 The client **must answer** these: the turn that asked waits for the answer
@@ -886,6 +924,7 @@ One per thing the session reports. Events of a turn carry its id as
 | `event/info` | `turn`?, `text` | Informational output: a command's, or the harness's during a turn |
 | `event/notice` | `turn`?, `text` | An out-of-band notice: a warning, something that went wrong |
 | `event/activity` | `turn`, `text` | A line of progress from a subagent |
+| `event/progress` | `turn`, `stage`, `model`, `file`, `index`, `count`, `done`, `total`, `text` | What an [oxinfer](oxinfer.md#progress) server is doing before the first token: `stage` `downloading` (`file`, `index` of `count`, `done` of `total` bytes), `loading`, `waiting` or `prompt` (`done` of `total` tokens); `text` says it in words. About one a second; transient — the answer's first `event/text` or `event/reasoning` ends it |
 | `event/review` | `turn`, `text` | A note from the [parallel reviewer](review.md) |
 | `event/approval` | `turn`, `tool`, `arguments`, `decision`, `by`, `reason`, `risk`? | The [approval reviewer](permissions.md#the-approval-reviewer)'s verdict on a call (`"by": "reviewer"`): `decision` is `"allowed"`, `"denied"` or `"escalated"` (left to the client, or — after an `approval/request` went unanswered — refused). With `when = "always"` it precedes the `approval/request`; by default it comes only after one the client answered with an error or let time out |
 | `event/delivered` | `turn`, `text` | A `turn/steer` message just reached the model |

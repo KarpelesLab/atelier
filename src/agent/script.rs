@@ -212,6 +212,9 @@ impl Ui for FromScript<'_> {
     fn activity(&mut self, text: &str) {
         self.inner.activity(text);
     }
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, milestone: bool) {
+        self.inner.progress(progress, milestone);
+    }
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
         self.inner.info("⤷ a node script asks to run:");
         self.inner.ask_approval(tool, arguments)

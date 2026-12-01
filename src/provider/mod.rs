@@ -491,6 +491,11 @@ pub enum StreamEvent<'a> {
     Reasoning(&'a str),
     /// A chunk of the final answer.
     Content(&'a str),
+    /// What an oxinfer server is doing before the first token: downloading
+    /// or loading the model, waiting for it, reading the prompt. Only from
+    /// a provider known to be oxinfer, which is asked for them (see
+    /// [`crate::oxinfer::progress`]).
+    Progress(&'a crate::oxinfer::progress::Progress),
 }
 
 /// Stream a chat completion, invoking `on_event` for each text delta as it
@@ -526,7 +531,7 @@ fn chat_stream(
     tools: &[ToolSpec],
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
-    let body = chat_body(target, messages, tools);
+    let body = request_body(target, messages, tools);
     let body_bytes = serde_json::to_vec(&body)?;
     // The body only: the key travels in a header, which is never printed.
     if std::env::var_os("ATELIER_DEBUG").is_some() {
@@ -573,17 +578,39 @@ fn read_stream(
 
     let mut lines = BufReader::new(reader);
     let mut line = String::new();
+    // Whether the event being read is `event: progress`: blank lines
+    // separate events.
+    let mut progress = false;
     loop {
         line.clear();
         if lines.read_line(&mut line).context("reading stream")? == 0 {
             break; // EOF
         }
-        // SSE: only `data:` lines matter; blank lines separate events.
-        let Some(data) = line.trim_end().strip_prefix("data:") else {
+        let text = line.trim_end();
+        if text.is_empty() {
+            progress = false;
+            continue;
+        }
+        if let Some(name) = text.strip_prefix("event:") {
+            progress = name.trim() == "progress";
+            continue;
+        }
+        // SSE: otherwise only `data:` lines matter.
+        let Some(data) = text.strip_prefix("data:") else {
             continue;
         };
         let data = data.trim();
         if data.is_empty() {
+            continue;
+        }
+        // oxinfer's progress before the first token (see `chat_stream`).
+        if progress {
+            if let Some(p) = crate::oxinfer::progress::Progress::parse(data)
+                && on_event(StreamEvent::Progress(&p)).is_break()
+            {
+                out.interrupted = true;
+                return Ok(out);
+            }
             continue;
         }
         if data == "[DONE]" {
@@ -695,6 +722,18 @@ pub fn chat_body(target: &Target, messages: &[Message], tools: &[ToolSpec]) -> V
     body["stream_options"] = json!({ "include_usage": true });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.iter().map(ToolSpec::to_wire).collect());
+    }
+    body
+}
+
+/// What [`stream_chat`] sends: the [`chat_body`], and to an oxinfer server
+/// the request for its progress events (an extension, `stream_options.
+/// progress`). Asked only of a provider known to be one, so that every
+/// other provider gets exactly the request it always got.
+fn request_body(target: &Target, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    let mut body = chat_body(target, messages, tools);
+    if crate::oxinfer::known(&target.provider) {
+        body["stream_options"]["progress"] = json!(true);
     }
     body
 }
@@ -1670,11 +1709,65 @@ mod tests {
             match ev {
                 StreamEvent::Content(c) => shown.push_str(c),
                 StreamEvent::Reasoning(r) => reasoning.push_str(r),
+                StreamEvent::Progress(_) => {}
             }
             ControlFlow::Continue(())
         })
         .unwrap();
         (completion, shown, reasoning)
+    }
+
+    /// oxinfer's `event: progress` events, as 0.0.27 sent them before a
+    /// reply, are told apart from the chunks and never part of the answer.
+    #[test]
+    fn oxinfer_progress_events_are_reported_and_not_answer() {
+        let stream = concat!(
+            "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "event: progress\n",
+            "data: {\"stage\":\"loading\",\"object\":\"progress\",\"model\":\"m\"}\n\n",
+            "event: progress\n",
+            "data: {\"stage\":\"downloading\",\"file\":\"m.gguf\",\"index\":1,\"count\":1,\"done\":807694464,\"total\":807694464,\"object\":\"progress\",\"model\":\"m\"}\n\n",
+            "event: progress\n",
+            "data: {\"stage\":\"prompt\",\"done\":1638,\"total\":1638,\"object\":\"progress\",\"model\":\"m\"}\n\n",
+            ": a comment\n\n",
+            "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut stages = Vec::new();
+        let mut shown = String::new();
+        let completion = read_stream(stream.as_bytes(), &[], false, |ev| {
+            match ev {
+                StreamEvent::Progress(p) => stages.push(p.stage.clone()),
+                StreamEvent::Content(c) => shown.push_str(c),
+                StreamEvent::Reasoning(_) => {}
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(stages, ["loading", "downloading", "prompt"]);
+        assert_eq!(shown, "Hi");
+        assert_eq!(completion.content, "Hi");
+    }
+
+    /// The extension is asked only of a provider known to be oxinfer.
+    #[test]
+    fn progress_is_asked_of_oxinfer_only() {
+        let target = |url: &str| Target {
+            provider: Arc::new(Provider::from_env(url.into(), None)),
+            model: "m".into(),
+            options: Default::default(),
+        };
+        let other = target("http://127.0.0.1:9/v1");
+        let body = request_body(&other, &[Message::user("hi")], &[]);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(body, chat_body(&other, &[Message::user("hi")], &[]));
+        let oxinfer = target("http://oxinfer.test:10000/v1");
+        crate::oxinfer::mark_known("http://oxinfer.test:10000");
+        let body = request_body(&oxinfer, &[Message::user("hi")], &[]);
+        assert_eq!(
+            body["stream_options"],
+            json!({"include_usage": true, "progress": true})
+        );
     }
 
     #[test]

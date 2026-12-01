@@ -135,6 +135,7 @@ first conversation, the REPL/TUI fallback).
 | [Review](docs/review.md) | The parallel "subconscious" reviewer: `/review`, `[review]`, `ATELIER_REVIEW` — and how it differs from `atelier review` |
 | [Sign in with ChatGPT](docs/chatgpt.md) | `/login`/`/logout`, the Responses API backend, token storage |
 | [A model on this machine](docs/local.md) | `atelier --local`: no key, no subscription — oxinfer fetched and run for you by the coordinator, one server for all your sessions, each with its model: Qwen3.8 27B at the precision the machine can hold (text and images); `/local`, `atelier local` |
+| [oxinfer servers](docs/oxinfer.md) | An oxinfer server among the providers, recognized at startup: its cluster's members, models and catalog, loading and downloading (`/oxinfer`, `atelier oxinfer`, the `oxinfer/*` queries), and what it does before the first token shown as progress |
 | [Claude backend](docs/claude.md) | `--claude`: driving your Claude Code CLI from atelier |
 | [Coordinator](docs/coordinator.md) | How running ateliers find and message each other: `/peers`, `/send`, topics, asking another agent and getting its answer, advisory locks on paths, the `peer*` tools |
 

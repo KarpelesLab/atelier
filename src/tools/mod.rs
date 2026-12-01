@@ -275,6 +275,18 @@ impl ToolRegistry {
             .find(|t| t.name() == name)
             .map(|t| t.as_ref())
     }
+    /// Add those of `other`'s tools this registry has none of by that name,
+    /// after its own: for a set that comes late (oxinfer's, once the local
+    /// server is in use), which may be here already. Returns how many.
+    pub fn absorb(&mut self, other: ToolRegistry) -> usize {
+        let before = self.tools.len();
+        for tool in other.tools {
+            if self.get(tool.name()).is_none() {
+                self.tools.push(tool);
+            }
+        }
+        self.tools.len() - before
+    }
     /// Drop every tool whose name starts with `prefix` (e.g. when an MCP
     /// server is removed, its `mcp__<server>__*` tools). Returns how many.
     pub fn remove_prefix(&mut self, prefix: &str) -> usize {
@@ -444,6 +456,20 @@ pub fn normalize(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A late set adds what is missing, after what is there, and nothing
+    /// twice.
+    #[test]
+    fn absorb_adds_only_the_missing_tools() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Box::new(read::ReadTool));
+        let mut late = ToolRegistry::new();
+        late.register(Box::new(read::ReadTool));
+        late.register(Box::new(write::WriteTool));
+        assert_eq!(reg.absorb(late), 1);
+        let names: Vec<String> = reg.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["read", "write"]);
+    }
 
     /// The advertised tool list is byte-stable: same order, same schemas,
     /// whichever registry instance or call produced it.

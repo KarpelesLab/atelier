@@ -132,6 +132,9 @@ impl Ui for JobsUi<'_> {
     fn activity(&mut self, text: &str) {
         self.inner.activity(text);
     }
+    fn progress(&mut self, progress: &crate::oxinfer::progress::Progress, milestone: bool) {
+        self.inner.progress(progress, milestone);
+    }
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
         self.inner.ask_approval(tool, arguments)
     }
