@@ -408,6 +408,9 @@ fn open(
         eprintln!("warning: {warning}");
     }
 
+    // An oxinfer server among the providers brings tools of its own; look
+    // for one while the rest starts.
+    let oxinfer = crate::oxinfer::spawn_detect(trust.layered(&settings, &user_settings).oxinfer);
     let mut tools = tools::builtin_registry();
     // Join the other atelier instances on this machine, starting the
     // coordinator that connects them if this is the first one up.
@@ -431,6 +434,9 @@ fn open(
         context::InstructionFiles::new(&settings, &user_settings),
         &trust,
     );
+    if oxinfer.join().unwrap_or(false) {
+        crate::oxinfer::tools::register(&mut tools);
+    }
     let mut session =
         agent::Session::with_user(cfg, root, tools, context, settings, user_settings, trust);
     if child.is_none() {

@@ -32,8 +32,13 @@ use serde_json::Value;
 use crate::provider::Provider;
 use crate::settings::OxinferSettings;
 
-/// How long [`detect`] waits for an endpoint to answer.
-const DETECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub mod tools;
+
+/// How long [`detect`] waits for a connection, and for the answer: short,
+/// as startup waits on it (see [`spawn_detect`]). A server on this machine
+/// or the local network answers in milliseconds.
+const DETECT_CONNECT: Duration = Duration::from_millis(700);
+const DETECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Connect timeout of every other request.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a plain request may take: status and model lists.
@@ -162,7 +167,7 @@ fn ask_info(provider: &Provider, root: &str) -> Option<Value> {
         &format!("{root}/api/web/info"),
         None,
         Vec::new(),
-        DETECT_TIMEOUT,
+        DETECT_CONNECT,
         DETECT_TIMEOUT,
     )
     .ok()?;
@@ -191,6 +196,27 @@ pub fn server(settings: &OxinferSettings) -> Result<Server> {
             "no oxinfer server among the providers: add one as a [[provider]] in atelier.toml \
              (base_url = \"http://HOST:PORT/v1\"), or run one with `atelier --local`"
         )
+    })
+}
+
+/// Look for an oxinfer server among the providers in the background, for
+/// startup to go on meanwhile; the handle answers whether there is one
+/// (as [`server`] would find it). An endpoint that does not answer costs
+/// the detection's timeout, never the startup's.
+pub fn spawn_detect(settings: OxinferSettings) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let list = lock(providers()).clone();
+        match settings.provider.as_deref() {
+            Some(_) => server(&settings).is_ok(),
+            // All at once: each may take the timeout.
+            None => std::thread::scope(|s| {
+                let found: Vec<_> = list
+                    .iter()
+                    .map(|p| s.spawn(move || detect(p).is_some()))
+                    .collect();
+                found.into_iter().any(|h| h.join().unwrap_or(false))
+            }),
+        }
     })
 }
 
@@ -267,6 +293,20 @@ impl Server {
             Ok(list) => Ok(array(&list["models"])),
             Err(_) => Ok(array(&self.get("/v1/models")?["data"])),
         }
+    }
+
+    /// Whether a member of the cluster has `model` — loaded, loading, or
+    /// its files on a disk — so that a request for it runs without a
+    /// download. A model it does not know of at all is `false`.
+    pub fn has_model(&self, model: &str) -> Result<bool> {
+        Ok(self.models()?.iter().any(|m| {
+            m["id"] == model
+                && match m["state"].as_str() {
+                    Some(state) => state != "listed",
+                    // `/v1/models`: listed there means it is configured.
+                    None => true,
+                }
+        }))
     }
 
     /// The model a request of `kind` runs on: `[oxinfer]`'s for the kind,
