@@ -42,6 +42,7 @@ $XDG_STATE_HOME/atelier/projects/<project>/     (else ~/.local/state/atelier/pro
 ├─ todos.json        the todo tool's list
 ├─ memory/           the project's memory notes
 ├─ tool-output/      output a tool cut short, kept whole
+├─ embeddings/       semantic_search's vectors, one file per model (see oxinfer.md)
 └─ worktrees/<id>/   isolated subagents' git worktrees
 ```
 

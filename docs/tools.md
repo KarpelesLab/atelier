@@ -36,6 +36,8 @@ the model verbatim as the tool result.
 | `peer_ask`  | **required** | no (sets another instance's agent to work) |
 | `peer_answer` | auto (answers a question already admitted) | n/a |
 | `peer_lock` | auto (a notice to your own instances) | n/a |
+| `speech`, `transcribe`, `isolate_voice`, `video_generate`, `semantic_search` | auto; **required** when the model would be downloaded ([oxinfer](oxinfer.md)) | yes (the files read and written; the oxinfer server is a provider) |
+| `video_job` | auto (acts on jobs `video_generate` started) | yes |
 
 "Confined" tools resolve every path with `ToolCtx::resolve` /
 `tools::confine`: a relative path is joined against the project root, `.`/`..`
@@ -1022,3 +1024,96 @@ result.
 | `action` | string | yes      | `acquire`, `release` or `list` |
 | `path`   | string | for `acquire` | A file or directory, relative to the project root or absolute. With `release`, omitted means every lock this instance holds |
 | `note`   | string | no       | With `acquire`: what is being done there |
+
+## oxinfer: audio, video and embeddings
+
+Offered when an [oxinfer](oxinfer.md) server is among the providers at
+startup (`src/oxinfer/`). Each runs on the model the call names in
+`model`, else `[oxinfer]`'s for its kind, else one the server has; each
+runs without asking unless that model would be downloaded, and then the
+prompt names it and its size. Paths are confined to the project.
+
+### `speech`
+
+| Param         | Type    | Required | Meaning |
+|---------------|---------|----------|---------|
+| `text`        | string  | yes, unless `list_voices` | What to say |
+| `path`        | string  | no       | The WAV to write (default `speech.wav` at the root, `speech-2.wav` past an existing one) |
+| `voice`       | string  | no       | A voice of the model (a wrong one fails with the list) |
+| `list_voices` | boolean | no       | List the model's voices instead; nothing is written |
+| `seed`, `temperature` | number | no | Sampling |
+| `model`       | string  | no       | A speech model |
+
+Returns `wrote speech.wav (3.0 s, 143 kB; <model>, voice leo)`.
+
+### `transcribe`
+
+| Param       | Type    | Required | Meaning |
+|-------------|---------|----------|---------|
+| `path`      | string  | yes      | An audio or video file |
+| `format`    | string  | no       | `text` (default), `segments` (`[0:00.00 → 0:02.72] text` lines), `srt`, `vtt` |
+| `translate` | boolean | no       | Into English (`/v1/audio/translations`) |
+| `language`  | string  | no       | The language spoken (default: detected) |
+| `prompt`    | string  | no       | Names, spellings, style for the model to follow |
+| `output`    | string  | no       | Also write the result to this file (then the result is a summary and its start) |
+| `model`     | string  | no       | A transcription model |
+
+### `isolate_voice`
+
+| Param             | Type   | Required | Meaning |
+|-------------------|--------|----------|---------|
+| `path`            | string | yes      | The recording (audio or video) |
+| `keep`            | string | no       | `both` (default), `voice` or `background` |
+| `voice_path`, `background_path` | string | no | Where to write each (default `<name>.voice.wav`, `<name>.background.wav` beside the input) |
+| `model`           | string | no       | An isolation model |
+
+### `video_generate`
+
+Starts a job and returns its id at once; the video takes minutes to hours.
+
+| Param         | Type    | Required | Meaning |
+|---------------|---------|----------|---------|
+| `prompt`      | string  | yes      | What the video shows and sounds like |
+| `seconds`     | number  | no       | Length |
+| `size`        | string  | no       | `WIDTHxHEIGHT`, multiples of 32 |
+| `first_frame`, `last_frame` | string | no | Images of the project to start from, end on |
+| `format`      | string  | no       | `mp4` (default), `webm`, `avi` |
+| `seed`, `steps` | integer | no     | Noise seed, denoising steps |
+| `model`       | string  | no       | A video model |
+
+### `video_job`
+
+| Param     | Type    | Required | Meaning |
+|-----------|---------|----------|---------|
+| `action`  | string  | no       | `status` (default), `wait`, `download`, `cancel`, `delete`, `list` |
+| `id`      | string  | yes, but for `list` | The job (`video_…`) |
+| `timeout` | integer | no       | `wait`: seconds at most (default 600, up to 3600); a job still running then is said so |
+| `path`    | string  | no       | `download`: the file (default `<id>.mp4` at the root) |
+| `variant` | string  | no       | `download`: `video` (default), `audio` (WAV), `thumbnail` (PNG) |
+
+A status reads `video_ab12 (model): in_progress, generating 45% (step
+23/50), 1m20s elapsed; 5.2 s, 768x432`; a finished one lists what can be
+downloaded. `download` of a job that has not completed is an error with its
+status. Only `download`, `cancel` and `delete` count as changes (plan mode).
+
+### `semantic_search`
+
+| Param   | Type     | Required | Meaning |
+|---------|----------|----------|---------|
+| `query` | string   | yes      | What to look for, in plain words |
+| `paths` | string[] | no       | Files or directories (default: the project) |
+| `glob`  | string   | no       | Only files whose name matches (`*.rs`) |
+| `top_k` | integer  | no       | How many chunks (default 8, at most 30) |
+| `model` | string   | no       | An embedding model |
+
+```
+3 chunks of 3 files, by sentence-transformers/all-MiniLM-L6-v2 (3 embedded now)
+
+net.rs:1-2 (0.53)
+    /// Send the request again after a delay when the server fails.
+    fn backoff_and_resend(req: &Request) {}
+```
+
+Chunks are at most 40 lines; their vectors are cached per model in the
+project's state directory, so only what changed is embedded again. See
+[oxinfer](oxinfer.md#audio-video-and-embeddings).
