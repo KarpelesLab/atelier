@@ -9,8 +9,9 @@
 //! ([`super::Server::has_model`]): a download of gigabytes is the user's
 //! call (see [`super::call`]).
 //!
-//! Audio and video: `speech`, `transcribe`, `isolate_voice`
-//! ([`super::audio`]), `video_generate` and `video_job` ([`super::video`]).
+//! Audio, video and embeddings: `speech`, `transcribe`, `isolate_voice`
+//! ([`super::audio`]), `video_generate` and `video_job` ([`super::video`]),
+//! `semantic_search` ([`super::embed`]).
 
 use crate::tools::ToolRegistry;
 
@@ -21,6 +22,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(Box::new(super::audio::IsolateVoiceTool));
     reg.register(Box::new(super::video::VideoGenerateTool));
     reg.register(Box::new(super::video::VideoJobTool));
+    reg.register(Box::new(super::embed::SemanticSearchTool));
 }
 
 /// The line an approval prompt shows for a call of one of these tools:

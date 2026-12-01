@@ -13,6 +13,7 @@
 //!     todos.json        the todo tool's list
 //!     memory/           the project's memory notes
 //!     tool-output/      output a tool cut short, kept whole
+//!     embeddings/       `semantic_search`'s vectors (see `oxinfer::embed`)
 //!     worktrees/<id>/   isolated subagents' git worktrees
 //! ```
 //!

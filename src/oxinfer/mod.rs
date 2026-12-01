@@ -34,6 +34,7 @@ use crate::settings::OxinferSettings;
 
 pub mod audio;
 pub mod call;
+pub mod embed;
 pub mod tools;
 pub mod video;
 
