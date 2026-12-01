@@ -32,6 +32,8 @@ use serde_json::Value;
 use crate::provider::Provider;
 use crate::settings::OxinferSettings;
 
+pub mod audio;
+pub mod call;
 pub mod tools;
 
 /// How long [`detect`] waits for a connection, and for the answer: short,

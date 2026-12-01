@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use crate::tools::{Tool, ToolCtx, ToolSpec, spill};
 
 mod console;
-mod encoding;
+pub(crate) mod encoding;
 mod fs;
 mod hash;
 mod net;

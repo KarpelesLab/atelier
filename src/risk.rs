@@ -282,6 +282,10 @@ fn detect_dynamic_eval(tokens: &[String]) -> bool {
 
 /// Warnings about what a tool call might do, for the approval prompt.
 pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
+    // An oxinfer tool asks when its model would be downloaded: say which.
+    if let Some(note) = crate::oxinfer::tools::signal(tool, arguments) {
+        return vec![note];
+    }
     if tool != "bash" && tool != "node" {
         return Vec::new();
     }

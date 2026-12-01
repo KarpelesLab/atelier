@@ -83,7 +83,7 @@ fn b64_val(c: u8) -> Option<u8> {
 
 /// Decode standard base64 (RFC 4648), ignoring embedded whitespace/newlines
 /// but rejecting any other invalid character or malformed length/padding.
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     let filtered: Vec<u8> = s
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))

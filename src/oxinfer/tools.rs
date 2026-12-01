@@ -7,11 +7,21 @@
 //! call time ([`super::server`], [`super::Server::model_for`]), and asks
 //! for approval when the model it would run is nowhere in the cluster yet
 //! ([`super::Server::has_model`]): a download of gigabytes is the user's
-//! call.
+//! call (see [`super::call`]).
+//!
+//! Audio: `speech`, `transcribe`, `isolate_voice` ([`super::audio`]).
 
 use crate::tools::ToolRegistry;
 
 /// Add the oxinfer tools to `reg`.
 pub fn register(reg: &mut ToolRegistry) {
-    let _ = reg;
+    reg.register(Box::new(super::audio::SpeechTool));
+    reg.register(Box::new(super::audio::TranscribeTool));
+    reg.register(Box::new(super::audio::IsolateVoiceTool));
+}
+
+/// The line an approval prompt shows for a call of one of these tools:
+/// the model it would download, and how big (see [`super::call::signal`]).
+pub fn signal(tool: &str, arguments: &str) -> Option<String> {
+    super::call::signal(tool, arguments)
 }
