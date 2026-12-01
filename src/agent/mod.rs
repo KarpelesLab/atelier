@@ -1313,10 +1313,18 @@ impl Session {
         }
         let user = Settings::load_user().unwrap_or_default();
         let wanted = local::Model::configured(&user);
-        // The program, then the server: one for all the user's ateliers,
-        // the coordinator's to start (and, before that, to have updated).
-        let bin = local::binary(&mut |line| ui.info(line))?;
-        let server = local::server(&bin, &mut |line| ui.info(line))?;
+        // One oxinfer per machine: one already running is used as it is.
+        // Else the program, then the server: one for all the user's
+        // ateliers, the coordinator's to start (and, before that, to have
+        // updated).
+        let found = local::existing(&self.layered().oxinfer, &mut |line| ui.info(line))?;
+        let server = match found {
+            Some(server) => server,
+            None => {
+                let bin = local::binary(&mut |line| ui.info(line))?;
+                local::server(&bin, &mut |line| ui.info(line))?
+            }
+        };
         // A model the server already has is joined at once (with no model
         // named, any atelier chose); the rest is what it takes to get one
         // there: the model chosen for the machine, and its weights.

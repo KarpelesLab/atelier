@@ -103,11 +103,11 @@ impl Provider {
     }
 
     /// The model server atelier runs on this machine (see [`crate::local`]).
-    pub fn local(base_url: String, key: String) -> Self {
+    pub fn local(base_url: String, key: Option<String>) -> Self {
         Self {
             name: LOCAL_PROVIDER.to_string(),
             base_url,
-            key: KeySource::Fixed(key),
+            key: key.map_or(KeySource::None, KeySource::Fixed),
             headers: Vec::new(),
             // The server answers once the prompt is read, and on a CPU a
             // long prompt takes minutes. Giving up sooner would send the

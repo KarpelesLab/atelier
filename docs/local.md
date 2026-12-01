@@ -189,6 +189,46 @@ If oxinfer itself dies, the coordinator notices and forgets it; the
 sessions that used it get errors from their requests, and `/local` in each
 starts over on a new server.
 
+## An oxinfer that is already running
+
+One oxinfer per machine: each loads its models into the same memory and
+GPU. So before installing or starting anything, `--local` and `/local` look
+for one that runs already, and use it as it is:
+
+1. **A provider of yours that is one** — a `[[provider]]` or
+   `ATELIER_BASE_URL` pointing at an oxinfer server (`[oxinfer] provider`
+   picks among several; see [oxinfer](oxinfer.md)). It may be on another
+   machine: the model is then loaded there.
+2. **An `oxinfer serve` or `oxinfer web` of yours on this machine**,
+   started by hand or by a service. atelier finds the process
+   (`/proc` on Linux, `ps` and `lsof` on macOS), the ports it listens on,
+   and the one that answers as oxinfer's HTTP listener.
+
+```
+using the oxinfer 0.0.28 already running at http://127.0.0.1:10000 (pid 3477562)
+atelier made itself an admin key on the oxinfer at http://127.0.0.1:10000 (named atelier-1796126022; `oxinfer keys revoke atelier-1796126022` removes it)
+loading Qwen/Qwen3-0.6B (the first request waits for it)…
+```
+
+**Its key.** A server on loopback without `--api-key` lets this machine's
+requests in, and none is needed. One started with `--api-key`, or listening
+on the network, needs one: atelier makes itself an admin key the way oxinfer
+provides for the machine's own user — `oxinfer keys add --local`, run with
+the server's own program, which writes the server's key store (its
+`--keys-dir`, else `~/.cache/oxinfer/keys`) and which the server takes in
+within seconds. The key is kept in `~/.local/state/atelier/oxinfer-keys.json`
+(mode 0600) and used again next time; a key revoked since is replaced.
+atelier never reads the server's own `--api-key` from its command line.
+
+Such a server is yours, not the coordinator's: atelier does not update,
+stop or restart it, it does not stop when the last session leaves, and
+`atelier local stop` leaves it alone. The models a session loads there stay
+loaded under oxinfer's own rules (its memory budget and `--idle-unload`).
+`atelier local status` says when one is in use, and `atelier local download`
+fetches the model through it, into its cache. The coordinator's own server,
+when it already runs, is still joined first. `ATELIER_LOCAL_EXISTING=0` turns the
+search off: only the coordinator's server is used (or started).
+
 ## Keeping oxinfer up to date
 
 oxinfer updates itself: `oxinfer --update` fetches its latest release for
@@ -226,6 +266,7 @@ which version is needed.
 | `ATELIER_LOCAL_MODEL` | The model to run, as `SOURCE[,KEY=VALUE...]`; over `[local] model`, and over the one chosen for the machine |
 | `ATELIER_LOCAL_ACCEPT` | `1` agrees to the model download where nobody can be asked |
 | `ATELIER_LOCAL_IDLE` | How many seconds the server is kept with no session using it (default 60). Read by the coordinator when it starts |
+| `ATELIER_LOCAL_EXISTING` | `0`: never use an oxinfer that is already running; only the coordinator's own server |
 | `ATELIER_OXINFER_BIN` | An oxinfer executable to use instead of a downloaded one (never updated; 0.0.16 or newer) |
 | `ATELIER_NO_UPDATE` | `1`: oxinfer is not asked to update itself (and atelier does not look for a newer atelier) |
 | `ATELIER_NO_COORDINATOR` | Switches the [coordinator](coordinator.md) off, and the local model with it |

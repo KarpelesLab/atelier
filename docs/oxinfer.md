@@ -29,6 +29,10 @@ may do is the server's call: an **admin** key manages the server (loads,
 unloads, downloads, cancels); a **user** key runs the models and reads
 their state.
 
+`--local` uses such a server rather than start one, and an oxinfer of
+yours already running on the machine too (see
+[An oxinfer that is already running](local.md#an-oxinfer-that-is-already-running)).
+
 ## The tools' models
 
 ```toml

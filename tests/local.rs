@@ -268,6 +268,9 @@ impl Bench {
             .env(FAKE_LOG, self.dir.join("fake.log"))
             // The server is stopped a second after its last user leaves.
             .env("ATELIER_LOCAL_IDLE", "1")
+            // Only the bench's server: not an oxinfer the machine runs, nor
+            // another test's.
+            .env("ATELIER_LOCAL_EXISTING", "0")
             .env("ATELIER_BASE_URL", "http://127.0.0.1:9")
             .env("ATELIER_APPROVE", "all")
             .env("HOME", self.dir.join("home"))

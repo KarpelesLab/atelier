@@ -61,6 +61,9 @@ pub const ENV_ACCEPT: &str = "ATELIER_LOCAL_ACCEPT";
 /// How many seconds the server is kept with nobody using it (a minute when
 /// unset): read by the coordinator when it starts.
 pub const ENV_IDLE: &str = "ATELIER_LOCAL_IDLE";
+/// `0`: use only the coordinator's own server, never one found running
+/// (see [`existing`]).
+pub const ENV_EXISTING: &str = "ATELIER_LOCAL_EXISTING";
 
 /// The release archives are tens of megabytes.
 const DOWNLOAD_TIME: Duration = Duration::from_secs(900);
@@ -458,12 +461,13 @@ pub struct Local {
     /// The model, and the name the server knows it by.
     pub model: Model,
     pub id: String,
-    /// `http://127.0.0.1:<port>/v1`.
+    /// `http://127.0.0.1:<port>/v1`, or the server found running.
     pub base_url: String,
-    pub key: String,
-    /// What tells the coordinator the server has a user.
+    pub key: Option<String>,
+    /// What tells the coordinator the server has a user (none for a server
+    /// it did not start).
     #[cfg(unixlike)]
-    _lease: crate::coord::infer::Lease,
+    _lease: Option<crate::coord::infer::Lease>,
 }
 
 /// `$XDG_DATA_HOME/atelier/oxinfer` (else `~/.local/share/…`): the program.
@@ -956,25 +960,30 @@ pub(crate) fn answers(port: u16, key: &str) -> bool {
 }
 
 /// The server's HTTP interface: oxinfer's management API (`/api/web/…`),
-/// which lists, fetches and loads models. It is on loopback and takes the
-/// key, which only the user's own ateliers are given.
+/// which lists, fetches and loads models. The coordinator's server is on
+/// loopback and takes the key only the user's own ateliers are given; one
+/// already running (see [`existing`]) takes the key atelier has for it, or
+/// none.
 #[derive(Debug, Clone)]
 pub struct Api {
-    port: u16,
-    key: String,
+    /// `http://host:port`.
+    root: String,
+    key: Option<String>,
 }
 
 impl Api {
     /// One request; the answer's JSON, or the error oxinfer gave.
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-        let url = format!("http://127.0.0.1:{}{path}", self.port);
+        let url = format!("{}{path}", self.root);
         let mut req = rsurl::Request::new(method, &url)
             .with_context(|| format!("building request for {url}"))?
-            .header("authorization", &format!("Bearer {}", self.key))
             .header("accept", "application/json")
             .connect_timeout(Duration::from_secs(5))
             // The plan of a download lists a repository over the network.
             .max_time(Duration::from_secs(120));
+        if let Some(key) = &self.key {
+            req = req.header("authorization", &format!("Bearer {key}"));
+        }
         if let Some(body) = body {
             req = req
                 .header("content-type", "application/json")
@@ -1024,8 +1033,67 @@ pub struct Server {
     pub api: Api,
     /// The version of the oxinfer that runs.
     pub version: String,
+    /// What keeps the coordinator's server up while this session uses it;
+    /// `None` for a server atelier did not start (see [`existing`]).
     #[cfg(unixlike)]
-    lease: crate::coord::infer::Lease,
+    lease: Option<crate::coord::infer::Lease>,
+}
+
+fn existing_allowed() -> bool {
+    std::env::var(ENV_EXISTING).map_or(true, |v| v != "0")
+}
+
+/// An oxinfer server that is already running, for a session to use rather
+/// than have the coordinator start another: a provider of the session's
+/// that is one (`[oxinfer] provider`, else the first), else one of this
+/// user's processes on this machine (see [`crate::oxinfer::running`]). Not
+/// the coordinator's own, which [`server`] joins with a lease. `say` is told
+/// which, and of a key atelier made itself there.
+pub fn existing(
+    settings: &crate::settings::OxinferSettings,
+    say: &mut dyn FnMut(&str),
+) -> Result<Option<Server>> {
+    if !existing_allowed() {
+        return Ok(None);
+    }
+    let own = running_server().map(|(api, ..)| api.root);
+    if let Ok(found) = crate::oxinfer::server(settings)
+        && own.as_deref() != Some(found.root.as_str())
+    {
+        say(&format!("using {}", found.label()));
+        return Ok(Some(Server {
+            api: Api {
+                root: found.root.clone(),
+                key: found.provider.key()?,
+            },
+            version: found.info["version"].as_str().unwrap_or("?").to_string(),
+            #[cfg(unixlike)]
+            lease: None,
+        }));
+    }
+    let own_port = own
+        .as_deref()
+        .and_then(|r| r.rsplit(':').next())
+        .and_then(|p| p.parse().ok());
+    let Some(found) = crate::oxinfer::running::find(own_port) else {
+        return Ok(None);
+    };
+    say(&format!(
+        "using the oxinfer {} already running at {} (pid {})",
+        found.info["version"].as_str().unwrap_or("?"),
+        found.root,
+        found.process.pid
+    ));
+    let key = crate::oxinfer::running::key_for(&found, say)?;
+    Ok(Some(Server {
+        api: Api {
+            root: found.root.clone(),
+            key,
+        },
+        version: found.info["version"].as_str().unwrap_or("?").to_string(),
+        #[cfg(unixlike)]
+        lease: None,
+    }))
 }
 
 /// The server, started by the coordinator if none is running, with this
@@ -1056,11 +1124,11 @@ pub fn server(bin: &Path, say: &mut dyn FnMut(&str)) -> Result<Server> {
         .context("the local model's server did not start")?;
     Ok(Server {
         api: Api {
-            port: endpoint.port,
-            key: endpoint.key,
+            root: format!("http://127.0.0.1:{}", endpoint.port),
+            key: Some(endpoint.key),
         },
         version: endpoint.version,
-        lease,
+        lease: Some(lease),
     })
 }
 
@@ -1080,8 +1148,8 @@ fn running_server() -> Option<(Api, String, u64)> {
     let status = crate::coord::infer::status(&run_dir().ok()?)?;
     (status["state"] == "up").then_some(())?;
     let api = Api {
-        port: u16::try_from(status["port"].as_u64()?).ok()?,
-        key: status["key"].as_str()?.to_string(),
+        root: format!("http://127.0.0.1:{}", status["port"].as_u64()?),
+        key: Some(status["key"].as_str()?.to_string()),
     };
     let version = status["version"].as_str().unwrap_or("?").to_string();
     Some((api, version, status["leases"].as_u64().unwrap_or(0)))
@@ -1265,7 +1333,7 @@ impl Server {
         Ok(Local {
             model: model.clone(),
             id,
-            base_url: format!("http://127.0.0.1:{}/v1", self.api.port),
+            base_url: format!("{}/v1", self.api.root),
             key: self.api.key,
             #[cfg(unixlike)]
             _lease: self.lease,
@@ -1352,8 +1420,8 @@ pub fn run_command(args: &[String]) -> Result<()> {
             match &server {
                 Some((api, version, users)) => {
                     println!(
-                        "server: oxinfer {version} on 127.0.0.1:{}, used by {}",
-                        api.port,
+                        "server: oxinfer {version} on {}, used by {}",
+                        api.root.trim_start_matches("http://"),
                         match users {
                             1 => "1 atelier".to_string(),
                             n => format!("{n} ateliers"),
@@ -1368,10 +1436,41 @@ pub fn run_command(args: &[String]) -> Result<()> {
                         );
                     }
                 }
-                None => println!("server: not running"),
+                None => match existing_allowed()
+                    .then(|| crate::oxinfer::running::find(None))
+                    .flatten()
+                {
+                    Some(found) => println!(
+                        "server: oxinfer {} already running at {} (pid {}), not atelier's: \
+                         --local uses it rather than start another",
+                        found.info["version"].as_str().unwrap_or("?"),
+                        found.root,
+                        found.process.pid
+                    ),
+                    None => println!("server: not running"),
+                },
             }
         }
         Some("download") => {
+            // A server already running fetches it, into its own cache.
+            if running_server().is_none()
+                && let Some(server) = existing(&user.oxinfer, &mut say)?
+            {
+                let report = server.api.report();
+                let (model, why) = resolve(&user, report.as_ref());
+                if let Some(why) = why {
+                    eprintln!("{why}");
+                }
+                let plan = server.plan(report.as_ref(), &model)?;
+                for line in plan.lines(&model) {
+                    eprintln!("{line}");
+                }
+                if plan.download_gb.is_none() {
+                    println!("{} is already there", model.source());
+                    return Ok(());
+                }
+                return server.download(&model, &mut say);
+            }
             let bin = binary(&mut say)?;
             make_current(&bin, update_allowed(), &mut say)?;
             let report = report(&bin);
