@@ -41,6 +41,7 @@ pub mod mcp;
 pub mod memory;
 pub mod oauth;
 pub mod own;
+pub mod oxinfer;
 pub mod permissions;
 pub mod preflight;
 pub mod provider;

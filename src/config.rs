@@ -234,6 +234,7 @@ impl Config {
             None => self.providers.push(provider),
         }
         self.model = format!("{}/{model}", crate::provider::LOCAL_PROVIDER);
+        crate::oxinfer::set_providers(&self.providers);
     }
 
     /// Lay the model tables of `atelier.toml` over the environment: the
@@ -313,6 +314,7 @@ impl Config {
         }
 
         self.prices = merged_prices(project, user);
+        crate::oxinfer::set_providers(&self.providers);
         warnings
     }
 

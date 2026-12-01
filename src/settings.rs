@@ -83,6 +83,10 @@ pub struct Settings {
     /// project's to choose.
     #[serde(default, skip_serializing_if = "LocalSettings::is_unset")]
     pub local: LocalSettings,
+    /// What atelier uses of an oxinfer server: which provider is one, and
+    /// the model of each kind its tools run (see [`crate::oxinfer`]).
+    #[serde(default, skip_serializing_if = "OxinferSettings::is_unset")]
+    pub oxinfer: OxinferSettings,
     /// This instance among the others (see [`crate::coord`]).
     #[serde(default, skip_serializing_if = "CoordinatorSettings::is_unset")]
     pub coordinator: CoordinatorSettings,
@@ -234,6 +238,36 @@ pub struct LocalSettings {
 impl LocalSettings {
     fn is_unset(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `[oxinfer]`: an [oxinfer](https://github.com/KarpelesLab/oxinfer) server
+/// among the providers, and its models by kind.
+///
+/// ```toml
+/// [oxinfer]
+/// provider = "ox"                 # default: the first provider that is one
+/// image = "kromoss-dmd2"          # a model id, repo id or catalog preset
+/// speech = "unsloth/orpheus-3b-0.1-ft"
+/// ```
+///
+/// A kind left unset is the server's best model of that kind: one loaded,
+/// else one on its disks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OxinferSettings {
+    /// The `[[provider]]` (or `local`, `env`) that is the oxinfer server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// A model per kind (`image`, `speech`, `transcription`, `embedding`,
+    /// `video`, `depth`, `isolation`, `ocr`, `chat`).
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
+}
+
+impl OxinferSettings {
+    /// Nothing set: as a file without the table.
+    pub fn is_unset(&self) -> bool {
+        self.provider.is_none() && self.models.is_empty()
     }
 }
 
@@ -831,6 +865,14 @@ impl Settings {
                 max_background: p.agents.max_background.or(u.agents.max_background),
             },
             local: u.local.clone(),
+            oxinfer: OxinferSettings {
+                provider: pick(&p.oxinfer.provider, &u.oxinfer.provider),
+                models: {
+                    let mut models = u.oxinfer.models.clone();
+                    models.extend(p.oxinfer.models.clone());
+                    models
+                },
+            },
             coordinator: CoordinatorSettings {
                 wake: p.coordinator.wake.or(u.coordinator.wake),
                 wake_max: p.coordinator.wake_max.or(u.coordinator.wake_max),
