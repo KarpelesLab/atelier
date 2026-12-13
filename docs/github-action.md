@@ -17,10 +17,10 @@ Linux runners have them all) and runs on **Linux x86_64 and arm64** — the
 platforms atelier publishes binaries for; elsewhere the install step stops
 with a message.
 
-> **Status.** The scripts are tested against fixture events, a stub `gh` and
-> a stub `atelier` (`tests/action.rs`), and checked with `shellcheck` in CI.
-> They have **not yet been run on a real runner against the real GitHub
-> API**; see [what is not verified](#what-is-not-verified-yet).
+> **Status.** CI runs this checkout's composite action in prompt mode with
+> the freshly built binary and a local model fixture. The review and comment
+> tests use GitHub event fixtures. Posting to the live GitHub API still
+> [needs verification](#what-is-not-verified-yet).
 
 ## Quick start: review pull requests
 
@@ -500,6 +500,14 @@ reproducible job.
 
 ## What is not verified yet
 
+[CI](../.github/workflows/ci.yml) packages the Linux binary it just built,
+creates a checksum list and runs `uses: ./` with read-only repository
+permissions. A [loopback server](../tests/action_smoke.py) serves the
+release, checks the model name and prompt, and streams a two-line answer.
+The next step checks the composite action's `result` and `exit-code` outputs.
+This exercises the install, runner input mapping and headless run without
+model credentials or posting to GitHub.
+
 Tested without GitHub (`tests/action.rs`: fixture events, a stub `gh` that
 records request bodies, a stub `atelier`, real `git` on a throwaway
 repository): the install and its checksum failures, the mapping of findings
@@ -508,7 +516,7 @@ review is refused, the authorization gate, the fork and
 `pull_request_target` refusals, hostile text passing through as data, and
 which variables reach atelier.
 
-Only a real runner can confirm:
+The following still need live verification.
 
 - that GitHub's API accepts the request bodies as built (review with
   `line`/`side` comments, `PUT` on an earlier review, replies to review
@@ -518,8 +526,7 @@ Only a real runner can confirm:
 - the shallow-checkout path (`git fetch --unshallow` on a default
   `actions/checkout`), and fetching `refs/pull/<n>/head` with the
   credentials `actions/checkout` leaves;
-- `$GITHUB_ACTION_PATH`, the composite `env:` mapping, `::add-mask::` and
-  `::stop-commands::` as the runner implements them;
+- how the runner handles `::add-mask::` and `::stop-commands::` in the log;
 - the release download itself (`releases/latest` redirect, asset names) and
   the arm64 runner;
 - GitHub Enterprise Server, which is untried.

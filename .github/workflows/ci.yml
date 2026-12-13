@@ -17,8 +17,12 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -29,6 +33,47 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: build
         run: cargo build --all-targets
+      - name: Package the CI binary and start a local model
+        id: fixture
+        run: |
+          release="$RUNNER_TEMP/releases/download/ci"
+          mkdir -p "$release"
+          gzip -1c target/debug/atelier > "$release/atelier-$(uname -m)-linux.gz"
+          (cd "$release" && sha256sum *.gz > SHA256SUMS)
+          python3 tests/action_smoke.py "$RUNNER_TEMP/releases" > "$RUNNER_TEMP/action-url" 2> "$RUNNER_TEMP/action.log" &
+          for i in {1..100}; do
+            if [ -s "$RUNNER_TEMP/action-url" ]; then
+              cat "$RUNNER_TEMP/action-url" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          cat "$RUNNER_TEMP/action.log"
+          exit 1
+      - name: Run this checkout's composite action
+        id: smoke
+        uses: ./
+        timeout-minutes: 2
+        env:
+          ATELIER_ACTION_RELEASES_URL: ${{ steps.fixture.outputs.url }}
+        with:
+          version: ci
+          mode: prompt
+          permission-mode: plan
+          prompt: Check the local action fixture
+          model: smoke-test
+          base-url: ${{ steps.fixture.outputs.url }}/v1
+          max-turns: 1
+          github-token: ''
+      - name: Check the action's outputs
+        if: always() && steps.fixture.outcome == 'success'
+        env:
+          RESULT: ${{ steps.smoke.outputs.result }}
+          EXIT_CODE: ${{ steps.smoke.outputs.exit-code }}
+        run: |
+          cat "$RUNNER_TEMP/action.log"
+          test "$EXIT_CODE" = 0
+          test "$(printf '%s' "$RESULT")" = $'Local answer\nSecond line'
       - name: test
         run: cargo test
 
