@@ -60,6 +60,14 @@ receive
         cmd
     }
 
+    fn install_npm_link(&self) -> PathBuf {
+        let dir = self.0.join(".npm-global/bin");
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("codex");
+        std::os::unix::fs::symlink("../../codex", &link).unwrap();
+        link
+    }
+
     fn requests(&self) -> Vec<Value> {
         lines(&fs::read(self.0.join("requests")).unwrap())
     }
@@ -81,6 +89,41 @@ fn lines(bytes: &[u8]) -> Vec<Value> {
 fn success(out: Output) -> Vec<Value> {
     assert!(out.status.success(), "{out:?}");
     lines(&out.stdout)
+}
+
+#[test]
+fn doctor_prefers_override_then_path_then_npm() {
+    let project = Project::new("");
+    let npm = project.install_npm_link();
+    let dir = project.0.join("bin");
+    fs::create_dir(&dir).unwrap();
+    let on_path = dir.join("codex");
+    let mut doctor = project.command();
+    doctor
+        .env("PATH", &dir)
+        .args(["doctor", "--codex", "--offline", "--json"]);
+    let check = |cmd: &mut Command, expected: &std::path::Path| {
+        let output = success(cmd.output().unwrap());
+        let backend = output[0]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "backend")
+            .unwrap();
+        assert_eq!(
+            backend["detail"],
+            format!("Codex CLI at {} (--codex)", expected.display())
+        );
+    };
+
+    fs::write(&on_path, "not executable").unwrap();
+    doctor.env_remove("ATELIER_CODEX_BIN");
+    check(&mut doctor, &npm);
+    fs::set_permissions(&on_path, fs::Permissions::from_mode(0o700)).unwrap();
+    check(&mut doctor, &on_path);
+    let explicit = project.0.join("codex");
+    doctor.env("ATELIER_CODEX_BIN", &explicit);
+    check(&mut doctor, &explicit);
 }
 
 #[test]
@@ -147,8 +190,11 @@ done
             .ends_with("one")
     );
     assert_eq!(req[4]["params"]["threadId"], "thread-1");
+    project.install_npm_link();
     let out = project
         .command()
+        .env_remove("ATELIER_CODEX_BIN")
+        .env("PATH", project.0.join("project"))
         .env("ATELIER_BACKEND", "codex")
         .args(["-c", "-p", "three", "--output-format", "json"])
         .output()

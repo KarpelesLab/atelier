@@ -413,7 +413,7 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
         } else {
             format!("ATELIER_BACKEND={command}")
         };
-        match on_path(bin) {
+        match config::cli_path(bin) {
             Some(path) => report.ok(
                 "backend",
                 format!("{name} CLI at {} ({why})", path.display()),
@@ -492,19 +492,6 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
         );
     }
     cfg
-}
-
-/// The full path of `bin` if it can be run: as given when it names a path,
-/// else the first match on `PATH`.
-fn on_path(bin: &str) -> Option<std::path::PathBuf> {
-    let candidate = Path::new(bin);
-    if candidate.components().count() > 1 {
-        return candidate.is_file().then(|| candidate.to_path_buf());
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(bin))
-        .find(|p| p.is_file())
 }
 
 /// Whether the endpoint answers `GET /models`, how fast, and whether the

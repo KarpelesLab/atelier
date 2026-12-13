@@ -44,6 +44,7 @@
 //! provider to exist at all.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -57,6 +58,44 @@ pub const DEFAULT_BASE_URL: &str = "http://192.168.0.50:11400/v1";
 pub const DEFAULT_MODEL: &str = "qwen3.8-unc:q4";
 /// Default Claude Code executable for the Claude backend.
 pub const DEFAULT_CLAUDE_BIN: &str = "claude";
+
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unixlike)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+/// Resolve an explicit CLI path or find the first executable on `PATH`.
+pub(crate) fn cli_path(bin: &str) -> Option<PathBuf> {
+    let candidate = Path::new(bin);
+    if candidate.components().count() > 1 {
+        return executable(candidate).then(|| candidate.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|p| executable(p))
+}
+
+fn default_codex_bin() -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && Path::new(&home).is_absolute()
+    {
+        let npm = Path::new(&home).join(".npm-global/bin/codex");
+        if executable(&npm) && cli_path("codex").is_none() {
+            return npm.display().to_string();
+        }
+    }
+    "codex".into()
+}
 
 /// The variants that exist without a `[variant.*]` table: reasoning effort.
 const BUILTIN_VARIANTS: [&str; 3] = ["low", "medium", "high"];
@@ -162,9 +201,10 @@ impl Config {
     /// Build config from the environment, falling back to defaults.
     ///
     /// - `ATELIER_BACKEND`    — `claude` for the Claude backend (also selected
-    ///   by `--claude`), `codex` for Codex (`ATELIER_CODEX_BIN` selects the
-    ///   executable, default `codex`). Anything else or unset
-    ///   means OpenAI-compatible
+    ///   by `--claude`), `codex` for Codex. Anything else or unset means
+    ///   OpenAI-compatible
+    /// - `ATELIER_CODEX_BIN` — Codex executable (default `codex` on `PATH`,
+    ///   then `~/.npm-global/bin/codex`)
     /// - `ATELIER_BASE_URL`   — endpoint base (default [`DEFAULT_BASE_URL`])
     /// - `ATELIER_MODEL`      — model (default [`DEFAULT_MODEL`]); with the
     ///   Claude backend, passed as `--model` only when set
@@ -188,7 +228,7 @@ impl Config {
         let configured = env("ATELIER_BACKEND");
         let selected = flag.or(configured.as_deref());
         let (backend, model) = if selected == Some("codex") {
-            let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(|| "codex".into());
+            let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(default_codex_bin);
             let label = model_env.clone().unwrap_or_else(|| "codex".into());
             (
                 Backend::Codex {

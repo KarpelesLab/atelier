@@ -13,9 +13,10 @@ atelier --codex --mode plan -p "Explain the build" --output-format json
 atelier --codex -p "Summarize the changes" --output-format stream-json
 ```
 
-Set `ATELIER_BACKEND=codex` to use Codex by default. If `codex` is outside
-`PATH`, set `ATELIER_CODEX_BIN` to its executable path. The doctor checks
-the executable. Try `codex app-server --help` to check protocol availability.
+Set `ATELIER_BACKEND=codex` to use Codex by default. Atelier looks for
+`codex` on `PATH`, then checks `~/.npm-global/bin/codex`. Set
+`ATELIER_CODEX_BIN` to override both. Run `atelier doctor --codex` to see
+which executable Atelier found.
 
 ## Conversations and models
 
