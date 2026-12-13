@@ -838,6 +838,7 @@ impl Hub {
             "pid": self.record.pid,
             "started": self.record.started,
             "backend": session["backend"],
+            "conversation_id": state.snapshot.status["conversation_id"],
             "model": session["model"],
             "mode": session["mode"],
             "turn": match state.running { Some(Running::Turn(turn)) => Some(turn), _ => None },
@@ -983,15 +984,18 @@ impl Hub {
             let mut state = lock(&self.state);
             // A cleared conversation must lose its dashboard excerpts
             // and any in-memory CLI reply along with its transcript.
-            if snapshot.history.is_empty()
-                && snapshot.codex_thread.is_none()
-                && snapshot.claude_session.is_none()
+            let previous = &state.snapshot.status["conversation_id"];
+            let switched = previous.is_string() && *previous != snapshot.status["conversation_id"];
+            if switched
+                || (snapshot.history.is_empty()
+                    && snapshot.codex_thread.is_none()
+                    && snapshot.claude_session.is_none())
             {
                 state.last_prompt.clear();
                 state.last_reply.clear();
                 state.last_error.clear();
             }
-            let changed = state.snapshot.describe != snapshot.describe;
+            let changed = switched || state.snapshot.describe != snapshot.describe;
             state.snapshot = snapshot;
             if !changed || state.remotes.is_empty() {
                 return;

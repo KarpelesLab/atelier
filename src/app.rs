@@ -298,22 +298,12 @@ pub fn run(args: &[String]) -> Result<u8> {
             own::Start::Exit(code) => return Ok(code),
         }
     }
-    let saved_backend = cli
-        .saved
-        .as_ref()
-        .map(|(id, _)| {
-            session::archive::Archive::at(&root)?
-                .load(id)
-                .map(|book| book.info.backend)
-        })
-        .transpose()?;
-    let backend = backend.or_else(|| {
-        saved_backend.as_deref().map(|name| match name {
-            "codex" | "claude" => name,
-            _ => "openai",
-        })
-    });
-    let mut session = with_local(open(backend, mode, None, false)?, cli.local)?;
+    let mut session = open_selected(
+        backend,
+        mode,
+        cli.local,
+        cli.saved.as_ref().map(|(id, _)| id.as_str()),
+    )?;
     // The saved session is its owner's: a run that is not, next to one
     // that is, leaves the file as it finds it.
     if owning.is_none() && own::live_elsewhere(&root) {
@@ -392,6 +382,30 @@ impl agent::Ui for Quiet {
     fn notice(&mut self, text: &str) {
         eprintln!("{text}");
     }
+}
+
+/// Choose the backend associated with a saved conversation before starting
+/// any CLI, local model or project tools.
+pub(crate) fn open_selected(
+    backend: Option<&str>,
+    mode: Option<permissions::Mode>,
+    local: bool,
+    saved: Option<&str>,
+) -> Result<agent::Session> {
+    let saved_backend = saved
+        .map(|id| {
+            session::archive::Archive::at(&std::env::current_dir()?)?
+                .load(id)
+                .map(|book| book.info.backend)
+        })
+        .transpose()?;
+    let backend = backend.or_else(|| {
+        saved_backend.as_deref().map(|name| match name {
+            "codex" | "claude" | "local" => name,
+            _ => "openai",
+        })
+    });
+    with_local(open(backend, mode, None, false)?, local)
 }
 
 /// Open a session with automatic backend selection unless Claude is requested.

@@ -684,6 +684,7 @@ pub(crate) fn describe(session: &Session, cwd: &Path) -> Value {
 pub(crate) fn status(session: &Session, cwd: &Path) -> Value {
     let (context_tokens, output_tokens) = session.usage();
     let mut status = describe(session, cwd);
+    status["conversation_id"] = session.conversation_id().into();
     status["usage"] = json!({
         "context_tokens": context_tokens,
         "output_tokens": output_tokens,

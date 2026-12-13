@@ -19,7 +19,14 @@ const ACCENT: &str = "\x1b[1;36m";
 const ATTENTION: &str = "\x1b[1;33m";
 const SELECTED: &str = "\x1b[1;7m";
 
+struct Saved {
+    path: String,
+    rows: Vec<crate::session::archive::Info>,
+    selected: usize,
+}
+
 struct Draft {
+    history: bool,
     label: String,
     target: Option<Live>,
     turn: Option<u64>,
@@ -29,6 +36,7 @@ struct Draft {
 #[derive(Default)]
 struct Panel {
     board: Board,
+    saved: Option<Saved>,
     selected: usize,
     note: String,
     draft: Option<Draft>,
@@ -92,6 +100,7 @@ impl Panel {
         }
         let verb = if e.turn.is_some() { "Steer" } else { "Prompt" };
         self.draft = Some(Draft {
+            history: false,
             label: format!("{verb} {} · pid {}", e.name, e.pid),
             target: Some(live.clone()),
             turn: e.turn,
@@ -100,13 +109,19 @@ impl Panel {
         self.note.clear();
     }
 
-    fn project(&mut self) {
+    fn project(&mut self, history: bool) {
         if self.launching.is_some() {
             self.note = "A project is still starting".into();
             return;
         }
-        self.note = "Blank opens the current directory and resumes any saved conversation".into();
+        self.note = if history {
+            "Blank browses saved conversations for the current directory"
+        } else {
+            "Blank opens the current directory and resumes any saved conversation"
+        }
+        .into();
         self.draft = Some(Draft {
+            history,
             label: "Project directory".into(),
             target: None,
             turn: None,
@@ -150,7 +165,24 @@ impl Panel {
                 let draft = self.draft.take().unwrap();
                 let text = draft.input.text();
                 self.note = match draft.target {
-                    None => match crate::manager::launch(text.trim()) {
+                    None if draft.history => {
+                        let path = text.trim();
+                        match crate::manager::directory(path)
+                            .and_then(|dir| crate::session::archive::Archive::at(&dir)?.list())
+                        {
+                            Ok(rows) if rows.is_empty() => "No saved conversations here".into(),
+                            Ok(rows) => {
+                                self.saved = Some(Saved {
+                                    path: path.to_owned(),
+                                    rows,
+                                    selected: 0,
+                                });
+                                String::new()
+                            }
+                            Err(e) => format!("Cannot open history · {e:#}"),
+                        }
+                    }
+                    None => match crate::manager::launch(text.trim(), None) {
                         Ok(rx) => {
                             self.launching = Some(rx);
                             "Starting managed session…".into()
@@ -162,6 +194,30 @@ impl Panel {
                         Err(e) => format!("Could not confirm delivery · {e:#}"),
                     },
                 };
+            }
+            _ => {}
+        }
+    }
+
+    fn pick(&mut self, key: Key) {
+        let Some(saved) = &mut self.saved else { return };
+        match key {
+            Key::Esc | Key::Ctrl('c' | 'd') | Key::Char('q') => self.saved = None,
+            Key::Down | Key::Char('j') => saved.selected = (saved.selected + 1) % saved.rows.len(),
+            Key::Up | Key::Char('k') => {
+                saved.selected = (saved.selected + saved.rows.len() - 1) % saved.rows.len()
+            }
+            Key::Enter | Key::Char('f') => {
+                let id = &saved.rows[saved.selected].id;
+                self.note =
+                    match crate::manager::launch(&saved.path, Some((id, key == Key::Char('f')))) {
+                        Ok(rx) => {
+                            self.launching = Some(rx);
+                            "Starting managed session…".into()
+                        }
+                        Err(e) => format!("Cannot start · {e:#}"),
+                    };
+                self.saved = None;
             }
             _ => {}
         }
@@ -183,6 +239,29 @@ impl Panel {
                 );
             }
         };
+        if let Some(saved) = &self.saved {
+            let capacity = usize::from(rows.saturating_sub(3)).max(1);
+            let offset = (saved.selected + 1).saturating_sub(capacity);
+            line(
+                0,
+                ACCENT,
+                &format!(
+                    " Saved conversations · {} · {}",
+                    saved.rows.len(),
+                    saved.path
+                ),
+            );
+            for (i, item) in saved.rows.iter().enumerate().skip(offset).take(capacity) {
+                let style = if i == saved.selected { SELECTED } else { "" };
+                line(1 + (i - offset) as u16, style, &format!(" {}", item.line()));
+            }
+            line(
+                rows.saturating_sub(1),
+                term::REVERSE,
+                " ↑↓ move  Enter resume  f fork  Esc back ",
+            );
+            return buf;
+        }
         let sessions = &self.board.sessions;
         let waiting = sessions.iter().filter(|e| e.waiting()).count();
         let running = sessions.iter().filter(|e| e.state == "working").count();
@@ -261,8 +340,11 @@ impl Panel {
                     detail + 2,
                     term::DIM,
                     &format!(
-                        " {} VM workers   {} shell jobs   {} subagents",
-                        entry.workers, entry.jobs, entry.agents
+                        " {} VM workers   {} shell jobs   {} subagents   {}",
+                        entry.workers,
+                        entry.jobs,
+                        entry.agents,
+                        entry.conversation_id.as_deref().unwrap_or_default()
                     ),
                 );
                 let label = match entry.state.as_str() {
@@ -329,7 +411,7 @@ impl Panel {
                 bottom,
                 term::REVERSE,
                 &pad_to(
-                    " ↑↓ move  w waiting  Enter open  m message  n new  x close  r refresh  q quit",
+                    " ↑↓ move  w waiting  Enter open  m message  n new  h history  x close  q quit",
                     width,
                 ),
             );
@@ -406,6 +488,8 @@ pub(crate) fn run() -> Result<()> {
                 } else {
                     "Left session running".into()
                 };
+            } else if panel.saved.is_some() {
+                panel.pick(key);
             } else if panel.draft.is_some() {
                 panel.edit(key);
             } else {
@@ -419,7 +503,8 @@ pub(crate) fn run() -> Result<()> {
                         let _ = refresh.try_send(());
                     }
                     Key::Char('m') => panel.compose(),
-                    Key::Char('n') => panel.project(),
+                    Key::Char('n') => panel.project(false),
+                    Key::Char('h') => panel.project(true),
                     Key::Char('x') => panel.ask_close(),
                     Key::Enter => {
                         if let Some(live) = panel

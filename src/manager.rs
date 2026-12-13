@@ -16,7 +16,7 @@ usage: atelier manager [list | --json]
 
 Open the live session dashboard. Enter opens the selected session.
 Answer questions, approve tools or send work there. Ctrl-D returns here.
-Press m to send work or n to open a project in the background.
+Press m to send work, n to open a project or h to browse its saved conversations.
 Use x to close an idle managed session. Leaving Manager keeps sessions running.
 Use list for a text snapshot, or --json for a machine-readable snapshot.
 With redirected input or output, the default is list.";
@@ -31,6 +31,7 @@ pub(crate) struct Board {
 pub(crate) struct Entry {
     pub id: Option<String>,
     pub pid: u32,
+    pub conversation_id: Option<String>,
     pub since: u64,
     pub name: String,
     pub project: String,
@@ -85,6 +86,7 @@ impl Entry {
         };
         Self {
             id: peer["id"].as_str().map(str::to_owned),
+            conversation_id: s["conversation_id"].as_str().map(str::to_owned),
             pid: record
                 .as_ref()
                 .map_or_else(|| peer["pid"].as_u64().unwrap_or(0) as u32, |r| r.pid),
@@ -219,11 +221,11 @@ impl Board {
 pub(crate) fn run(args: &[String]) -> Result<u8> {
     match args {
         #[cfg(tui)]
-        [s] if s == "--host" => {
+        [s, rest @ ..] if s == "--host" => {
             // stdout is a startup handshake only. Losing the dashboard
             // does not end a managed session.
             use std::io::Write;
-            let result = crate::app::finish(host());
+            let result = crate::app::finish(host(rest));
             if let Err(e) = &result {
                 let _ = writeln!(std::io::stdout(), "{}", json!({"error":format!("{e:#}")}));
             }
@@ -250,29 +252,32 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
 /// A background session owns its project exactly as a terminal would. Do
 /// not start any project code before the coordinator grants the claim.
 #[cfg(tui)]
-fn host() -> Result<()> {
+fn host(args: &[String]) -> Result<()> {
+    let selected = match args {
+        [] => None,
+        [op, id] if matches!(op.as_str(), "--resume" | "--fork") => {
+            Some((id.as_str(), op == "--fork"))
+        }
+        _ => anyhow::bail!("invalid selection for managed session"),
+    };
     let root = std::env::current_dir()?;
     match own::start(&root, own::Kind::Managed, None, false)? {
         own::Start::Go { .. } => {}
         own::Start::InUse(live) => anyhow::bail!("Project already open · pid {}", live.record.pid),
         _ => anyhow::bail!("Could not claim project"),
     }
-    let mut session = crate::app::with_local(crate::app::open_session(false, None)?, false)?;
-    session.resume();
+    let mut session = crate::app::open_selected(None, None, false, selected.map(|(id, _)| id))?;
+    if let Some((id, fork)) = selected {
+        session.select_saved(id, fork)?;
+    } else {
+        session.resume();
+    }
     session.start_hooks(false);
     crate::tui::run_session(session, true)
 }
 
 #[cfg(tui)]
-pub(crate) fn launch(path: &str) -> Result<std::sync::mpsc::Receiver<Result<u32>>> {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    ensure!(
-        !coord::disabled(),
-        "coordinator disabled by {}",
-        coord::ENV_DISABLE
-    );
+pub(crate) fn directory(path: &str) -> Result<std::path::PathBuf> {
     let project = match path {
         "" => std::env::current_dir()?,
         "~" => std::env::var_os("HOME").context("HOME is unset")?.into(),
@@ -284,9 +289,30 @@ pub(crate) fn launch(path: &str) -> Result<std::sync::mpsc::Receiver<Result<u32>
     .canonicalize()
     .context("opening project directory")?;
     ensure!(project.is_dir(), "choose a directory");
+    Ok(project)
+}
+
+#[cfg(tui)]
+pub(crate) fn launch(
+    path: &str,
+    saved: Option<(&str, bool)>,
+) -> Result<std::sync::mpsc::Receiver<Result<u32>>> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    ensure!(
+        !coord::disabled(),
+        "coordinator disabled by {}",
+        coord::ENV_DISABLE
+    );
+    let project = directory(path)?;
     let dir = std::path::absolute(coord::runtime_dir().context("no coordinator directory")?)?;
-    let mut child = Command::new(crate::app::helper_exe()?)
-        .args(["manager", "--host"])
+    let mut cmd = Command::new(crate::app::helper_exe()?);
+    cmd.args(["manager", "--host"]);
+    if let Some((id, fork)) = saved {
+        cmd.args([if fork { "--fork" } else { "--resume" }, id]);
+    }
+    let mut child = cmd
         .env(coord::ENV_DIR, dir)
         .current_dir(project)
         .process_group(0)

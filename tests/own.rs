@@ -817,6 +817,7 @@ fn a_start_that_cannot_ask_is_refused_and_touches_nothing() {
     let mut owner = Piped::repl(&mock, &dir, &[]);
     owner.line("say one");
     owner.wait_for("re: one");
+    wait_idle(&dir);
     wait_until("the session to be saved", || {
         state_dir(&dir).join("session.json").exists()
     });
@@ -1522,6 +1523,7 @@ fn serve_puts_the_choice_to_its_client() {
     let mut owner = Piped::repl(&mock, &dir, &[]);
     owner.line("say one");
     owner.wait_for("re: one");
+    wait_idle(&dir);
     wait_until("the session to be saved", || {
         state_dir(&dir).join("session.json").exists()
     });
@@ -3747,4 +3749,42 @@ fn manager_cli_stream(backend: &str) -> Vec<u8> {
         ));
     }
     s.into_bytes()
+}
+
+#[test]
+fn manager_history_picker_can_fork_a_saved_session_without_changing_the_source() {
+    let mock = echo();
+    let dir = project("managed-history");
+    let _guard = Managed(&dir);
+    let run = |args: &[&str]| {
+        let out = atelier(&mock.base_url(), &dir, args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    run(&["-p", "savedviolet"]);
+    let sessions = || serde_json::from_slice::<Vec<Value>>(&run(&["sessions", "--json"])).unwrap();
+    let original = sessions()[0]["id"].clone();
+    let mut term = Term::start(&mock, &dir, &["manager"]);
+    term.wait_for("Atelier Manager");
+    term.keys(b"h\r");
+    term.wait_for("Saved conversations");
+    term.wait_for("savedviolet");
+    term.keys(b"f");
+    term.wait_for("Managed session ready");
+    let id = board(&mock, &dir)["sessions"][0]["conversation_id"].clone();
+    assert!(id.is_string() && id != original);
+    term.line("mbranchviolet");
+    term.wait_for("Last reply   re: branchviolet");
+    let all = sessions();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .any(|s| s["id"] == id && s["parent"] == original && s["turns"] == 2)
+    );
+    assert!(all.iter().any(|s| s["id"] == original && s["turns"] == 1));
+    term.keys(b"xy");
+    term.wait_for("Closing managed session");
+    wait_until("managed project released", || record(&dir).is_none());
+    term.keys(b"q");
+    assert_eq!(term.exit(), 0);
 }
