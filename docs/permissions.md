@@ -507,6 +507,14 @@ result telling the agent to report what it needed — unless the
 [approval reviewer](#the-approval-reviewer) is on, which then judges it.
 Nothing it does is saved as an "always" rule.
 
+## The Codex backend
+
+The [Codex backend](codex.md#tools-and-permissions) offers atelier's tools
+over MCP. Their calls go through the same checks as usual. Codex also has
+native tools, and only the native calls that Codex sends for approval can
+be checked against atelier's rules. See the [mode mapping](codex.md#tools-and-permissions)
+before relying on a rule for a particular command or file.
+
 ## The Claude backend
 
 Atelier's own tools reach claude as `mcp__atelier__<tool>` and run through

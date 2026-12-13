@@ -24,7 +24,7 @@ when that variable is unset), the project's laid over yours — see
 
 Strongest first:
 
-1. **Flags and the session** — `--mode`, `--claude`, and what a command
+1. **Flags and the session** — `--mode`, `--claude`, `--codex`, and what a command
    changes for the running session (`/model`, `/mode`, `/review`, `/config`);
 2. **Environment variables** — each overrides the one setting it names (the
    [table below](#environment-variables));
@@ -94,12 +94,13 @@ record a decision outside both files.
 
 | Variable                  | Default                          | Read by | Meaning |
 |----------------------------|-----------------------------------|---------|---------|
-| `ATELIER_BACKEND`         | *(unset)*                        | `Config::from_env` | `claude` selects the [Claude backend](claude.md) (same as `--claude`); otherwise OpenAI-compatible |
+| `ATELIER_BACKEND`         | *(unset)*                        | `Config::from_env` | Choose [`claude`](claude.md), [`codex`](codex.md) or [`local`](local.md). The default is OpenAI-compatible |
 | `ATELIER_BACKEND=local`, `ATELIER_LOCAL_MODEL`, `ATELIER_LOCAL_ACCEPT`, `ATELIER_LOCAL_IDLE`, `ATELIER_LOCAL_EXISTING`, `ATELIER_OXINFER_BIN` | *(unset)* | `local` | The [model on this machine](local.md): select it, name the model, agree to its download unattended, the server's idle time, `0` not to use an oxinfer already running, use your own oxinfer |
+| `ATELIER_CODEX_BIN`       | `codex`                          | `Config::from_env` | Codex CLI executable for `--codex` |
 | `ATELIER_CLAUDE_BIN`      | `claude`                         | `Config::from_env` | Claude backend: the Claude Code executable to launch |
 | `ATELIER_CLAUDE_BUILTINS` | *(unset)*                        | `Config::from_env` | Claude backend: `keep` leaves claude's own file/shell/fetch tools on next to atelier's (default: switched off — see [claude.md](claude.md#tools)) |
 | `ATELIER_BASE_URL`        | `http://192.168.0.50:11400/v1`   | `Config::from_env` | OpenAI-compatible endpoint base; every request path is appended to it. This endpoint is the provider named `env` — see [providers](#provider--named-endpoints) |
-| `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | `Config::from_env` | The main model: a model id, or `provider/model#variant` (see [addressing a model](#addressing-a-model)). Wins over `[models] main` and `[defaults] model`. Claude backend: passed as `--model` when set (e.g. `opus`, `sonnet`); unset leaves the choice to claude |
+| `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | `Config::from_env` | The main model: a model id, or `provider/model#variant` (see [addressing a model](#addressing-a-model)). Wins over `[models] main` and `[defaults] model`. Claude backend: passed as `--model` when set (e.g. `opus`, `sonnet`); unset leaves the choice to claude. Codex also picks its own model unless this variable is set |
 | `ATELIER_API_KEY`         | *(unset)*                        | `Config::from_env` | Bearer token of the `env` provider; sent to it as `Authorization: Bearer <key>` when set to a non-empty value |
 | `ATELIER_APPROVE`         | *(unset)*                        | `agent::Session::new` | `all`, `yes`, or `1` disables every approval prompt for the session: the `yolo` [mode](permissions.md#modes). Meant for headless/CI runs — `--print` asks nobody, so without it (or an allow rule) a call that needs approval is denied |
 | `ATELIER_MODE`            | *(unset)*                        | `main`, `permissions::Mode::from_env` | The permission [mode](permissions.md#modes) to start in: `plan`, `ask-edits`, `auto-edit` (the default) or `yolo`. Overridden by `--mode`; overrides `ATELIER_APPROVE` and `[defaults] mode`. Any other value is an error |
@@ -493,7 +494,7 @@ request](sessions.md#the-shape-of-a-request)).
 With the ChatGPT backend (the Responses API) `reasoning_effort` is sent as
 `reasoning.effort` and `max_tokens` as `max_output_tokens`; the other
 options are sent as written. Variants and providers don't apply to the
-[Claude backend](claude.md), where claude calls its own models.
+[Claude](claude.md) or [Codex](codex.md) conversations. Each CLI calls its own models.
 
 ## Usage and cost: `[[price]]`, `atelier stats`, `/usage`
 
@@ -550,8 +551,8 @@ matching entry wins, a `provider/model` one before a bare one.
 
 There are no budgets or limits: this only counts.
 
-With the [Claude backend](claude.md), claude makes and bills the requests,
-so nothing is logged; `/usage` shows the token counts claude reports
+With [Claude](claude.md) or [Codex](codex.md), the CLI makes the model
+requests. They stay out of the usage log. `/usage` shows the counts the CLI reports
 (context at its latest request, output over the session).
 
 ## `[review]`

@@ -39,6 +39,7 @@ project's path:
 $XDG_STATE_HOME/atelier/projects/<project>/     (else ~/.local/state/atelier/projects/<project>/)
 ├─ session.json      the conversation, for --continue
 ├─ claude-session    the Claude backend's session id
+├─ codex-thread      the Codex backend's thread id
 ├─ todos.json        the todo tool's list
 ├─ memory/           the project's memory notes
 ├─ tool-output/      output a tool cut short, kept whole

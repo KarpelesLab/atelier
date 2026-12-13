@@ -6,7 +6,7 @@ another program driving an agent — lives *outside* atelier and talks to it
 through this protocol.
 
 ```sh
-atelier serve [--claude] [--continue] [--mode MODE] [--approval-timeout SECS] [--attach | --take-over | --cancel]
+atelier serve [--claude | --codex] [--continue] [--mode MODE] [--approval-timeout SECS] [--attach | --take-over | --cancel]
 atelier serve --listen WHERE [--allow-origin ORIGIN]... [--max-sessions N] [the flags above]
 ```
 
@@ -20,7 +20,8 @@ slash commands.
 
 | Flag | Meaning |
 |------|---------|
-| `--claude` | Use the [Claude backend](claude.md). The protocol is the same on every backend |
+| `--claude` | Use the [Claude backend](claude.md) |
+| `--codex` | Use the [Codex backend](codex.md) |
 | `-c`, `--continue` | Resume this directory's saved session first (see [Sessions](sessions.md)) |
 | `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, `ask-edits`, `auto-edit` (default), `yolo` |
 | `--approval-timeout SECS` | How long an [`approval/request`](#approvalrequest) or a [`question/request`](#questionrequest) waits for the client's answer. Without it they wait for as long as it takes |
@@ -192,7 +193,7 @@ Result:
   disconnect. Within a version, fields and methods are only ever added:
   ignore what you don't know.
 - `session.backend` is `openai` (any OpenAI-compatible endpoint), `chatgpt`
-  (signed in with ChatGPT) or `claude`. `session.tools` are the tools
+  (signed in with ChatGPT), `claude` or `codex`. `session.tools` are the tools
   advertised to the model, configured MCP servers' included: they are
   connected during `initialize`, and what connecting had to report follows
   as [`event/idle`](#eventidle) notifications.
@@ -217,7 +218,7 @@ and closes with [`turn/ended`](#turnended).
 |-------|-|-|
 | `text` | required | The prompt |
 | `images` | optional | Images to attach: file paths or `data:` URLs |
-| `max_turns` | optional | Stop the turn after this many model requests (status `max_turns`). With the Claude backend the cap is claude's own and applies from when claude is launched |
+| `max_turns` | optional | Stop the turn after this many model requests (status `max_turns`). With the Claude backend the cap is claude's own and applies from when claude is launched. Omit this field with Codex, which cannot enforce it |
 
 Result: `{"turn": 1}`. Turn ids count up from 1.
 
@@ -359,7 +360,8 @@ for the end of the conversation, then with `before` set to the result's
 | `first` | The `index` of the first item returned (pass it as `before` for the page above) |
 | `total` | Items in the whole conversation |
 | `more` | There are items before `first` |
-| `stored` | Whether atelier keeps this session's conversation: `false` with the Claude backend (below) |
+| `stored` | Whether atelier keeps this session's conversation: `false` with the CLI backends (below) |
+| `codex_thread` | Codex thread ID, once there is one |
 | `claude_session` | Claude backend: the id of the Claude Code session, once there is one |
 
 The items:
@@ -404,7 +406,8 @@ conversation is atelier's and this is all of it. With the
 own store: atelier has no messages to return, so `items` is empty,
 `stored` is `false`, and `claude_session` names the Claude Code session
 (the one `--continue` resumes) for a client that wants to read that
-transcript itself.
+transcript itself. The [Codex backend](codex.md) works the same way,
+with `codex_thread` identifying the thread.
 
 ### `settings/get`
 
@@ -633,7 +636,7 @@ show (see [Addressing a model](configuration.md#addressing-a-model)).
 
 | Field | Meaning |
 |-------|---------|
-| `backend` | As in `initialize`: `openai`, `chatgpt` or `claude` |
+| `backend` | As in `initialize`: `openai`, `chatgpt`, `claude` or `codex` |
 | `current.model` | The main model as addressed (`provider/model#variant`, or any part of it): what `/model` takes |
 | `current.label` | The same as `session/status`'s `model` (`chatgpt:<model>` when signed in with ChatGPT) |
 | `current.provider`, `current.id` | The provider that serves it and the id it is sent as. `provider` is `null` when signed in with ChatGPT, which is its own endpoint |
@@ -646,7 +649,7 @@ show (see [Addressing a model](configuration.md#addressing-a-model)).
 | `roles[].own` | The role has a model of its own, rather than falling back towards the main one |
 | `variants[]` | The known variants (`low`, `medium`, `high` and the `[variant.*]` tables) with the request fields each stands for |
 
-With the Claude backend, which picks and calls its own models, `providers`,
+With either CLI backend (Claude or Codex), `providers`,
 `roles` and `variants` are empty and `current` has only `label` and `model`
 (the others `null`).
 
@@ -736,9 +739,8 @@ This session's model requests, tokens and cost — `/usage`.
 | `cost` | From the [`[[price]]`](configuration.md#usage-and-cost-price-atelier-stats-usage) tables; `null` when no request of the row has a price. With `priced_requests` < `requests` it is a lower bound |
 | `total` | The same sums over all rows |
 
-With the Claude backend, claude makes and bills the requests: `by_model` is
-empty and `total` all zeros; `context_tokens` and `output_tokens` are what
-claude reported.
+With either CLI backend, `by_model` is empty and `total` holds zeros.
+`context_tokens` and `output_tokens` are the counts the CLI reported.
 
 ### `memory/list`
 

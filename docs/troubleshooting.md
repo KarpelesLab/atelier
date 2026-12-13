@@ -51,7 +51,7 @@ What each check looks at:
 |-------|-----------------|
 | `version` | The version, the release target (or "built from source"), and the OS/architecture |
 | `project config`, `user config` | `./atelier.toml` and `~/.config/atelier/atelier.toml`: present or not, and whether they parse. A file that does not parse is **ignored as a whole** by a session (with one warning at startup); the report names the key at fault — `defaults.context_limit`, `mcp[1]`, `hooks[0].timeout_secs` — or, for a syntax error, the parser's message |
-| `backend`, `model` | Where requests go and under which model name, and what decided each: an environment variable, `[defaults]` in `atelier.toml`, or the built-in default. Says whether an API key is set, never the key. When signed in with ChatGPT, says so (requests then go to OpenAI, not to the configured endpoint). `--claude` checks the Claude backend instead: that the executable is on `PATH` |
+| `backend`, `model` | Where requests go and under which model name, and what decided each: an environment variable, `[defaults]` in `atelier.toml`, or the built-in default. Says whether an API key is set, never the key. When signed in with ChatGPT, says so (requests then go to OpenAI, not to the configured endpoint). `--claude` and `--codex` check that the selected CLI executable can be found |
 | `endpoint`, `model offered` | `GET <base>/models`: whether it answered, how long it took (connect timeout 5 s), and whether the configured model is in the list — a warning when it is not, since some servers serve one model under any name. Skipped with `--offline` |
 | `instructions` | The [instruction files](configuration.md#instruction-files) that load at startup, in order, with sizes |
 | `memory`, `skills`, `commands`, `agents` | How many of each a session would find; files that were skipped are named with the reason |
@@ -104,8 +104,8 @@ It only shows the first request of a turn. Later ones are that request plus
 the conversation so far; `ATELIER_DEBUG=1` prints every request body to
 stderr as it is sent, when you need those.
 
-Not available with the [Claude backend](claude.md): there claude assembles
-the request, and atelier only adds a context block to your message.
+With [Claude](claude.md) and [Codex](codex.md), the CLI assembles the
+request, so `debug prompt` is unavailable.
 
 Exit status: 0, or 1 when the request could not be built (a blocking hook,
-the Claude backend), 2 for a usage error.
+a CLI backend), 2 for a usage error.

@@ -24,8 +24,8 @@ is the plan of record; it changes as we build.
   OpenAI's official **Sign in with ChatGPT** (SIWC) open-source OAuth is
   supported (`/login`) — it runs on the user's own ChatGPT plan via the
   Responses API. Separately, atelier can act as a frontend for the user's own
-  installed Claude Code CLI ([docs/claude.md](docs/claude.md)): the
-  unmodified `claude` binary does its own auth and model calls. First-class
+  installed [Claude Code](docs/claude.md) or [Codex](docs/codex.md) CLI.
+  Each CLI handles its own authentication and model calls. First-class
   target is our own server at `http://192.168.0.50:11400/v1` (currently serving
   `qwen3.8-unc:q4`, `qwen3-coder:30b`, `gpt-oss:120b`, `qwen3.8:27b`,
   `qwen3:0.6b`, …). **Default test/dev model: `qwen3.8-unc:q4`** — it is

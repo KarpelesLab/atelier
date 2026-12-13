@@ -16,6 +16,9 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
   a separate backend over the Responses API, distinct from the
   bring-your-own-API default above. See
   [docs/chatgpt.md](docs/chatgpt.md).
+- **Use your Codex CLI.** `--codex` connects to `codex app-server` over
+  JSON-RPC for streaming, tool approvals and resumable conversations.
+  See [docs/codex.md](docs/codex.md).
 - **Or front your Claude Code.** `--claude` makes atelier a frontend for your
   own installed Claude Code CLI: the unmodified `claude` binary does its own
   auth and model calls. See [docs/claude.md](docs/claude.md).
@@ -136,6 +139,7 @@ first conversation, the REPL/TUI fallback).
 | [Sign in with ChatGPT](docs/chatgpt.md) | `/login`/`/logout`, the Responses API backend, token storage |
 | [A model on this machine](docs/local.md) | `atelier --local`: no key, no subscription — oxinfer fetched and run for you by the coordinator, one server for all your sessions, each with its model: Qwen3.8 27B at the precision the machine can hold (text and images); `/local`, `atelier local` |
 | [oxinfer servers](docs/oxinfer.md) | An oxinfer server among the providers, recognized at startup: its cluster's members, models and catalog, loading and downloading (`/oxinfer`, `atelier oxinfer`, the `oxinfer/*` queries), and what it does before the first token shown as progress |
+| [Codex backend](docs/codex.md) | Use `--codex` with your Codex CLI, including headless JSON, sessions and tool permissions |
 | [Claude backend](docs/claude.md) | `--claude`: driving your Claude Code CLI from atelier |
 | [Coordinator](docs/coordinator.md) | How running ateliers find and message each other: `/peers`, `/send`, topics, asking another agent and getting its answer, advisory locks on paths, the `peer*` tools |
 
@@ -160,7 +164,9 @@ src/
 ├─ events.rs      the event payloads --print's stream-json and serve share
 ├─ schema.rs      the JSON Schema subset behind --output-schema
 ├─ provider/      OpenAI-compatible client: streaming chat, tool-calls, vision
-├─ claude/        Claude backend: drives the `claude` CLI; serves it atelier's tools (mcp-serve)
+├─ claude/        Claude Code CLI over stream-json
+├─ codex/         Codex app-server over stdio JSON-RPC
+├─ cli_bridge.rs, cli_bridge/   child processes and the MCP tool relay for both CLIs
 ├─ agent/         agent loop, conversation state, turn orchestration, compaction
 ├─ tools/         built-in tools + registry (read/write/edit/multiedit/bash/…)
 ├─ js/            the `node` tool: mediated JS runtime (fs, console, network)

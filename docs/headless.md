@@ -321,8 +321,8 @@ agent](agents.md)'s (`read`, `grep`, `glob`, `ls`, `tree`, `symbols`,
 `web_fetch`, `web_search`) — no `bash`, no editing, no subagents. Nothing is saved: the
 session kept for `--continue` is neither read nor replaced. Approvals and
 [hooks](hooks.md) apply as in any headless run. It runs on atelier's own
-loop only — not with the [Claude backend](claude.md), whose tools atelier
-cannot restrict.
+loop only. The [Claude](claude.md) and [Codex](codex.md) CLIs have native
+tools outside this read-only tool set.
 
 **What it reports.** Defects with consequences (correctness, security, data
 loss, concurrency, API misuse) that it could confirm against the code — no
@@ -398,6 +398,18 @@ atelier -p --output-format stream-json "run the linters" |
 # Cost of a run.
 atelier -p --output-format json "refactor foo" | jq '{num_steps, usage}'
 ```
+
+## With the Codex backend
+
+Use `atelier --codex -p "…"` with the usual JSON formats. The
+[Codex backend](codex.md) keeps the same thread for successive
+`--input-format stream-json` prompts. It rejects `--max-turns` because
+Codex controls the number of model requests.
+
+The initial model label is `ATELIER_MODEL` or `codex`. The result's
+`num_steps` counts distinct Codex usage reports, with a minimum of one
+per started turn. Output token counts cover the prompt. Atelier checks
+`--output-schema` itself and asks Codex to judge `--goal` in the thread.
 
 ## With the Claude backend
 
