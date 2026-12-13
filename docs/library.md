@@ -49,8 +49,9 @@ fn main() -> std::process::ExitCode {
 - **[`app::open_session`]** sets up a `Session` in the current directory
   exactly as the program does: configuration from the environment and the
   `atelier.toml` files, the built-in tools, permission rules, project trust,
-  the link to the other instances on the machine. Its arguments are
-  `--claude` and the permission mode.
+  the link to the other instances on the machine. Pass `false` for normal
+  [main AI selection](configuration.md#main-ai) or `true` to request Claude.
+  The second argument is the permission mode.
 - **[`Ui`]** is how a turn talks to the interface: streamed text and
   reasoning, tool calls and their results, file changes
   (`file_change`, with the before and after), approvals (`ask_approval`),

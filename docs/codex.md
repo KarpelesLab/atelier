@@ -1,22 +1,23 @@
 # Codex backend
 
-Run `atelier --codex` to use your installed Codex CLI from atelier. Codex
-handles authentication, model requests, the agent loop and conversation
-storage. Sign in with `codex login` if needed. Atelier's `/login` belongs to
+Atelier detects your installed Codex CLI. To always use it as the
+[main AI](configuration.md#main-ai), choose `codex` in `/config` or set
+`backend = "codex"` under `[defaults]`. Codex handles authentication,
+model requests, the agent loop and conversation storage. Sign in with `codex login` if needed. Atelier's `/login` belongs to
 the separate [ChatGPT backend](chatgpt.md).
 
 ```sh
-atelier doctor --codex
-atelier --codex
-atelier --codex --continue
-atelier --codex --mode plan -p "Explain the build" --output-format json
-atelier --codex -p "Summarize the changes" --output-format stream-json
+atelier doctor --offline
+atelier
+atelier --continue
+atelier --mode plan -p "Explain the build" --output-format json
+atelier -p "Summarize the changes" --output-format stream-json
 ```
 
-Set `ATELIER_BACKEND=codex` to use Codex by default. Atelier looks for
-`codex` on `PATH`, then checks `~/.npm-global/bin/codex`. Set
-`ATELIER_CODEX_BIN` to override both. Run `atelier doctor --codex` to see
-which executable Atelier found.
+Atelier looks for `codex` on `PATH`, then checks `~/.npm-global/bin/codex`. Set
+`ATELIER_CODEX_BIN` to override both. Run `atelier doctor --offline` to see
+which executable Atelier found. A Codex session can launch
+[Claude workers](workers.md#choosing-a-worker) with `"agent":"claude"`.
 
 ## Conversations and models
 
@@ -73,7 +74,7 @@ matching `turn/completed`. See [the bridge](../src/codex/mod.rs) and
 [event handling](../src/codex/events.rs).
 
 Programs driving atelier use the usual [headless JSON](headless.md),
-[`atelier serve --codex`](protocol.md) or [`atelier acp --codex`](acp.md).
+[`atelier serve`](protocol.md) or [`atelier acp`](acp.md).
 The output uses atelier's event format. For scripts that want the raw Codex
 event stream directly, Codex also offers
 [`codex exec --json`](https://developers.openai.com/codex/noninteractive/).

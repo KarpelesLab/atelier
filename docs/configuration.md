@@ -20,6 +20,45 @@ atelier has two configuration layers:
 when that variable is unset), the project's laid over yours — see
 [Precedence](#precedence) for how, table by table.
 
+## Main AI
+
+Run `atelier` without a backend flag. `atelier doctor --offline` shows the
+selected main AI and, in delegate mode, the available worker CLIs.
+
+Choose **backend** in [`/config`](#config) or set it in your user file,
+`~/.config/atelier/atelier.toml` or `$XDG_CONFIG_HOME/atelier/atelier.toml`.
+
+```toml
+[defaults]
+backend = "auto"
+```
+
+| Value | Main conversation |
+|---|---|
+| `auto` | Preserve a configured endpoint or Atelier sign-in, then try Codex, Claude Code and finally the built-in OpenAI-compatible endpoint in that order |
+| `codex` | [Codex CLI](codex.md) over app-server JSON-RPC |
+| `claude` | [Claude Code](claude.md) over streaming JSON |
+| `openai` | Atelier's own loop, using your OpenAI-compatible endpoint or an existing [ChatGPT sign-in](chatgpt.md) |
+| `local` | Run a model on this machine with [oxinfer](local.md) |
+
+Auto selection keeps Atelier's own loop when you set `ATELIER_BASE_URL` or
+`ATELIER_API_KEY`, configure `[defaults] provider`, `[defaults] model` or
+`[models] main` in your file or a trusted project, or sign in through
+`/login`. `ATELIER_MODEL` alone passes the model name to the selected AI.
+`atelier review` uses Atelier's own loop in auto mode.
+
+Atelier checks each CLI on `PATH`, then `~/.npm-global/bin/codex` or
+`~/.local/bin/claude`. An explicit binary path takes priority. Detection
+checks executables without running a model or checking an account.
+
+A [trusted project](trust.md) can set `[defaults] backend` for that project.
+`ATELIER_BACKEND` overrides both files. Existing `--codex`, `--claude` and
+`--local` flags still work as one-run overrides. An explicitly selected
+CLI must be installed. Changes take effect when you start a new session.
+
+The main AI can choose a different installed CLI on each
+[`vm_task`](workers.md#choosing-a-worker) call.
+
 ## Precedence
 
 Strongest first:
@@ -59,6 +98,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 
 | Table / key | Read from | Combined how | Why |
 |-------------|-----------|--------------|-----|
+| `[defaults] backend` | both | per key, project requires [trust](trust.md) | selects the main AI for new sessions |
 | `[defaults] model`, `provider`, `context_limit`, `mcp_tool_budget`, `parallel_tools` | both | per key | |
 | `[defaults] mode`, `approve` | both | one setting per file; the project's only if at least as careful as yours | a repository must not loosen the mode you chose; its `yolo` is [gated](trust.md) |
 | `[review]` | both | per key | |
@@ -80,7 +120,8 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[local]` | yours only | | what to download and run is not a repository's to choose |
 | `[[diagnostics]]` | the project's only | | checkers run the project's build (`cargo check` runs build scripts), and a list replaces detection: one list for every project would be wrong for most |
 
-**Where writes go.** `/config`, `/review`, `/mcp add`/`/mcp remove` and
+The **backend** row in `/config` writes your user file.
+The other rows, `/review`, `/mcp add`/`/mcp remove` and
 "always" at an approval prompt write the **project's** file. `/mcp remove`
 does not touch your file: a server configured there is removed by editing
 it. [`settings/set`](protocol.md#settingsset) writes **your** file by
@@ -94,13 +135,13 @@ record a decision outside both files.
 
 | Variable                  | Default                          | Read by | Meaning |
 |----------------------------|-----------------------------------|---------|---------|
-| `ATELIER_BACKEND`         | *(unset)*                        | `Config::from_env` | Choose [`claude`](claude.md), [`codex`](codex.md) or [`local`](local.md). The default is OpenAI-compatible |
+| `ATELIER_BACKEND` | `auto` | `Config::startup` | Override the [main AI](#main-ai) with `auto`, `codex`, `claude`, `openai` or `local` |
 | `ATELIER_BACKEND=local`, `ATELIER_LOCAL_MODEL`, `ATELIER_LOCAL_ACCEPT`, `ATELIER_LOCAL_IDLE`, `ATELIER_LOCAL_EXISTING`, `ATELIER_OXINFER_BIN` | *(unset)* | `local` | The [model on this machine](local.md): select it, name the model, agree to its download unattended, the server's idle time, `0` not to use an oxinfer already running, use your own oxinfer |
 | `ATELIER_NIXVM_BIN` | `/pkg/main/app-emulation.nixvm.core/bin/nixvm` | `workers` | Executable for [Azusa workers](workers.md) |
-| `ATELIER_WORKER` | Same as the CLI backend, otherwise Codex if detected or Claude | `workers` | Choose `codex` or `claude` inside the guest |
-| `ATELIER_WORKER_BIN` | The selected CLI's Linux executable | `workers` | Override the executable copied into Azusa |
-| `ATELIER_CODEX_BIN`       | `codex` on `PATH`, then `~/.npm-global/bin/codex` | `Config::from_env` | Codex CLI executable for `--codex` |
-| `ATELIER_CLAUDE_BIN`      | `claude`                         | `Config::from_env` | Claude backend: the Claude Code executable to launch |
+| `ATELIER_WORKER` | Main CLI if available, then Codex or Claude | `workers` | Default worker when `vm_task` omits `agent`. Accepts `codex` or `claude` |
+| `ATELIER_WORKER_BIN` | Default worker's Linux executable | `workers` | Override the executable for the default worker only |
+| `ATELIER_CODEX_BIN` | `codex` on `PATH`, then `~/.npm-global/bin/codex` | `config` | Codex executable for main sessions and workers |
+| `ATELIER_CLAUDE_BIN` | `claude` on `PATH`, then `~/.local/bin/claude` | `config` | Claude Code executable for main sessions and workers |
 | `ATELIER_CLAUDE_BUILTINS` | *(unset)*                        | `Config::from_env` | Claude backend: `keep` leaves claude's own file/shell/fetch tools on next to atelier's (default: switched off — see [claude.md](claude.md#tools)) |
 | `ATELIER_BASE_URL`        | `http://192.168.0.50:11400/v1`   | `Config::from_env` | OpenAI-compatible endpoint base; every request path is appended to it. This endpoint is the provider named `env` — see [providers](#provider--named-endpoints) |
 | `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | `Config::from_env` | The main model: a model id, or `provider/model#variant` (see [addressing a model](#addressing-a-model)). Wins over `[models] main` and `[defaults] model`. Claude backend: passed as `--model` when set (e.g. `opus`, `sonnet`); unset leaves the choice to claude. Codex also picks its own model unless this variable is set |
@@ -277,6 +318,7 @@ variable when set:
 
 ```toml
 [defaults]
+backend = "auto"            # overridden by ATELIER_BACKEND
 model = "qwen3-coder:30b"   # overridden by ATELIER_MODEL, and by [models] main
 provider = "local"          # the provider a bare model name is on (default: env)
 approve = false             # overridden by ATELIER_APPROVE
@@ -893,14 +935,15 @@ network = ["crates.io", "*.crates.io"]
 
 ## `/config`
 
-`/config` opens a settings view covering the model, auto-approve, the context
-limit, review mode, and the [pre-flight summary](permissions.md#pre-flight-summary-bash-only). In the inline TUI it's a full-screen editor
-(alternate screen) — edit the values and save & exit to write the ones you
-changed to the project's `atelier.toml` (one left as it was is not copied
-there, so a value from your user-global file stays yours); in the plain REPL, which has no alternate screen, it instead
-prints a read-only text summary of the same settings. Either way it shows
-the active **backend** — the configured chat/completions endpoint, or
-`chatgpt:<model>` while [signed in with ChatGPT](chatgpt.md) via `/login`.
+The terminal editor shows the active backend in the title. Highlight
+**backend** and use Space or Enter to cycle through [main AI](#main-ai)
+choices. Save with `s`, `q` or Esc. This row updates your user file for
+the next session. Changing it alone leaves the project file untouched.
+
+The model, auto-approve, context limit, review mode and
+[pre-flight summary](permissions.md#pre-flight-summary-bash-only) are
+saved in the project file when changed. The plain REPL prints a
+read-only summary of the active settings.
 
 A program driving atelier through [`atelier serve`](protocol.md) has no such
 screen: it reads the settings, with the file, variable or flag each value

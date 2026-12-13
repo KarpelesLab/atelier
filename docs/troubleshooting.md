@@ -51,7 +51,8 @@ What each check looks at:
 |-------|-----------------|
 | `version` | The version, the release target (or "built from source"), and the OS/architecture |
 | `project config`, `user config` | `./atelier.toml` and `~/.config/atelier/atelier.toml`: present or not, and whether they parse. A file that does not parse is **ignored as a whole** by a session (with one warning at startup); the report names the key at fault — `defaults.context_limit`, `mcp[1]`, `hooks[0].timeout_secs` — or, for a syntax error, the parser's message |
-| `backend`, `model` | Where requests go and under which model name, and what decided each: an environment variable, `[defaults]` in `atelier.toml`, or the built-in default. Says whether an API key is set, never the key. When signed in with ChatGPT, says so (requests then go to OpenAI, not to the configured endpoint). `--claude` and `--codex` check that the selected CLI executable can be found |
+| `backend`, `model` | The [main AI](configuration.md#main-ai), how it was selected, and which model it uses. Checks the CLI path or shows the configured endpoint and whether an API key or ChatGPT sign-in is present |
+| `VM worker` | In delegate mode, lists available CLI executables and the default when [`vm_task`](workers.md#choosing-a-worker) omits `agent` |
 | `endpoint`, `model offered` | `GET <base>/models`: whether it answered, how long it took (connect timeout 5 s), and whether the configured model is in the list — a warning when it is not, since some servers serve one model under any name. Skipped with `--offline` |
 | `instructions` | The [instruction files](configuration.md#instruction-files) that load at startup, in order, with sizes |
 | `memory`, `skills`, `commands`, `agents` | How many of each a session would find; files that were skipped are named with the reason |

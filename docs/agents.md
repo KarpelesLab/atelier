@@ -1,7 +1,8 @@
 # Subagents
 
 In [delegate mode](workers.md), the main agent uses `vm_task` to launch
-standalone CLI workers in Azusa. The ordinary `task` tool described below
+standalone CLI workers in Azusa. It can [choose Codex or Claude](workers.md#choosing-a-worker)
+per task, independently of its own backend. The ordinary `task` tool described below
 is available in the other modes on Atelier's own model loop.
 
 A subagent is a second conversation the agent starts for one piece of work:
@@ -491,10 +492,10 @@ mode and rules, and its prompts are answered in its own terminal.
 
 ## With the Claude backend
 
-`task` and these agents belong to atelier's own loop. With `--claude`, claude
-runs the loop and has subagents of its own (its `Agent` tool, which atelier
-leaves on, and `.claude/agents`), so atelier's `task` tool is not offered to
-it. `/agents` still lists what atelier would run.
+`task` and these agents belong to Atelier's own loop. Claude Code uses its
+own `Agent` tool and `.claude/agents` outside delegate mode. In delegate
+mode the host uses Atelier's `vm_task` to launch Azusa workers. `/agents`
+still lists what Atelier would run.
 
 ## Not yet
 

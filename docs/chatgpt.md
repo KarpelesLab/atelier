@@ -4,10 +4,14 @@
 plan** instead of an API key. It's OpenAI's own sanctioned, open-source OAuth
 flow for this (authorization-code + PKCE, no client secret) — not a
 reverse-engineered client — so it's a deliberate, separate backend alongside
-atelier's default "bring your own API" mode (any OpenAI-compatible
+atelier's "bring your own API" mode (any OpenAI-compatible
 chat/completions endpoint via `ATELIER_BASE_URL`/`ATELIER_API_KEY`).
 
 ## Using it
+
+If Atelier detects a CLI, run `ATELIER_BACKEND=openai atelier` for the
+initial login. [Automatic selection](configuration.md#main-ai) will use
+the saved sign-in on the next start.
 
 ```
 › /login

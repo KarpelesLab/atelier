@@ -401,8 +401,9 @@ atelier -p --output-format json "refactor foo" | jq '{num_steps, usage}'
 
 ## With the Codex backend
 
-Use `atelier --codex -p "…"` with the usual JSON formats. The
-[Codex backend](codex.md) keeps the same thread for successive
+With [Codex selected](configuration.md#main-ai), use `atelier -p "…"` with
+the usual JSON formats. The [Codex backend](codex.md) keeps the same
+thread for successive
 `--input-format stream-json` prompts. It rejects `--max-turns` because
 Codex controls the number of model requests.
 
@@ -413,8 +414,7 @@ per started turn. Output token counts cover the prompt. Atelier checks
 
 ## With the Claude backend
 
-With `--claude` (see [Claude backend](claude.md)) the same flags apply, with
-these differences:
+When [Claude Code](claude.md) is selected, the same flags apply with a few differences.
 
 - `--max-turns` is handed to claude as its own `--max-turns` when it is
   launched, so the count is claude's (its agentic turns), not atelier's; a

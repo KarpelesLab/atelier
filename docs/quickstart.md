@@ -22,6 +22,12 @@ cargo build --release --no-default-features
 cargo run
 ```
 
+Run `atelier doctor --offline` to see which AI Atelier selected. On a
+fresh setup it looks for Codex, then Claude Code. Existing endpoint
+settings and Atelier sign-ins take priority. Choose a [main AI](configuration.md#main-ai)
+in `/config` to pin one. In Git projects the main AI can choose a
+[different worker](workers.md#choosing-a-worker) for each task.
+
 atelier treats the current working directory as the **project root**: every
 file tool, `bash`, and the `node` scripting tool are confined to it (see
 [permissions](permissions.md)). Launch it from inside the project you want to
@@ -81,14 +87,15 @@ dialog after tool calls. With no argument it reports the current state.
 
 ## Settings screen: `/config`
 
-`/config` opens a settings view for the model, auto-approve, the context
-limit, review mode, and the pre-flight summary of complex commands. In the inline TUI it's a full-screen editor; in the
-plain REPL it prints a read-only text summary of the same settings instead.
-Either way it shows the active backend — the configured endpoint, or
-`chatgpt:<model>` once you've signed in with ChatGPT. See
-[Configuration](configuration.md#config) for details.
+The terminal editor shows the active AI. Select **backend**, press Space
+to cycle through the options and save with `s`. Your choice applies to
+new sessions. The other rows edit the project settings. In the plain REPL,
+`/config` prints a read-only summary. See [Configuration](configuration.md#config).
 
 ## Sign in with ChatGPT: `/login`
+
+If a CLI is active, start Atelier with `ATELIER_BACKEND=openai atelier`
+to use Atelier's own login.
 
 ```
 › /login
@@ -168,6 +175,7 @@ stdin to EOF. You don't need to select this explicitly.
 
 | Variable                  | Default                          | Meaning |
 |----------------------------|-----------------------------------|---------|
+| `ATELIER_BACKEND` | `auto` | Main AI for new sessions. Accepts `auto`, `codex`, `claude`, `openai` and `local` |
 | `ATELIER_BASE_URL`        | `http://192.168.0.50:11400/v1`   | OpenAI-compatible endpoint base URL |
 | `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | Model id to request |
 | `ATELIER_API_KEY`         | *(unset)*                        | Optional bearer token sent as `Authorization: Bearer <key>` |

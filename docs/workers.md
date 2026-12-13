@@ -19,30 +19,44 @@ The first boot can download Azusa packages into nixvm's cache. Atelier's
 optional Rust `sandbox` feature is independent of this workflow.
 
 ```sh
-atelier doctor --offline --codex
-atelier --codex
+atelier doctor --offline
+atelier
 ```
 
 For example, ask the main agent to “Inspect issue 42, delegate a fix, run
 the regression test on the result and show me the diff before merging.”
 
-- `--codex` selects a Codex worker and `--claude` selects Claude. With
-  Atelier's own model loop the default is Codex if found, otherwise Claude.
-  `ATELIER_WORKER=codex` or `ATELIER_WORKER=claude` overrides this choice.
-  `ATELIER_WORKER_BIN` names a Linux executable for that worker. This can
-  differ from the host CLI. Atelier resolves the native executable inside
-  a standard Codex npm installation, including `~/.npm-global/bin/codex`.
-- `atelier doctor --offline` reports the starting mode and the selected
-  executable paths. It does not launch a guest or verify credentials.
-- Explicit [mode choices](permissions.md#selecting-a-mode) take precedence.
-  Use `--mode auto-edit` to restore ordinary local edits. A project file needs
-  [trust](trust.md) to switch back to host editing when delegation would
-  otherwise be the default.
+Explicit [mode choices](permissions.md#selecting-a-mode) take precedence.
+Use `--mode auto-edit` to restore ordinary local edits. A project file needs
+[trust](trust.md) to switch back to host editing when delegation would
+otherwise be the default.
 
 The guest selects [development tools](worker-environments.md) from tracked
 manifests, including Rust, Go, Node.js, Python and C/C++ build tools. Test
 the available versions with `vm_test`. Package downloads for language
 dependencies remain offline.
+
+## Choosing a worker
+
+The [main AI](configuration.md#main-ai) chooses a CLI for each `vm_task`.
+The tool lists the available values of `agent`. A Codex session can give a
+task to Claude, then ask Codex to continue from Claude's result. Each guest
+gets only the selected CLI's profile and model network access.
+
+```json
+{"agent":"claude","prompt":"Fix the parser regression and commit the change"}
+```
+
+When the main AI omits `agent`, Atelier uses `ATELIER_WORKER` if set
+(`codex` or `claude`). Otherwise it prefers the main CLI when available,
+then Codex, then Claude. An explicit choice of an unavailable worker
+fails. The main AI can still request another installed worker.
+
+`ATELIER_CODEX_BIN` and `ATELIER_CLAUDE_BIN` override the individual
+executables. Atelier finds the native Linux binary behind Codex's npm
+launcher. `ATELIER_WORKER_BIN` replaces only the default worker executable.
+`atelier doctor --offline` lists the paths without starting a guest or
+checking credentials.
 
 ## Running and reviewing jobs
 
@@ -71,7 +85,7 @@ MCP calls and ordinary `task` calls are refused even with an allow rule.
 | `vm_git` | `{"action":"list"}` | List results, including results from earlier sessions |
 | `vm_git` | `{"action":"diff","id":"<id>"}` | Review the worker's diff from the merge base. Use `log` for the commits |
 | `vm_test` | `{"from":"<id>","command":"make test"}` | Test a result without touching the host checkout |
-| `vm_task` | `{"from":"<id>","prompt":"Cover the empty input case too"}` | Continue from that revision in a fresh guest |
+| `vm_task` | `{"agent":"codex","from":"<id>","prompt":"Cover the empty input case too"}` | Continue from that revision in a fresh guest |
 | `vm_git` | `{"action":"rebase","id":"<id>"}` | Replay onto HEAD offline. Add `"onto":"<other-id>"` to combine two worker results before merging |
 | `vm_git` | `{"action":"merge","id":"<id>"}` | Request a fast-forward into a clean host checkout |
 

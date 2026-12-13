@@ -1,15 +1,20 @@
 # Claude backend
 
-With `--claude` (or `ATELIER_BACKEND=claude`), atelier stops calling a model
-API itself and instead acts as a frontend for the **Claude Code CLI you have
-already installed and signed in to**:
+Atelier detects Claude Code on `PATH` or at `~/.local/bin/claude`. Set
+`ATELIER_CLAUDE_BIN` to use another path. Choose `claude` in `/config` or
+set `backend = "claude"` under `[defaults]` to make it the
+[main AI](configuration.md#main-ai) when both CLIs are installed.
 
 ```sh
-atelier --claude                         # interactive
-ATELIER_MODEL=sonnet atelier --claude    # pick a model (passed as --model; or /model)
-atelier --claude --continue              # resume the last Claude session here
-atelier --claude -p "explain src/main.rs"
+atelier doctor --offline
+atelier
+ATELIER_MODEL=sonnet atelier
+atelier --continue
+atelier -p "explain src/main.rs"
 ```
+
+Claude Code uses its own login and calls its own models. It can launch
+[Codex workers](workers.md#choosing-a-worker) with `"agent":"codex"`.
 
 ## How it works
 

@@ -4,17 +4,18 @@ The [Agent Client Protocol](https://agentclientprotocol.com) (ACP) is how
 editors — Zed, the JetBrains IDEs, Neovim plugins — drive coding agents: the
 editor launches the agent as a subprocess and speaks JSON-RPC 2.0 with it
 over stdio. `atelier acp` is that agent. With it an editor gets atelier —
-its loop, tools, permission rules, MCP servers, hooks, either backend —
+its loop, tools, permission rules, MCP servers, hooks, configured backend —
 without atelier growing a UI.
 
 ```sh
-atelier acp [--claude | --codex] [--mode MODE] [--max-turns N]
+atelier acp [--mode MODE] [--max-turns N]
 ```
+
+Each session uses normal [main AI selection](configuration.md#main-ai).
+Omit `--max-turns` when using [Codex](codex.md).
 
 | Flag | Meaning |
 |------|---------|
-| `--claude` | Use the [Claude backend](claude.md) |
-| `--codex` | Use the [Codex backend](codex.md). Omit `--max-turns` with this backend |
 | `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, [`delegate`](workers.md) (default in Git projects), `ask-edits`, `auto-edit` (default elsewhere), `yolo`. The editor can switch it |
 | `--max-turns N` | Stop a prompt after N model requests (it ends with the stop reason `max_turn_requests`). Without it there is no limit |
 

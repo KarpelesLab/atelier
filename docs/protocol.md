@@ -6,7 +6,7 @@ another program driving an agent — lives *outside* atelier and talks to it
 through this protocol.
 
 ```sh
-atelier serve [--claude | --codex] [--continue] [--mode MODE] [--approval-timeout SECS] [--attach | --take-over | --cancel]
+atelier serve [--continue] [--mode MODE] [--approval-timeout SECS] [--attach | --take-over | --cancel]
 atelier serve --listen WHERE [--allow-origin ORIGIN]... [--max-sessions N] [the flags above]
 ```
 
@@ -20,12 +20,14 @@ slash commands.
 
 | Flag | Meaning |
 |------|---------|
-| `--claude` | Use the [Claude backend](claude.md) |
-| `--codex` | Use the [Codex backend](codex.md) |
 | `-c`, `--continue` | Resume this directory's saved session first (see [Sessions](sessions.md)) |
 | `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, [`delegate`](workers.md) (default in Git projects), `ask-edits`, `auto-edit` (default elsewhere), `yolo` |
 | `--approval-timeout SECS` | How long an [`approval/request`](#approvalrequest) or a [`question/request`](#questionrequest) waits for the client's answer. Without it they wait for as long as it takes |
 | `--attach`, `--take-over`, `--cancel` | What to do when another atelier is already running this directory's session: join it as a [remote](#a-session-shared-with-its-terminal), take it over, or exit with status 8. Without any, the client is asked: see [A session that is in use](#a-session-that-is-in-use) |
+
+Sessions use normal [main AI selection](configuration.md#main-ai).
+`session/status` reports the active backend. Use [`settings/set`](#settingsset)
+to change the preference for new sessions.
 
 Everything else — the model, the endpoint, `atelier.toml`, instruction
 files, hooks, MCP servers — is configured as for any other run (see
@@ -534,6 +536,7 @@ written the way it writes:
 
 | Key | Scopes | |
 |-----|--------|-|
+| `defaults.backend` | `user` | Accepts `auto`, `codex`, `claude`, `openai` or `local`. Returns `next_start` unless overridden by the environment or a trusted project |
 | `defaults.model` | `user`, `project` | The main model. Written to the project's file it is in effect at once, as on the screen. Written to the user's, at once when that value is the one that counts: `ATELIER_MODEL`, `[models] main` and the project's `[defaults] model` win over it (`overridden`) |
 | `defaults.context_limit` | `user`, `project` | Written to the project's file, in effect at once. Written to the user's, at once when that value is the one that counts (`ATELIER_CONTEXT_LIMIT` and the project's file win over it) |
 | `review.enabled` | `user`, `project` | As `defaults.context_limit` (`ATELIER_REVIEW` wins over both files) |
@@ -541,8 +544,9 @@ written the way it writes:
 
 - The user-global file is the default, and the place for the user's own
   choices, for every project; `scope: "project"` writes the project's, for
-  this one. The `/config` screen writes the project's file. A scope the
-  setting is not read from is refused rather than written to no effect.
+  this one. The `/config` screen writes the backend to the user file and
+  other changes to the project file. Check `scopes` in `settings/get`
+  for the files each setting can be written to.
 - `defaults.approve` (the screen's auto-approve) cannot be set: in a
   project's file it is a [gated setting](trust.md) — it switches every
   approval prompt off — and in the user-global file it would do that in
@@ -1203,7 +1207,7 @@ atelier serve --listen 127.0.0.1:8123 --allow-origin http://localhost:5173
 connections and gives each one **a session of its own, in a process of its
 own**: for every connection it lets in it starts `atelier serve` — the same
 executable, in the listener's working directory, with the listener's other
-flags (`--mode`, `--claude`, `--approval-timeout`, …) — and carries the
+flags (`--mode`, `--approval-timeout`, …) — and carries the
 messages between the two. So everything above holds unchanged on a
 connection: `initialize` first, the same methods, events and error codes.
 Sessions share nothing but the project directory and what any two atelier

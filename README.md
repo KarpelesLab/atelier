@@ -9,19 +9,14 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
 
 ## Design in one breath
 
-- **Bring your own API.** OpenAI-compatible endpoints by default — no
-  subscription backend required. HTTP is [`rsurl`](https://crates.io/crates/rsurl).
-- **Sign in with ChatGPT.** `/login` runs OpenAI's own sanctioned OAuth flow
-  so you can run atelier on your own ChatGPT plan instead of an API key —
-  a separate backend over the Responses API, distinct from the
-  bring-your-own-API default above. See
-  [docs/chatgpt.md](docs/chatgpt.md).
-- **Use your Codex CLI.** `--codex` connects to `codex app-server` over
-  JSON-RPC for streaming, tool approvals and resumable conversations.
-  See [docs/codex.md](docs/codex.md).
-- **Or front your Claude Code.** `--claude` makes atelier a frontend for your
-  own installed Claude Code CLI: the unmodified `claude` binary does its own
-  auth and model calls. See [docs/claude.md](docs/claude.md).
+- **Start with the AI you have.** Run `atelier` to detect
+  [Codex](docs/codex.md) or [Claude Code](docs/claude.md). Both use their
+  own sign-in. Pick a main AI in [`/config`](docs/configuration.md#main-ai)
+  and let it choose either installed CLI for each [Azusa task](docs/workers.md).
+- **Bring your own API.** Atelier also runs its own agent loop against
+  OpenAI-compatible endpoints using [`rsurl`](https://crates.io/crates/rsurl).
+  To [sign in with ChatGPT](docs/chatgpt.md), set `backend = "openai"`
+  under `[defaults]` and run `/login`.
 - **Minimal, append-only interface.** One input line plus a status strip;
   everything else prints to the terminal scrollback and is never redrawn.
 - **Project-scoped.** Launched inside a project directory; tools, context, and
@@ -109,6 +104,10 @@ cargo build --release   # edition 2024, MSRV 1.95
 cargo run                # launches in the current directory as project root
 ```
 
+Run `atelier doctor --offline` to check the main AI and available workers.
+Auto selection keeps your existing endpoint or Atelier sign-in. On a fresh
+setup it tries Codex first, then Claude Code.
+
 Type a message, or `/help` for commands. Set `ATELIER_BASE_URL` /
 `ATELIER_MODEL` / `ATELIER_API_KEY` to point at your own endpoint. Add
 `--continue`/`-c` to resume a saved session, or `--print`/`-p "..."` for a
@@ -148,8 +147,8 @@ first conversation, the REPL/TUI fallback).
 | [Sign in with ChatGPT](docs/chatgpt.md) | `/login`/`/logout`, the Responses API backend, token storage |
 | [A model on this machine](docs/local.md) | `atelier --local`: no key, no subscription — oxinfer fetched and run for you by the coordinator, one server for all your sessions, each with its model: Qwen3.8 27B at the precision the machine can hold (text and images); `/local`, `atelier local` |
 | [oxinfer servers](docs/oxinfer.md) | An oxinfer server among the providers, recognized at startup: its cluster's members, models and catalog, loading and downloading (`/oxinfer`, `atelier oxinfer`, the `oxinfer/*` queries), and what it does before the first token shown as progress |
-| [Codex backend](docs/codex.md) | Use `--codex` with your Codex CLI, including headless JSON, sessions and tool permissions |
-| [Claude backend](docs/claude.md) | `--claude`: driving your Claude Code CLI from atelier |
+| [Codex backend](docs/codex.md) | Codex app-server JSON-RPC, headless JSON, sessions and tool permissions |
+| [Claude backend](docs/claude.md) | Driving your Claude Code CLI from atelier |
 | [Coordinator](docs/coordinator.md) | How running ateliers find and message each other: `/peers`, `/send`, topics, asking another agent and getting its answer, advisory locks on paths, the `peer*` tools |
 
 ## Layout
