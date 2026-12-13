@@ -172,4 +172,40 @@ mod tests {
         assert!(ui.0[0].starts_with("model: opus ignored"), "{:?}", ui.0);
         assert!(ui.0[0].contains("not supported with the Claude backend"));
     }
+
+    #[test]
+    fn cli_effort_is_independent_of_the_model_and_visible_to_clients() {
+        for backend in [
+            Backend::Claude {
+                bin: "claude".into(),
+                model: None,
+                keep_builtins: false,
+            },
+            Backend::Codex {
+                bin: "codex".into(),
+                model: None,
+            },
+        ] {
+            let mut cfg = unreachable("base");
+            cfg.backend = backend;
+            let mut session = session(cfg);
+            let mut ui = Lines::default();
+            crate::agent::dispatch(&mut session, "/effort xhigh", &mut ui);
+            assert_eq!(session.main_model(), "base");
+            assert_eq!(session.claude_restart, session.is_claude());
+            let data = session.models_data(false);
+            assert_eq!(data["current"]["variant"], "xhigh");
+            assert_eq!(data["current"]["options"]["reasoning_effort"], "xhigh");
+            assert!(session.set_effort("bogus").is_err());
+            assert!(session.effort().contains("xhigh"));
+            session.set_model("other#low");
+            assert_eq!(session.main_model(), "other");
+            assert_eq!(session.models_data(false)["current"]["variant"], "low");
+            session.set_model("new");
+            assert_eq!(session.models_data(false)["current"]["variant"], "low");
+            session.set_effort("off").unwrap();
+            assert_eq!(session.main_model(), "new");
+            assert!(session.models_data(false)["current"]["variant"].is_null());
+        }
+    }
 }

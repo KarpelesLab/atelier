@@ -167,11 +167,17 @@ impl Bridge {
         Ok(lines)
     }
 
-    pub(crate) fn set_effort(&mut self, turn: &mut Turn, model: &str, level: &str) -> Result<()> {
+    pub(crate) fn set_effort(
+        &mut self,
+        turn: &mut Turn,
+        root: &Path,
+        model: &str,
+        level: &str,
+    ) -> Result<()> {
         // A null or omitted turn/start effort retains the thread's previous
         // value, even on resume. An explicit reset must send a real level.
         turn.params["effort"] = if level == "off" {
-            let config = self.request("config/read", json!({}))?;
+            let config = self.request("config/read", json!({"cwd":root}))?;
             match config["config"]["model_reasoning_effort"].as_str() {
                 Some(value) => value.into(),
                 None => self.model_list()?.into_iter()

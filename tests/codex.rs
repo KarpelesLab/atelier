@@ -352,3 +352,50 @@ fn automatic_main_choice_and_trusted_overrides() {
     );
     check(doctor.arg("--codex"), "codex (--codex)", true);
 }
+
+#[test]
+fn effort_off_uses_the_project_default_or_the_selected_models_default() {
+    for (configured, expected) in [(true, "low"), (false, "medium")] {
+        let project = Project::new(
+            r#"
+echo '{"id":2,"result":{"thread":{"id":"tid"},"model":"chosen"}}'
+receive
+if test "$CONFIGURED" = true; then
+    echo '{"id":3,"result":{"config":{"model_reasoning_effort":"low"}}}'
+    next=4
+else
+    echo '{"id":3,"result":{"config":{}}}'
+    receive
+    echo '{"id":4,"result":{"data":[{"model":"other","defaultReasoningEffort":"high"},{"model":"chosen","defaultReasoningEffort":"medium"}]}}'
+    next=5
+fi
+receive
+echo "{\"id\":$next,\"result\":{\"turn\":{\"id\":\"t\"}}}"
+echo '{"method":"turn/completed","params":{"threadId":"tid","turn":{"id":"t","status":"completed"}}}'
+"#,
+        );
+        let out = project
+            .command()
+            .env("CONFIGURED", configured.to_string())
+            .env("ATELIER_EFFORT", "off")
+            .args(["--codex", "-p", "test"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let requests = project.requests();
+        assert_eq!(requests[3]["method"], "config/read");
+        assert_eq!(
+            requests[3]["params"]["cwd"],
+            project
+                .0
+                .join("project")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let turn = requests.last().unwrap();
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["effort"], expected);
+    }
+}

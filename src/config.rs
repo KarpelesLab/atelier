@@ -165,9 +165,12 @@ impl Backend {
     }
 
     /// Keep CLI model ids intact except for an explicit effort suffix.
-    pub(crate) fn split_effort<'a>(&self, name: &'a str) -> (&'a str, Option<&'a str>) {
+    fn split_effort<'a>(&self, name: &'a str) -> (&'a str, Option<&'a str>) {
         match name.rsplit_once('#') {
-            Some((model, level)) if !model.is_empty() && self.check_effort(level).is_ok() => {
+            Some((model, level))
+                if !model.is_empty()
+                    && (level == "off" || self.effort_levels().contains(&level)) =>
+            {
                 (model, Some(level))
             }
             _ => (name, None),
@@ -336,35 +339,31 @@ impl Config {
         let model_env = env("ATELIER_MODEL");
         let configured = env("ATELIER_BACKEND");
         let selected = flag.or(configured.as_deref());
-        let (backend, model) = if selected == Some("codex") {
-            let bin = cli_bin("codex");
-            let label = model_env.clone().unwrap_or_else(|| "codex".into());
-            (
+        let (backend, model) = match selected {
+            Some("codex") => (
                 Backend::Codex {
-                    bin,
-                    model: model_env,
+                    bin: cli_bin("codex"),
+                    model: None,
                 },
-                label,
-            )
-        } else if selected == Some("claude") {
-            let bin = cli_bin("claude");
-            let label = model_env.clone().unwrap_or_else(|| "claude".to_string());
-            (
+                "codex".to_owned(),
+            ),
+            Some("claude") => (
                 Backend::Claude {
-                    bin,
-                    model: model_env,
+                    bin: cli_bin("claude"),
+                    model: None,
                     keep_builtins: matches!(
                         env("ATELIER_CLAUDE_BUILTINS").as_deref(),
                         Some("keep" | "on" | "1" | "yes")
                     ),
                 },
-                label,
-            )
-        } else {
-            (
+                "claude".to_owned(),
+            ),
+            _ => (
                 Backend::OpenAi,
-                model_env.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-            )
+                model_env
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            ),
         };
         let mut cfg = Self {
             backend,
@@ -375,12 +374,10 @@ impl Config {
             ..Self::single(Provider::from_env(base_url, api_key), model)
         };
         if cfg.backend.is_cli() {
-            let (name, suffix) = cfg.backend.split_effort(&cfg.model);
-            cfg.cli_effort = env("ATELIER_EFFORT").or_else(|| suffix.map(str::to_owned));
-            if suffix.is_some() {
-                let name = name.to_owned();
+            if let Some(name) = model_env {
                 cfg.set_cli_model(&name);
             }
+            cfg.cli_effort = env("ATELIER_EFFORT").or(cfg.cli_effort);
         }
         cfg
     }

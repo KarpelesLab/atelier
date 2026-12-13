@@ -2766,7 +2766,7 @@ impl Session {
             &self.pending_images,
         );
         if let Some(effort) = &self.cfg.cli_effort {
-            bridge.set_effort(&mut turn, &self.cfg.model, effort)?;
+            bridge.set_effort(&mut turn, &self.root, &self.cfg.model, effort)?;
         }
         self.pending_images.clear();
         let result = bridge.turn(&mut turn, ui, &mut self.runner());
