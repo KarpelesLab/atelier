@@ -85,16 +85,35 @@ pub(crate) fn cli_path(bin: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-pub(crate) fn default_codex_bin() -> String {
-    if let Ok(home) = std::env::var("HOME")
+/// CLI discovery order for main sessions and VM workers.
+pub(crate) const CLIS: [&str; 2] = ["codex", "claude"];
+
+/// Choices for [defaults] backend, in the order shown in /config.
+pub(crate) const BACKENDS: &[&str] = &["auto", "codex", "claude", "openai", "local"];
+
+/// Main sessions and workers must discover the same installations. An
+/// explicit executable is authoritative, even when it is missing.
+pub(crate) fn cli_bin(name: &str) -> String {
+    let (variable, fallback) = match name {
+        "codex" => ("ATELIER_CODEX_BIN", ".npm-global/bin/codex"),
+        "claude" => ("ATELIER_CLAUDE_BIN", ".local/bin/claude"),
+        _ => unreachable!("unknown CLI"),
+    };
+    if let Ok(bin) = std::env::var(variable)
+        && !bin.is_empty()
+    {
+        return bin;
+    }
+    if cli_path(name).is_none()
+        && let Ok(home) = std::env::var("HOME")
         && Path::new(&home).is_absolute()
     {
-        let npm = Path::new(&home).join(".npm-global/bin/codex");
-        if executable(&npm) && cli_path("codex").is_none() {
-            return npm.display().to_string();
+        let bin = Path::new(&home).join(fallback);
+        if executable(&bin) {
+            return bin.display().to_string();
         }
     }
-    "codex".into()
+    name.to_owned()
 }
 
 /// The variants that exist without a `[variant.*]` table: reasoning effort.
@@ -182,6 +201,8 @@ pub struct Config {
     /// (Claude backend).
     pub model: String,
     pub backend: Backend,
+    /// The local server also uses the OpenAI-compatible conversation loop.
+    pub(crate) start_local: bool,
     /// `ATELIER_MODEL` chose the model: `atelier.toml` doesn't get to.
     model_from_env: bool,
     /// The configured endpoints; `env` is always among them.
@@ -198,7 +219,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// Build config from the environment, falling back to defaults.
+    /// Build a standalone library configuration from environment variables.
+    /// Application startup also considers files, trust and installed CLIs.
     ///
     /// - `ATELIER_BACKEND`    — `claude` for the Claude backend (also selected
     ///   by `--claude`), `codex` for Codex. Anything else or unset means
@@ -210,7 +232,7 @@ impl Config {
     ///   Claude backend, passed as `--model` only when set
     /// - `ATELIER_API_KEY`    — bearer token (optional)
     /// - `ATELIER_CLAUDE_BIN` — Claude Code executable (default
-    ///   [`DEFAULT_CLAUDE_BIN`])
+    ///   [`DEFAULT_CLAUDE_BIN`] on PATH, then `~/.local/bin/claude`)
     /// - `ATELIER_CLAUDE_BUILTINS` — `keep` to leave claude's own file/shell/
     ///   fetch tools enabled next to atelier's (default: switched off)
     ///
@@ -220,7 +242,55 @@ impl Config {
         Self::from_env_for(claude.then_some("claude"))
     }
 
-    pub(crate) fn from_env_for(flag: Option<&str>) -> Self {
+    /// Resolve the main backend once, before registering tools. Only trusted
+    /// projects may choose where prompts are sent. A later /trust applies to
+    /// the next session, never to a conversation already in progress.
+    pub(crate) fn startup(
+        flag: Option<&str>,
+        project: Option<&Settings>,
+        user: &Settings,
+        native_default: bool,
+    ) -> anyhow::Result<(Self, String)> {
+        let env = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
+        let configured = env("ATELIER_BACKEND");
+        let (choice, reason) = if let Some(flag) = flag {
+            (flag, format!("--{flag}"))
+        } else if let Some(v) = configured.as_deref() {
+            (v, format!("ATELIER_BACKEND={v}"))
+        } else if let Some(v) = project.and_then(|s| s.defaults.backend.as_deref()) {
+            (v, "project [defaults] backend".into())
+        } else if let Some(v) = user.defaults.backend.as_deref() {
+            (v, "user [defaults] backend".into())
+        } else {
+            ("auto", "auto-detected".into())
+        };
+        anyhow::ensure!(
+            BACKENDS.contains(&choice),
+            "unknown backend {choice:?}. Choose one of {}",
+            BACKENDS.join(", ")
+        );
+        let has_main = |s: &Settings| {
+            s.defaults.provider.is_some() || s.defaults.model.is_some() || s.models.main.is_some()
+        };
+        let selected = if choice != "auto" {
+            choice
+        } else if native_default
+            || env("ATELIER_BASE_URL").is_some()
+            || env("ATELIER_API_KEY").is_some()
+            || has_main(user)
+            || project.is_some_and(has_main)
+            || crate::auth::load().is_some()
+        {
+            "openai"
+        } else {
+            CLIS.into_iter()
+                .find(|name| cli_path(&cli_bin(name)).is_some())
+                .unwrap_or("openai")
+        };
+        Ok((Self::from_env_for(Some(selected)), reason))
+    }
+
+    fn from_env_for(flag: Option<&str>) -> Self {
         let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
         let base_url = env("ATELIER_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let api_key = env("ATELIER_API_KEY");
@@ -228,7 +298,7 @@ impl Config {
         let configured = env("ATELIER_BACKEND");
         let selected = flag.or(configured.as_deref());
         let (backend, model) = if selected == Some("codex") {
-            let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(default_codex_bin);
+            let bin = cli_bin("codex");
             let label = model_env.clone().unwrap_or_else(|| "codex".into());
             (
                 Backend::Codex {
@@ -238,7 +308,7 @@ impl Config {
                 label,
             )
         } else if selected == Some("claude") {
-            let bin = env("ATELIER_CLAUDE_BIN").unwrap_or_else(|| DEFAULT_CLAUDE_BIN.to_string());
+            let bin = cli_bin("claude");
             let label = model_env.clone().unwrap_or_else(|| "claude".to_string());
             (
                 Backend::Claude {
@@ -259,6 +329,7 @@ impl Config {
         };
         Self {
             backend,
+            start_local: selected == Some("local"),
             // Set at all, as before providers: an empty value still keeps
             // `[defaults] model` out, leaving the built-in default.
             model_from_env: std::env::var_os("ATELIER_MODEL").is_some(),
@@ -279,6 +350,7 @@ impl Config {
         Self {
             model,
             backend: Backend::OpenAi,
+            start_local: false,
             model_from_env: false,
             providers: vec![Arc::new(provider)],
             default_provider: 0,

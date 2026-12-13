@@ -195,7 +195,7 @@ done
         .command()
         .env_remove("ATELIER_CODEX_BIN")
         .env("PATH", project.0.join("project"))
-        .env("ATELIER_BACKEND", "codex")
+        .env_remove("ATELIER_BASE_URL")
         .args(["-c", "-p", "three", "--output-format", "json"])
         .output()
         .unwrap();
@@ -281,4 +281,74 @@ fn incompatible_flags_and_unsupported_limits_never_start_a_turn() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-turns"));
     assert!(!project.0.join("requests").exists());
+}
+
+#[test]
+fn automatic_main_choice_and_trusted_overrides() {
+    let project = Project::new("");
+    let mut doctor = project.command();
+    doctor
+        .env_remove("ATELIER_BASE_URL")
+        .env_remove("ATELIER_CODEX_BIN")
+        .env("PATH", project.0.join("project"))
+        .args(["doctor", "--offline", "--json"]);
+    let check = |cmd: &mut Command, expected: &str, ok: bool| {
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let detail = body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "backend")
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap();
+        assert!(detail.contains(expected), "expected {expected} in {detail}");
+    };
+    check(&mut doctor, "OpenAI-compatible endpoint", true);
+    let claude = project.0.join(".local/bin/claude");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::copy(project.0.join("codex"), &claude).unwrap();
+    check(&mut doctor, ".local/bin/claude (auto-detected)", true);
+    project.install_npm_link();
+    check(&mut doctor, ".npm-global/bin/codex (auto-detected)", true);
+    check(
+        doctor.env("ATELIER_BASE_URL", "http://localhost:1234/v1"),
+        "http://localhost:1234/v1",
+        true,
+    );
+    let user = project.0.join(".config/atelier/atelier.toml");
+    fs::create_dir_all(user.parent().unwrap()).unwrap();
+    fs::write(&user, "[defaults]\nbackend='claude'\n").unwrap();
+    check(&mut doctor, "claude (user [defaults] backend)", true);
+    fs::write(
+        project.0.join("project/atelier.toml"),
+        "[defaults]\nbackend='codex'\n",
+    )
+    .unwrap();
+    check(&mut doctor, "claude (user [defaults] backend)", true);
+    check(
+        doctor.env("ATELIER_TRUST_PROJECT", "1"),
+        "codex (project [defaults] backend)",
+        true,
+    );
+    check(
+        doctor.env("ATELIER_BACKEND", "local"),
+        "local oxinfer",
+        true,
+    );
+    check(
+        doctor.env("ATELIER_BACKEND", "unknown"),
+        "unknown backend",
+        false,
+    );
+    check(
+        doctor
+            .env("ATELIER_BACKEND", "claude")
+            .env("ATELIER_CLAUDE_BIN", "absent"),
+        "absent",
+        false,
+    );
+    check(doctor.arg("--codex"), "codex (--codex)", true);
 }

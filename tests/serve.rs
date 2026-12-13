@@ -2328,3 +2328,30 @@ fn without_a_terminal_a_command_that_asks_is_reported_to_the_model() {
         ALREADY_INITIALIZED,
     );
 }
+
+#[test]
+fn the_user_backend_changes_only_for_new_sessions() {
+    let mock = Mock::scripted(|_, _| answer("unused"));
+    let dir = unique_dir("backend-setting");
+    let mut client = Client::ready(&mock, &dir, &[]);
+    let get = client.ok("settings/get", json!({}));
+    let backend = setting(&get, "defaults.backend");
+    assert_eq!(held(backend), (json!("auto"), "default"));
+    for invalid in [
+        json!({"key":"defaults.backend", "value":"unknown"}),
+        json!({"key":"defaults.backend", "scope":"project", "value":"claude"}),
+    ] {
+        client.err("settings/set", invalid, INVALID_PARAMS);
+    }
+    let set = client.ok(
+        "settings/set",
+        json!({"key":"defaults.backend","value":"codex"}),
+    );
+    assert_eq!(set["applies"], "next_start");
+    assert_eq!(set["setting"]["source"], "user");
+    assert!(!dir.join("atelier.toml").exists());
+    assert_eq!(client.ok("session/status", json!({}))["backend"], "openai");
+    drop(client);
+    let mut client = Client::ready(&mock, &dir, &[]);
+    assert_eq!(client.ok("session/status", json!({}))["backend"], "codex");
+}

@@ -71,7 +71,7 @@ enum ToolKind {
 
 struct WorkerTool {
     kind: ToolKind,
-    agent: String,
+    agents: std::sync::Arc<Agents>,
     jobs: std::sync::Arc<jobs::Supervisor>,
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn register_with_limit(
     if tools.get("vm_task").is_some() {
         return;
     }
-    let agent = selected_agent(backend);
+    let agents = std::sync::Arc::new(Agents::discover(backend));
     let jobs = std::sync::Arc::new(jobs::Supervisor::new(limit.unwrap_or(4)));
     for kind in [
         ToolKind::Task,
@@ -97,41 +97,106 @@ pub(crate) fn register_with_limit(
     ] {
         tools.register(Box::new(WorkerTool {
             kind,
-            agent: agent.clone(),
+            agents: agents.clone(),
             jobs: jobs.clone(),
         }));
     }
 }
 
-fn selected_agent(backend: &Backend) -> String {
-    env("ATELIER_WORKER").unwrap_or_else(|| {
-        match backend {
-            Backend::Claude { .. } => "claude",
-            Backend::Codex { .. } => "codex",
-            Backend::OpenAi => {
-                let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(config::default_codex_bin);
-                if config::cli_path(&bin).is_some() {
-                    "codex"
-                } else {
-                    "claude"
-                }
+/// Capture both the choices advertised to the model and the executable for
+/// each. A worker override belongs only to the default agent.
+struct Agents {
+    preferred: String,
+    bins: [(&'static str, Result<PathBuf>); config::CLIS.len()],
+}
+
+impl Agents {
+    fn discover(backend: &Backend) -> Self {
+        let resolve = |name: &str, bin: &str| -> Result<PathBuf> {
+            let path = config::cli_path(bin).with_context(|| {
+                format!("{name} worker unavailable, cannot find executable {bin}")
+            })?;
+            if name == "codex" {
+                codex_native(path)
+            } else {
+                Ok(path)
             }
+        };
+        let mut bins = config::CLIS.map(|name| (name, resolve(name, &config::cli_bin(name))));
+        let preferred = env("ATELIER_WORKER").unwrap_or_else(|| {
+            let main = match backend {
+                Backend::Claude { .. } => "claude",
+                _ => "codex",
+            };
+            if bins.iter().any(|(name, bin)| *name == main && bin.is_ok()) {
+                return main.to_owned();
+            }
+            bins.iter()
+                .find(|(_, bin)| bin.is_ok())
+                .map_or(main, |(name, _)| *name)
+                .to_owned()
+        });
+        if let Some(bin) = env("ATELIER_WORKER_BIN")
+            && let Some((name, path)) = bins.iter_mut().find(|(name, _)| *name == preferred)
+        {
+            *path = resolve(name, &bin);
         }
-        .to_owned()
-    })
+        Self { preferred, bins }
+    }
+
+    fn available(&self) -> impl Iterator<Item = (&'static str, &Path)> {
+        self.bins
+            .iter()
+            .filter_map(|(name, bin)| Some((*name, bin.as_deref().ok()?)))
+    }
+
+    fn binary(&self, agent: &str) -> Result<PathBuf> {
+        let (_, bin) = self
+            .bins
+            .iter()
+            .find(|(name, _)| *name == agent)
+            .context("worker agent must be codex or claude")?;
+        bin.as_ref().cloned().map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    fn parameter(&self) -> Value {
+        let names: Vec<_> = self.available().map(|(name, _)| name).collect();
+        if names.is_empty() {
+            return json!({"type":"string","description":"No worker CLI installed. Tell the user before attempting a task."});
+        }
+        let description = if names.contains(&self.preferred.as_str()) {
+            format!(
+                "Choose the worker CLI independently of the main AI. Defaults to {}.",
+                self.preferred
+            )
+        } else {
+            "Choose a worker CLI explicitly. The configured default is unavailable.".into()
+        };
+        json!({"type":"string","enum":names,"description":description})
+    }
 }
 
 pub(crate) fn describe(backend: &Backend) -> Result<String> {
     let vm = nixvm()?;
-    let agent = selected_agent(backend);
-    let bin = agent_binary(
-        &agent,
-        &home().context("VM workers require an absolute HOME")?,
-    )?;
+    home().context("VM workers require an absolute HOME")?;
+    let agents = Agents::discover(backend);
+    let available = agents
+        .available()
+        .map(|(name, path)| format!("{name} at {}", path.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if available.is_empty() {
+        bail!(
+            "No VM worker CLI available. Install Codex or Claude Code, or set ATELIER_WORKER and ATELIER_WORKER_BIN"
+        );
+    }
+    agents
+        .binary(&agents.preferred)
+        .with_context(|| format!("Default worker unavailable. Installed workers: {available}"))?;
     Ok(format!(
-        "delegate via {} with {agent} at {}",
+        "delegate via {} with {available} (default {})",
         vm.display(),
-        bin.display()
+        agents.preferred
     ))
 }
 
@@ -151,7 +216,7 @@ impl Tool for WorkerTool {
         let (description, properties, required) = match self.kind {
             ToolKind::Task => (
                 "Delegate coding to an independent CLI in Azusa. Give it complete instructions. It works on a copy of committed HEAD (or from), tests and commits locally, and returns a worker id for vm_git review. No pull or push.",
-                json!({"prompt":{"type":"string"}, "from":from, "background":background}),
+                json!({"prompt":{"type":"string"}, "agent":self.agents.parameter(), "from":from, "background":background}),
                 "prompt",
             ),
             ToolKind::Test => (
@@ -186,8 +251,7 @@ impl Tool for WorkerTool {
             name: self.name().into(),
             description: if matches!(self.kind, ToolKind::Task) {
                 format!(
-                    "{description} Uses a disposable copy of the {} configuration and credentials. Model usage may incur charges.",
-                    self.agent
+                    "{description} Uses a disposable copy of the chosen agent's configuration and credentials. Model usage may incur charges."
                 )
             } else {
                 description.into()
@@ -242,6 +306,10 @@ impl WorkerTool {
                 .with_context(|| format!("expected nonempty {key}"))
         };
         let optional = |key: &str| args.get(key).map(|_| text(key)).transpose();
+        ensure!(
+            matches!(self.kind, ToolKind::Task) || args.get("agent").is_none(),
+            "agent requires vm_task"
+        );
         let onto = optional("onto")?;
         if let Some(target) = onto {
             ensure!(
@@ -267,11 +335,7 @@ impl WorkerTool {
         let from = optional("from")?;
         let (job, task, from) = match self.kind {
             ToolKind::Task => {
-                let agent = self.agent.as_str();
-                ensure!(
-                    matches!(agent, "codex" | "claude"),
-                    "ATELIER_WORKER must be codex or claude"
-                );
+                let agent = optional("agent")?.unwrap_or(&self.agents.preferred);
                 (agent, text("prompt")?.to_owned(), from)
             }
             ToolKind::Test => ("test", text("command")?.to_owned(), from),
@@ -321,6 +385,9 @@ impl WorkerTool {
                 project,
                 root,
                 kind: job.to_owned(),
+                binary: matches!(self.kind, ToolKind::Task)
+                    .then(|| self.agents.binary(job))
+                    .transpose()?,
                 task,
                 from: from.map(str::to_owned),
                 onto: onto.map(str::to_owned),
@@ -395,7 +462,11 @@ fn launch(
             cmd.arg("--no-network");
         }
         _ => {
-            stage_agent(job, &home, &share)?;
+            let binary = request
+                .binary
+                .as_deref()
+                .context("missing worker executable")?;
+            stage_agent(job, binary, &home, &share)?;
             let hosts = if job == "codex" {
                 ["api.openai.com", "chatgpt.com", "auth.openai.com"]
             } else {
@@ -482,33 +553,7 @@ fn codex_native(path: PathBuf) -> Result<PathBuf> {
     bail!("no Linux Codex binary in npm package, set ATELIER_WORKER_BIN")
 }
 
-fn agent_binary(job: &str, home: &Path) -> Result<PathBuf> {
-    match job {
-        "codex" => {
-            let bin = env("ATELIER_WORKER_BIN")
-                .or_else(|| env("ATELIER_CODEX_BIN"))
-                .unwrap_or_else(config::default_codex_bin);
-            codex_native(config::cli_path(&bin).context("Codex not found, set ATELIER_WORKER_BIN")?)
-        }
-        "claude" => {
-            let bin = env("ATELIER_WORKER_BIN")
-                .or_else(|| env("ATELIER_CLAUDE_BIN"))
-                .unwrap_or_else(|| "claude".into());
-            config::cli_path(&bin)
-                .or_else(|| {
-                    if bin != "claude" {
-                        return None;
-                    }
-                    config::cli_path(home.join(".local/bin/claude").to_str()?)
-                })
-                .context("Claude not found, set ATELIER_WORKER_BIN")
-        }
-        _ => bail!("ATELIER_WORKER must be codex or claude"),
-    }
-}
-
-fn stage_agent(job: &str, home: &Path, share: &Path) -> Result<()> {
-    let bin = agent_binary(job, home)?;
+fn stage_agent(job: &str, bin: &Path, home: &Path, share: &Path) -> Result<()> {
     let (source, files) = if job == "codex" {
         (
             env("CODEX_HOME")
@@ -524,7 +569,7 @@ fn stage_agent(job: &str, home: &Path, share: &Path) -> Result<()> {
             [".credentials.json", "settings.json"],
         )
     };
-    fs::copy(&bin, share.join(job)).with_context(|| format!("copying {}", bin.display()))?;
+    fs::copy(bin, share.join(job)).with_context(|| format!("copying {}", bin.display()))?;
     if job == "codex" {
         // Recent Codex CLIs spawn this sibling to execute tool calls. Older
         // distributions implement the tools in the main binary.

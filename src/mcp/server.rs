@@ -234,7 +234,6 @@ pub fn run_command(args: &[String]) -> Result<u8> {
         }),
         Err(msg) => return usage(msg),
     };
-    let mut cfg = Config::from_env(false);
     let settings = Settings::load(&root).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}; using empty settings");
         Settings::default()
@@ -249,6 +248,7 @@ pub fn run_command(args: &[String]) -> Result<u8> {
     // what the approval reviewer, if one is configured, is reached through
     // (see `permissions::reviewer`).
     let user = Settings::load_user().unwrap_or_default();
+    let (mut cfg, _) = Config::startup(None, trust.active().then_some(&settings), &user, false)?;
     for warning in cfg.apply_settings(&trust.effective(&settings), &user) {
         eprintln!("warning: {warning}");
     }

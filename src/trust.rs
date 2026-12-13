@@ -213,6 +213,7 @@ enum Kind {
     /// item — when [`Kind::AutoCheckers`] does not already stand for them.
     AutoLsp,
     Provider,
+    Backend,
     Allow,
     Yolo,
     HostEdits,
@@ -236,6 +237,7 @@ impl Kind {
             Kind::Lsp => "lsp",
             Kind::AutoLsp => "lsp-auto",
             Kind::Provider => "provider",
+            Kind::Backend => "backend",
             Kind::Allow => "allow",
             Kind::Yolo => "yolo",
             Kind::HostEdits => "host-edits",
@@ -256,6 +258,7 @@ impl Kind {
             Kind::Lsp => ("language server", "language servers"),
             Kind::AutoLsp => return "the auto-detected language servers".to_string(),
             Kind::Provider => ("provider", "providers"),
+            Kind::Backend => return "the main AI backend".to_string(),
             Kind::Allow => ("allow rule", "allow rules"),
             Kind::Yolo => return "the yolo mode default".to_string(),
             Kind::HostEdits => return "the host editing mode default".to_string(),
@@ -435,6 +438,13 @@ fn items(root: &Path, settings: &Settings) -> Vec<Item> {
                 "language server '{}', started when the symbols tool needs it: {}",
                 s.name, s.command
             ),
+        );
+    }
+    if let Some(backend) = &settings.defaults.backend {
+        add(
+            Kind::Backend,
+            json!(backend),
+            format!("main AI backend '{backend}' for new sessions"),
         );
     }
     for p in &settings.provider {
@@ -706,6 +716,7 @@ impl Trust {
         if self.active() {
             return s;
         }
+        s.defaults.backend = None;
         s.mcp.clear();
         s.mcp_http.clear();
         s.diagnostics.clear();

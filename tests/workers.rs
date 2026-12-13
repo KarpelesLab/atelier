@@ -172,6 +172,10 @@ echo worker-report
         } else {
             cmd.env("ATELIER_NIXVM_BIN", self.0.join("bin/nixvm"));
         }
+        self.invoke(cmd, name, args, expected)
+    }
+
+    fn invoke(&self, mut cmd: Command, name: &str, args: Value, expected: bool) -> String {
         let mut child = cmd
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -460,11 +464,10 @@ echo "claude" >> note
 git commit -am "Claude worker change"
 "#,
     );
-    let report = p.call_as(
-        "claude",
+    let report = p.call(
         true,
         "vm_task",
-        json!({"prompt":"Update note"}),
+        json!({"prompt":"Update note","agent":"claude"}),
         true,
     );
     assert!(report.contains("refs/atelier/workers/"), "{report}");
@@ -635,4 +638,78 @@ fn real_azusa_combines_independent_results_without_changing_the_host() {
     );
     assert_eq!(p.git(&["rev-parse", "HEAD"]), main);
     assert_eq!(p.git(&["status", "--short", "--branch"]), "## main");
+}
+
+#[test]
+fn main_agent_sees_installed_workers_and_can_switch_per_task() {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['vm_task']\n",
+    )
+    .unwrap();
+    let choices = || {
+        let out = p
+            .command()
+            .args(["debug", "prompt", "inspect"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "vm_task")
+            .unwrap()["function"]["parameters"]["properties"]["agent"]["enum"]
+            .clone()
+    };
+    assert_eq!(choices(), json!(["codex"]));
+    for unknown in ["claude", "other", "test", "rebase"] {
+        let report = p.call(
+            false,
+            "vm_task",
+            json!({"prompt":"task", "agent":unknown}),
+            false,
+        );
+        assert!(report.contains("worker"), "{report}");
+    }
+    fs::create_dir_all(p.0.join(".local/bin")).unwrap();
+    executable(&p.0.join(".local/bin/claude"), "echo claude-cli");
+    fs::create_dir_all(p.0.join(".claude")).unwrap();
+    fs::write(p.0.join(".claude/.credentials.json"), "claude-fixture").unwrap();
+    assert_eq!(choices(), json!(["codex", "claude"]));
+    executable(&p.0.join("bin/override"), "echo override-cli");
+    executable(
+        &p.0.join("bin/nixvm"),
+        r#"
+case "$*" in
+    *api.anthropic.com*)
+        test ! -e config/auth.json && test ! -e codex
+        test "$(cat config/.credentials.json)" = claude-fixture
+        case "$*" in *api.openai.com*) exit 70 ;; esac
+        ./claude
+        ;;
+    *api.openai.com*)
+        test ! -e config/.credentials.json && test ! -e claude
+        test "$(cat config/auth.json)" = fixture
+        test -x codex
+        echo codex-cli
+        ;;
+    *) exit 71 ;;
+esac
+: > unchanged
+"#,
+    );
+    let run = |main: &str, args| {
+        let mut cmd = p.command();
+        cmd.env("ATELIER_BACKEND", main)
+            .env_remove("ATELIER_WORKER")
+            .env("ATELIER_WORKER_BIN", p.0.join("bin/override"))
+            .env("ATELIER_NIXVM_BIN", p.0.join("bin/nixvm"));
+        p.invoke(cmd, "vm_task", args, true)
+    };
+    assert!(run("codex", json!({"prompt":"task","agent":"claude"})).contains("claude-cli"));
+    assert!(run("claude", json!({"prompt":"task","agent":"codex"})).contains("codex-cli"));
+    assert!(run("claude", json!({"prompt":"task"})).contains("override-cli"));
 }

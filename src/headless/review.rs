@@ -253,7 +253,7 @@ fn review(session: &mut Session, opts: &Options) -> Result<u8> {
     if session.is_cli() {
         bail!(
             "atelier review runs on atelier's own loop, which CLI backends do not use \
-             (unset ATELIER_BACKEND)"
+             (set ATELIER_BACKEND=openai or local)"
         );
     }
     let root = std::env::current_dir().context("finding the current directory")?;

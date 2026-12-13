@@ -506,6 +506,9 @@ pub struct ReviewSettings {
 /// `ATELIER_PARALLEL_TOOLS`) when that's set.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Defaults {
+    /// Main conversation backend, resolved at session startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     /// The provider a bare model name is on (default: `env`, the endpoint
@@ -817,6 +820,7 @@ impl Settings {
                     .or_else(|| u.permissions.reviewer.clone()),
             },
             defaults: Defaults {
+                backend: pick(&p.defaults.backend, &u.defaults.backend),
                 model: pick(&p.defaults.model, &u.defaults.model),
                 provider: pick(&p.defaults.provider, &u.defaults.provider),
                 // Folded into `mode`.

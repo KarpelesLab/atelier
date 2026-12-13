@@ -11,7 +11,8 @@
 //! `settings()`), and apply edits with the setters
 //! (`set_default_model`/`set_auto_approve`/`set_context_limit`/`set_review_enabled`/
 //! `set_preflight_enabled`),
-//! then `session.save_settings()`. Restore the main screen on every exit path.
+//! then `session.save_settings()`. The user backend is saved separately
+//! through `settings/set`. Restore the main screen on every exit path.
 //! Do not edit files outside `src/tui/`.
 
 use std::io::{self, Write};
@@ -30,16 +31,18 @@ enum Row {
     ContextLimit,
     ReviewMode,
     Preflight,
+    Backend,
 }
 
 impl Row {
     /// Rows in display order.
-    const ALL: [Row; 5] = [
+    const ALL: [Row; 6] = [
         Row::Model,
         Row::AutoApprove,
         Row::ContextLimit,
         Row::ReviewMode,
         Row::Preflight,
+        Row::Backend,
     ];
 
     /// The setting the row edits, in the table the protocol's
@@ -51,6 +54,7 @@ impl Row {
             Row::ContextLimit => "defaults.context_limit",
             Row::ReviewMode => "review.enabled",
             Row::Preflight => "review.preflight",
+            Row::Backend => "defaults.backend",
         };
         settings_api::find(key).expect("every row is a setting of the table")
     }
@@ -59,15 +63,18 @@ impl Row {
         self.spec().label.unwrap_or(self.spec().key)
     }
 
-    /// A bool row toggles in place; a value row opens an inline text editor.
-    fn is_bool(self) -> bool {
-        self.spec().kind == Kind::Bool
+    /// Booleans and choices change in place.
+    fn cycles(self) -> bool {
+        matches!(self.spec().kind, Kind::Bool | Kind::Choice(_))
     }
 }
 
 /// The editable settings, held locally while the screen is open and applied to
 /// the `Session` on exit.
+#[derive(Clone)]
 struct State {
+    active_backend: &'static str,
+    backend: String,
     model: String,
     auto_approve: bool,
     context_limit: u32,
@@ -82,6 +89,12 @@ struct State {
 impl State {
     fn from_session(session: &Session) -> Self {
         Self {
+            active_backend: session.backend_name(),
+            backend: crate::settings::Settings::load_user()
+                .unwrap_or_default()
+                .defaults
+                .backend
+                .unwrap_or_else(|| "auto".into()),
             model: session.config().model.clone(),
             auto_approve: session.auto_approve(),
             context_limit: session.context_limit(),
@@ -95,6 +108,7 @@ impl State {
     /// The value column for a row, rendered as text.
     fn value_text(&self, row: Row) -> String {
         match row {
+            Row::Backend => format!("{} (user, next session)", self.backend),
             Row::Model => self.model.clone(),
             Row::AutoApprove => bool_text(self.auto_approve).to_string(),
             Row::ContextLimit => self.context_limit.to_string(),
@@ -103,9 +117,17 @@ impl State {
         }
     }
 
-    /// Toggle the bool at the current row (no-op on a value row).
+    /// Cycle a setting through its available values.
     fn toggle(&mut self, row: Row) {
         match row {
+            Row::Backend => {
+                let choices = crate::config::BACKENDS;
+                let next = choices
+                    .iter()
+                    .position(|&s| s == self.backend)
+                    .map_or(0, |i| (i + 1) % choices.len());
+                self.backend = choices[next].to_owned();
+            }
             Row::AutoApprove => self.auto_approve = !self.auto_approve,
             Row::ReviewMode => self.review = !self.review,
             Row::Preflight => self.preflight = !self.preflight,
@@ -184,7 +206,8 @@ pub fn run(session: &mut Session) -> Result<()> {
     // still runs its `Drop`, so the user never gets stuck in the alt screen.
     let _guard = ScreenGuard::enter()?;
 
-    let mut state = State::from_session(session);
+    let before = State::from_session(session);
+    let mut state = before.clone();
     draw(&state)?;
 
     loop {
@@ -199,10 +222,20 @@ pub fn run(session: &mut Session) -> Result<()> {
         }
     }
 
-    apply(session, &state);
+    if state.backend != before.backend
+        && let Err(e) = settings_api::set(
+            session,
+            &std::env::current_dir()?,
+            &serde_json::json!({"key":"defaults.backend", "value":state.backend}),
+        )
+    {
+        report_save_error(&anyhow::anyhow!(e.message));
+    }
     // A save failure is surfaced on the (still-alternate) screen rather than
     // panicking or bubbling up; the guard restores the main screen on return.
-    if let Err(e) = session.save_settings() {
+    if apply(session, &state, &before)
+        && let Err(e) = session.save_settings()
+    {
         report_save_error(&e);
     }
 
@@ -252,12 +285,12 @@ fn handle_key(state: &mut State, k: Key) -> bool {
             state.selected = (state.selected + 1) % Row::ALL.len();
         }
         Key::Char(' ') => {
-            if row.is_bool() {
+            if row.cycles() {
                 state.toggle(row);
             }
         }
         Key::Enter => {
-            if row.is_bool() {
+            if row.cycles() {
                 state.toggle(row);
             } else {
                 state.begin_edit(row);
@@ -274,25 +307,31 @@ fn handle_key(state: &mut State, k: Key) -> bool {
 /// changed: what the screen showed may come from the user-global file or
 /// the environment, and writing it unchanged into the project's file would
 /// pin it there, over the user's later choices.
-fn apply(session: &mut Session, state: &State) {
-    let before = State::from_session(session);
+fn apply(session: &mut Session, state: &State, before: &State) -> bool {
+    let mut changed = false;
     if state.model != before.model {
+        changed = true;
         session.set_default_model(&state.model);
     }
     if state.auto_approve != before.auto_approve {
+        changed = true;
         session.set_auto_approve(state.auto_approve);
     }
     // Unchanged, the threshold stays what follows from the model's context
     // window rather than becoming a setting.
     if state.context_limit != before.context_limit {
+        changed = true;
         session.set_context_limit(state.context_limit);
     }
     if state.review != before.review {
+        changed = true;
         session.set_review_enabled(state.review);
     }
     if state.preflight != before.preflight {
+        changed = true;
         session.set_preflight_enabled(state.preflight);
     }
+    changed
 }
 
 /// The screen title.
@@ -321,7 +360,10 @@ fn draw(state: &State) -> io::Result<()> {
         &mut out,
         &mut line,
         rows,
-        &pad_to(&format!(" {TITLE}"), width),
+        &pad_to(
+            &format!(" {TITLE} · active backend {}", state.active_backend),
+            width,
+        ),
         true,
     )?;
     put_blank(&mut out, &mut line, rows)?;
@@ -464,10 +506,11 @@ mod tests {
 
     #[test]
     fn row_kinds() {
-        assert!(Row::AutoApprove.is_bool());
-        assert!(Row::ReviewMode.is_bool());
-        assert!(Row::Preflight.is_bool());
-        assert!(!Row::Model.is_bool());
-        assert!(!Row::ContextLimit.is_bool());
+        assert!(Row::Backend.cycles());
+        assert!(Row::AutoApprove.cycles());
+        assert!(Row::ReviewMode.cycles());
+        assert!(Row::Preflight.cycles());
+        assert!(!Row::Model.cycles());
+        assert!(!Row::ContextLimit.cycles());
     }
 }

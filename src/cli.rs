@@ -25,15 +25,15 @@ use crate::permissions::Mode;
 
 /// What a usage error prints after its message, and `--help` on its own.
 pub const USAGE: &str = "\
-usage: atelier [--claude | --codex | --local] [--continue] [--mode MODE]
+usage: atelier [--continue] [--mode MODE]
                [--attach | --take-over | --cancel]
        atelier --print [options] [--] [prompt...]
        atelier review [--uncommitted | --base BRANCH | --commit SHA] ...
        atelier debug prompt [prompt...]
        atelier doctor [--json] [--offline] [--mcp]
-       atelier serve [--claude | --codex] [--continue] [--mode MODE] [--approval-timeout SECS]
+       atelier serve [--continue] [--mode MODE] [--approval-timeout SECS]
                      [--listen WHERE [--allow-origin ORIGIN]... [--max-sessions N]]
-       atelier acp [--claude | --codex] [--mode MODE] [--max-turns N]
+       atelier acp [--mode MODE] [--max-turns N]
        atelier update | coordinator [status|stop]
        atelier local [status|download|update|stop]
        atelier oxinfer [status|models [KIND]|catalog [KIND]|requests] [--json]
@@ -43,11 +43,14 @@ usage: atelier [--claude | --codex | --local] [--continue] [--mode MODE]
        atelier trust [status|accept|revoke] [path]
        atelier mcp [--mode MODE] [--allow-all] [--tools a,b] [--no-tools x,y]
 
+Atelier detects the main AI automatically. Set [defaults] backend in
+atelier.toml or use /config. Run atelier doctor --offline to see the
+selected backend and available workers in a Git project.
+
   -c, --continue             resume the saved session for this directory
   -p, --print                run one prompt non-interactively and exit
                              (the prompt is read from stdin when not given)
-      --claude               use the Claude Code backend
-      --codex                use your installed Codex CLI (app-server)
+      --local                start a model on this machine
       --mode MODE            how much runs without asking: plan (read-only),
                              delegate (default in Git projects), ask-edits, auto-edit, or yolo
       --attach               when a session is already running in this

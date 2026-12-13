@@ -213,7 +213,7 @@ const WAKE: &[&str] = &["never", "questions", "always"];
 const SEARCH: &[&str] = &["searxng", "brave", "tavily", "duckduckgo"];
 
 /// Every setting `settings/get` reports, in the order of
-/// `docs/configuration.md`. The five with a `screen` are the `/config`
+/// `docs/configuration.md`. Those with a `screen` are the `/config`
 /// screen's rows, in the screen's order.
 pub const SPECS: &[Spec] = &[
     spec(
@@ -261,6 +261,16 @@ pub const SPECS: &[Spec] = &[
     .env("ATELIER_PREFLIGHT")
     .default(Builtin::Bool(false))
     .screen("pre-flight", &[Scope::User, Scope::Project]),
+    spec(
+        "defaults.backend",
+        Kind::Choice(crate::config::BACKENDS),
+        "Main AI for new sessions. Auto keeps a configured endpoint or sign-in, then tries Codex and Claude. Workers choose independently.",
+    )
+    .both()
+    .needs_trust()
+    .env("ATELIER_BACKEND")
+    .default(Builtin::Text("auto"))
+    .screen("backend", &[Scope::User]),
     spec(
         "defaults.mode",
         Kind::Choice(MODES),
@@ -710,6 +720,9 @@ fn env_value(name: &str, raw: &str) -> Option<Value> {
         "ATELIER_PARALLEL_TOOLS" => Some(json!(!matches!(raw, "0" | "off" | "no" | "false"))),
         "ATELIER_SANDBOX" => truthy.map(Value::Bool),
         "ATELIER_CONTEXT_LIMIT" => raw.parse::<u32>().ok().filter(|&n| n > 0).map(Value::from),
+        "ATELIER_BACKEND" => crate::config::BACKENDS
+            .contains(&raw)
+            .then(|| Value::from(raw)),
         "ATELIER_MODE" => Mode::parse(raw).ok().map(|m| Value::from(m.name())),
         // A typo there is read as `never`, the careful reading.
         "ATELIER_COORDINATOR_WAKE" => {
@@ -1080,7 +1093,7 @@ pub fn set(session: &mut Session, root: &Path, params: &Value) -> Result<Value, 
     if !spec.scopes.contains(&scope) {
         let other = spec.scopes[0].name();
         return Err(Failure::params(format!(
-            "'{key}' is not read from the {} file: pass \"scope\": \"{other}\"",
+            "'{key}' cannot be written to the {} file here: pass \"scope\": \"{other}\"",
             scope.name()
         )));
     }
@@ -1127,7 +1140,7 @@ pub fn set(session: &mut Session, root: &Path, params: &Value) -> Result<Value, 
         .as_ref()
         .is_some_and(|l| l.key.is_none() && l.source == scope.name() && &l.value == value);
     let mut note = None;
-    let applies = if value.is_null() {
+    let applies = if value.is_null() || (spec.key == "defaults.backend" && wins) {
         // The session keeps the value it has.
         "next_start"
     } else if spec.key == "defaults.model" && session.is_cli() {
@@ -1230,7 +1243,8 @@ mod tests {
                 "auto-approve",
                 "context limit",
                 "review mode",
-                "pre-flight"
+                "pre-flight",
+                "backend"
             ]
         );
         for spec in SPECS {

@@ -2967,6 +2967,9 @@ impl Session {
                 }
                 ui.info("trusted: in effect from now on, and on record until one of these changes");
                 // What only a new session picks up.
+                if self.settings.defaults.backend.is_some() {
+                    ui.info("  the project backend applies from the next session");
+                }
                 if Mode::configured(&self.layered().defaults) == Mode::Yolo
                     && self.mode != Mode::Yolo
                 {
@@ -3618,7 +3621,7 @@ fn config_summary(session: &Session) -> Vec<String> {
     let s = session.settings();
     let mut out = vec![
         "settings:".to_string(),
-        format!("  backend:        {}", session.backend_label()),
+        format!("  backend:        {}", session.backend_name()),
         format!("  model:          {}", session.config().model),
         format!("  mode:           {}", session.mode()),
         format!("  context limit:  {}", session.context_limit()),

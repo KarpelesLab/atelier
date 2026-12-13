@@ -29,6 +29,7 @@ pub(super) struct Request {
     pub project: PathBuf,
     pub root: PathBuf,
     pub kind: String,
+    pub binary: Option<PathBuf>,
     pub task: String,
     pub from: Option<String>,
     pub onto: Option<String>,
@@ -373,6 +374,7 @@ mod tests {
                     // spawning a VM. No external software or login is required.
                     root: PathBuf::from("/"),
                     kind: "test".into(),
+                    binary: None,
                     task: "sensitive-command".into(),
                     from: None,
                     onto: None,

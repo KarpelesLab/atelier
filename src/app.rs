@@ -233,7 +233,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                     anyhow::bail!("a session is already running in this directory; left alone")
                 }
             };
-            let mut session = with_local(open(backend, mode, None)?, local)?;
+            let mut session = with_local(open(backend, mode, None, false)?, local)?;
             if took_over {
                 eprintln!("{}", session.resume());
             }
@@ -284,7 +284,9 @@ pub fn run(args: &[String]) -> Result<u8> {
             own::Start::Exit(code) => return Ok(code),
         }
     }
-    let mut session = with_local(open(backend, mode, None)?, cli.local)?;
+    // Read-only reviews require Atelier's own tool loop.
+    let native_default = matches!(sub, Some(cli::Sub::Review(_)));
+    let mut session = with_local(open(backend, mode, None, native_default)?, cli.local)?;
     // The saved session is its owner's: a run that is not, next to one
     // that is, leaves the file as it finds it.
     if owning.is_none() && own::live_elsewhere(&root) {
@@ -328,18 +330,10 @@ pub fn run(args: &[String]) -> Result<u8> {
     finish(result).map(|()| 0)
 }
 
-/// Set up a session in the current directory, as every way of running one
-/// starts: the configuration from the environment and the `atelier.toml`
-/// files, the tools, the link to the other instances. `claude` is
-/// `--claude`; `mode` is the permission mode asked for, if one was.
-/// `session`, served by a model on this machine when `--local` or
-/// `ATELIER_BACKEND=local` asks for it (see `local`). Nobody is at a prompt
-/// yet, so a download that needs a yes fails with how to give it.
+/// Start a local model if requested by a flag or the resolved backend.
+/// An unattended download needs prior consent.
 pub fn with_local(mut session: agent::Session, flag: bool) -> Result<agent::Session> {
-    if flag
-        || (!session.config().backend.is_cli()
-            && std::env::var("ATELIER_BACKEND").is_ok_and(|v| v == "local"))
-    {
+    if flag || session.config().start_local {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             // Someone is there to say yes to a download.
@@ -371,8 +365,9 @@ impl agent::Ui for Quiet {
     }
 }
 
+/// Open a session with automatic backend selection unless Claude is requested.
 pub fn open_session(claude: bool, mode: Option<permissions::Mode>) -> Result<agent::Session> {
-    open(claude.then_some("claude"), mode, None)
+    open(claude.then_some("claude"), mode, None, false)
 }
 
 /// [`open_session`] for a subagent that runs as a process of its own (see
@@ -385,7 +380,7 @@ pub(crate) fn open_child(
     name: &str,
     parent: &str,
 ) -> Result<agent::Session> {
-    open(None, None, Some((project, name, parent)))
+    open(None, None, Some((project, name, parent)), true)
 }
 
 /// A subagent's process: the project it belongs to, its name among the
@@ -396,9 +391,8 @@ fn open(
     backend: Option<&str>,
     mode: Option<permissions::Mode>,
     child: Option<ChildOf>,
+    native_default: bool,
 ) -> Result<agent::Session> {
-    let mut cfg = Config::from_env_for(backend);
-    let cli = cfg.backend.is_cli();
     let root = std::env::current_dir()?;
     let project = child.map_or(root.as_path(), |(project, ..)| project);
     let settings = Settings::load(project).unwrap_or_else(|e| {
@@ -418,6 +412,13 @@ fn open(
     // else they would be acted on.
     let trust = trust::Trust::load(project, &settings, trust::Store::from_env());
     let user_settings = Settings::load_user().unwrap_or_default();
+    let (mut cfg, _) = Config::startup(
+        backend,
+        trust.active().then_some(&settings),
+        &user_settings,
+        native_default,
+    )?;
+    let cli = cfg.backend.is_cli();
     for warning in cfg.apply_settings(&trust.effective(&settings), &user_settings) {
         eprintln!("warning: {warning}");
     }

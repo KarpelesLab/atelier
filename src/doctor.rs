@@ -41,15 +41,13 @@ use crate::trust::{State, Trust};
 use crate::{agents, auth, commands, context, coord, headless, mcp, memory, provider, skills};
 
 const USAGE: &str = "\
-usage: atelier doctor [--json] [--offline] [--mcp] [--claude | --codex]
+usage: atelier doctor [--json] [--offline] [--mcp]
 
-Check the setup atelier would run with in this directory.
+Check the selected main AI, available workers and project settings.
 
       --json       print the checks as one JSON object
       --offline    make no network request (skip the endpoint checks)
       --mcp        start the configured MCP servers and report on each
-      --claude     check the Claude Code backend (as ATELIER_BACKEND=claude)
-      --codex      check the Codex backend (as ATELIER_BACKEND=codex)
 
 exit status: 0 nothing failed (warnings included), 1 a check failed, 2 usage";
 
@@ -168,7 +166,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(opts)
 }
 
-/// `atelier doctor [--json] [--offline] [--mcp] [--claude | --codex]`: print the
+/// `atelier doctor [--json] [--offline] [--mcp]`: print the
 /// checklist and return the exit status.
 pub fn run_command(args: &[String]) -> u8 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -216,16 +214,18 @@ fn examine(root: &Path, opts: &Options) -> Report {
     );
 
     let settings = check_settings(&mut report, root);
-    let cfg = check_backend(&mut report, &settings, opts);
-    if !cfg.backend.is_cli() {
+    let trust = Trust::load(root, &settings, crate::trust::Store::from_env());
+    let user = Settings::load_user().unwrap_or_default();
+    let Some(cfg) = check_backend(&mut report, &settings, &trust, &user, opts) else {
+        return report;
+    };
+    if !cfg.backend.is_cli() && !cfg.start_local {
         check_endpoint(&mut report, &cfg, opts.offline);
     }
     check_instructions(&mut report, root);
-    let trust = Trust::load(root, &settings, crate::trust::Store::from_env());
     check_extensions(&mut report, root, &settings, &trust);
     // The servers of both files (a project's server replacing the user's
     // of the same name), as a session would have them once trusted.
-    let user = Settings::load_user().unwrap_or_default();
     let defaults = trust.layered(&settings, &user).defaults;
     use crate::permissions::Mode;
     match Mode::from_env() {
@@ -409,13 +409,33 @@ fn remove(doc: &mut Value, path: &[Step]) -> bool {
 
 /// Which backend and model a session would use, and what decided each.
 /// Returns the configuration, resolved the way `main` resolves it.
-fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Config {
+fn check_backend(
+    report: &mut Report,
+    settings: &Settings,
+    trust: &Trust,
+    user: &Settings,
+    opts: &Options,
+) -> Option<Config> {
     let set = |key: &str| std::env::var(key).is_ok_and(|v| !v.is_empty());
     let flag = opts
         .claude
         .then_some("claude")
         .or(opts.codex.then_some("codex"));
-    let mut cfg = Config::from_env_for(flag);
+    let (mut cfg, why) =
+        match Config::startup(flag, trust.active().then_some(settings), user, false) {
+            Ok(start) => start,
+            Err(e) => {
+                report.add("backend", Status::Fail, format!("{e:#}"));
+                return None;
+            }
+        };
+    for warning in cfg.apply_settings(&trust.effective(settings), user) {
+        report.add("providers", Status::Warn, warning);
+    }
+    if cfg.start_local {
+        report.ok("backend", format!("local oxinfer ({why})"));
+        return Some(cfg);
+    }
     let cli = match &cfg.backend {
         Backend::Claude { bin, model, .. } => {
             Some(("Claude Code", "claude", "ATELIER_CLAUDE_BIN", bin, model))
@@ -424,11 +444,6 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
         Backend::OpenAi => None,
     };
     if let Some((name, command, variable, bin, model)) = cli {
-        let why = if flag.is_some() {
-            format!("--{command}")
-        } else {
-            format!("ATELIER_BACKEND={command}")
-        };
         match config::cli_path(bin) {
             Some(path) => report.ok(
                 "backend",
@@ -447,7 +462,7 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
                 None => format!("chosen by {command} (ATELIER_MODEL is not set)"),
             },
         );
-        return cfg;
+        return Some(cfg);
     }
 
     let from = if set("ATELIER_BASE_URL") {
@@ -455,12 +470,7 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
     } else {
         "the built-in default"
     };
-    // The providers and model roles of atelier.toml, as a session applies
-    // them; what follows describes the main model's.
-    let user = Settings::load_user().unwrap_or_default();
-    for warning in cfg.apply_settings(settings, &user) {
-        report.add("providers", Status::Warn, warning);
-    }
+    let settings = trust.layered(settings, user);
     let main = cfg.target(config::Role::Main);
     let key = main.provider.key_description();
     let signed_in = auth::load().is_some();
@@ -507,7 +517,7 @@ fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Co
              is unlikely to be yours",
         );
     }
-    cfg
+    Some(cfg)
 }
 
 /// Whether the endpoint answers `GET /models`, how fast, and whether the
