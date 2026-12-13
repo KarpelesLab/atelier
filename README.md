@@ -41,7 +41,9 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
   not — saying which. See [Tools](docs/tools.md#symbols).
 - **Delegate edits in Git projects.** Atelier defaults to
   [Azusa workers](docs/workers.md) in Git checkouts. Inspect locally,
-  test in an offline guest and review a worker's commits before merging.
+  run independent jobs in parallel, and test in offline guests. Open
+  [`/workers`](docs/worker-review.md) to see progress and review changes
+  before merging.
   Use `--mode auto-edit` to edit directly.
 - **Confinement over coarse yes/no.** Every file tool and the `node`
   scripting tool are sandboxed to the project root and run without

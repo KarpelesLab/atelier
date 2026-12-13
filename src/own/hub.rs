@@ -828,6 +828,7 @@ impl Hub {
             hub.close();
             // What `main` does on the way out, which this exit skips.
             crate::tools::bash::kill_all();
+            crate::workers::jobs::shutdown();
             crate::lsp::kill_all();
             // A script's run was cut short, and should hear of it; the
             // others ended as on a quit.

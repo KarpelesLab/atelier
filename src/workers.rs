@@ -4,6 +4,7 @@
 
 mod environment;
 mod git;
+pub(crate) mod jobs;
 
 use std::fs;
 use std::io::Read;
@@ -71,13 +72,23 @@ enum ToolKind {
 struct WorkerTool {
     kind: ToolKind,
     agent: String,
+    jobs: std::sync::Arc<jobs::Supervisor>,
 }
 
 pub(crate) fn register(tools: &mut ToolRegistry, backend: &Backend) {
+    register_with_limit(tools, backend, None);
+}
+
+pub(crate) fn register_with_limit(
+    tools: &mut ToolRegistry,
+    backend: &Backend,
+    limit: Option<usize>,
+) {
     if tools.get("vm_task").is_some() {
         return;
     }
     let agent = selected_agent(backend);
+    let jobs = std::sync::Arc::new(jobs::Supervisor::new(limit.unwrap_or(4)));
     for kind in [
         ToolKind::Task,
         ToolKind::Test,
@@ -87,6 +98,7 @@ pub(crate) fn register(tools: &mut ToolRegistry, backend: &Backend) {
         tools.register(Box::new(WorkerTool {
             kind,
             agent: agent.clone(),
+            jobs: jobs.clone(),
         }));
     }
 }
@@ -135,20 +147,27 @@ impl Tool for WorkerTool {
 
     fn spec(&self) -> ToolSpec {
         let from = json!({"type":"string", "description":"Optional worker id to continue instead of HEAD"});
+        let background = json!({"type":"boolean","description":"Return a job id immediately to run independent jobs in parallel. Use vm_git jobs, wait or cancel before ending the session."});
         let (description, properties, required) = match self.kind {
             ToolKind::Task => (
                 "Delegate coding to an independent CLI in Azusa. Give it complete instructions. It works on a copy of committed HEAD (or from), tests and commits locally, and returns a worker id for vm_git review. No pull or push.",
-                json!({"prompt":{"type":"string"}, "from":from}),
+                json!({"prompt":{"type":"string"}, "from":from, "background":background}),
                 "prompt",
             ),
             ToolKind::Test => (
                 "Run a shell command or tests in an offline disposable Azusa guest on committed HEAD or a worker result. No agent credentials or host checkout. Changes are discarded.",
-                json!({"command":{"type":"string"}, "from":from}),
+                json!({"command":{"type":"string"}, "from":from, "background":background}),
                 "command",
             ),
             ToolKind::Git => (
-                "Inspect host status or list workers. Supply id to review diff or log, rebase in an offline guest (new id), or merge by fast-forward into a clean host checkout after approval.",
-                json!({"action":{"type":"string","enum":["status","list","diff","log","rebase","merge"]},"id":{"type":"string"}}),
+                "Inspect host status or head. Use jobs to list session runs or inspect a job id, wait to poll a job id, cancel to stop it. List committed results with list. Use a worker result id for diff, log, tip, rebase (offline, returns a new id), or approved fast-forward merge.",
+                json!({
+                    "action":{"type":"string","enum":["status","head","list","diff","log","tip","rebase","merge","jobs","wait","cancel"]},
+                    "id":{"type":"string","description":"Job id (job-...) for jobs, wait or cancel. Worker id (32 hex digits) for Git results."},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Time to wait for completion, default 10000 ms"},
+                    "expected_tip":{"type":"string","description":"For merge, require this reviewed worker commit hash."},
+                    "expected_head":{"type":"string","description":"For merge, require the full vm_git head output including both the reviewed commit hash and symbolic ref."}
+                }),
                 "action",
             ),
             ToolKind::Issues => (
@@ -191,7 +210,7 @@ impl Tool for WorkerTool {
             ToolKind::Task | ToolKind::Test => true,
             ToolKind::Git => !matches!(
                 args["action"].as_str(),
-                Some("status" | "list" | "diff" | "log")
+                Some("status" | "head" | "list" | "diff" | "log" | "tip" | "jobs" | "wait")
             ),
             ToolKind::Issues => false,
         }
@@ -215,14 +234,24 @@ impl Tool for WorkerTool {
 impl WorkerTool {
     fn run(&self, project: &Path, args: Value, stop: &mut dyn FnMut() -> bool) -> Result<String> {
         let project = project.canonicalize()?;
-        let root = git::repo(&project)?;
         let text = |key: &str| {
             args[key]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .with_context(|| format!("expected nonempty {key}"))
         };
-        let from = args.get("from").map(|_| text("from")).transpose()?;
+        let optional = |key: &str| args.get(key).map(|_| text(key)).transpose();
+        if matches!(self.kind, ToolKind::Git)
+            && let action @ ("jobs" | "wait" | "cancel") = text("action")?
+        {
+            let wait_ms = args
+                .get("wait_ms")
+                .map(|ms| ms.as_u64().context("expected nonnegative wait_ms"))
+                .transpose()?;
+            return jobs::inspect(&project, action, optional("id")?, wait_ms, stop);
+        }
+        let root = git::repo(&project)?;
+        let from = optional("from")?;
         let (job, task, from) = match self.kind {
             ToolKind::Task => {
                 let agent = self.agent.as_str();
@@ -230,21 +259,20 @@ impl WorkerTool {
                     matches!(agent, "codex" | "claude"),
                     "ATELIER_WORKER must be codex or claude"
                 );
-                (
-                    agent,
-                    format!(
-                        "Work in the local Git copy. Do not fetch, pull, push or add remotes. Commit your changes and report the tests run and any limitations.\n\n{}",
-                        text("prompt")?
-                    ),
-                    from,
-                )
+                (agent, text("prompt")?.to_owned(), from)
             }
             ToolKind::Test => ("test", text("command")?.to_owned(), from),
             ToolKind::Git if args["action"] == "rebase" => {
                 ("rebase", String::new(), Some(text("id")?))
             }
             ToolKind::Git => {
-                return git::inspect(&root, text("action")?, args["id"].as_str().unwrap_or(""));
+                return git::inspect(
+                    &root,
+                    text("action")?,
+                    args["id"].as_str().unwrap_or(""),
+                    optional("expected_tip")?,
+                    optional("expected_head")?,
+                );
             }
             ToolKind::Issues => {
                 let mut cmd = Command::new("gh");
@@ -264,82 +292,144 @@ impl WorkerTool {
                 return run(cmd, Duration::from_secs(60), stop, false);
             }
         };
-        let bin = nixvm()?;
-        let home = home().context("VM workers require an absolute HOME")?;
-        ensure!(
-            root.parent().is_some()
-                && !root.starts_with("/work")
-                && !home.starts_with("/work")
-                && !home.starts_with(&root),
-            "project and HOME must be separate from /work and the project cannot contain HOME"
-        );
-        let stage = Stage::new()?;
-        let share = stage.dir.join("share");
-        fs::create_dir(&share)?;
-        let input = git::Input::create(&root, &share, from)?;
-        fs::write(share.join("task"), task)?;
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(&share)
-            .env_clear()
-            .env("HOME", &home)
-            .env("PATH", "/usr/bin:/bin")
-            .args([
-                "run",
-                "--azusa",
-                "--no-host-pkg",
-                "--mem",
-                "4G",
-                "--workdir",
-            ])
-            .arg(&share);
-        if let Some(cache) = std::env::var_os("NIXVM_CACHE") {
-            cmd.env("NIXVM_CACHE", cache);
+        if let Some(id) = from {
+            ensure!(
+                id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid worker id"
+            );
         }
-        match job {
-            "test" | "rebase" => {
-                cmd.arg("--no-network");
-            }
-            _ => {
-                stage_agent(job, &home, &share)?;
-                let hosts = if job == "codex" {
-                    ["api.openai.com", "chatgpt.com", "auth.openai.com"]
-                } else {
-                    [
-                        "api.anthropic.com",
-                        "platform.claude.com",
-                        "console.anthropic.com",
-                    ]
-                };
-                for host in hosts {
-                    cmd.args(["--allow-host", host]);
-                }
-            }
-        }
-        let _environment = environment::prepare(&root, &share, job, &mut cmd)?;
-        cmd.args(["--", "sh", "-ec", GUEST, "atelier-worker"])
-            .arg(&home)
-            .arg(&root)
-            .arg(&project)
-            .args([&input.head, &input.start, job]);
-        let report = run(cmd, Duration::from_secs(3600), stop, job == "test")?;
-        if job == "test" {
-            return Ok(format!("[exit status: 0]\n{report}"));
-        }
-        if share
-            .join("unchanged")
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file())
-        {
-            return Ok(report);
-        }
-        let base = if job == "rebase" {
-            &input.head
-        } else {
-            &input.start
+        let background = match args.get("background") {
+            Some(value) => value.as_bool().context("expected boolean background")?,
+            None => false,
         };
-        let result = git::import(&root, &share, base, &stage.id)?;
-        Ok(format!("{report}\n{result}"))
+        ensure!(
+            !background || job != "rebase",
+            "rebase runs in the foreground"
+        );
+        self.jobs.submit(
+            jobs::Request {
+                project,
+                root,
+                kind: job.to_owned(),
+                task,
+                from: from.map(str::to_owned),
+            },
+            background,
+            stop,
+        )
     }
+}
+
+struct LaunchResult {
+    report: String,
+    worker_id: Option<String>,
+}
+
+fn launch(
+    project: &Path,
+    root: &Path,
+    job: &str,
+    task: &str,
+    from: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<LaunchResult> {
+    ensure!(!stop(), "worker cancelled");
+    progress("Preparing the Git bundle");
+    let bin = nixvm()?;
+    let home = home().context("VM workers require an absolute HOME")?;
+    ensure!(
+        root.parent().is_some()
+            && !root.starts_with("/work")
+            && !home.starts_with("/work")
+            && !home.starts_with(root),
+        "project and HOME must be separate from /work and the project cannot contain HOME"
+    );
+    let stage = Stage::new()?;
+    let share = stage.dir.join("share");
+    fs::create_dir(&share)?;
+    let input = git::Input::create(root, &share, from)?;
+    fs::write(share.join("task"), task)?;
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(&share)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "run",
+            "--azusa",
+            "--no-host-pkg",
+            "--mem",
+            "4G",
+            "--workdir",
+        ])
+        .arg(&share);
+    if let Some(cache) = std::env::var_os("NIXVM_CACHE") {
+        cmd.env("NIXVM_CACHE", cache);
+    }
+    match job {
+        "test" | "rebase" => {
+            cmd.arg("--no-network");
+        }
+        _ => {
+            stage_agent(job, &home, &share)?;
+            let hosts = if job == "codex" {
+                ["api.openai.com", "chatgpt.com", "auth.openai.com"]
+            } else {
+                [
+                    "api.anthropic.com",
+                    "platform.claude.com",
+                    "console.anthropic.com",
+                ]
+            };
+            for host in hosts {
+                cmd.args(["--allow-host", host]);
+            }
+        }
+    }
+    let _environment = environment::prepare(root, &share, job, &mut cmd)?;
+    cmd.args(["--", "sh", "-ec", GUEST, "atelier-worker"])
+        .arg(&home)
+        .arg(root)
+        .arg(project)
+        .args([&input.head, &input.start, job]);
+    ensure!(!stop(), "worker cancelled");
+    progress(&format!("Running in Azusa at {}", input.start));
+    let report = run_with_progress(
+        cmd,
+        Duration::from_secs(3600),
+        stop,
+        job == "test",
+        progress,
+    )?;
+    ensure!(!stop(), "worker cancelled");
+    if job == "test" {
+        return Ok(LaunchResult {
+            report: format!("[exit status: 0]\n{report}"),
+            worker_id: None,
+        });
+    }
+    if share
+        .join("unchanged")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        return Ok(LaunchResult {
+            report,
+            worker_id: None,
+        });
+    }
+    let base = if job == "rebase" {
+        &input.head
+    } else {
+        &input.start
+    };
+    progress("Checking the worker Git bundle");
+    let result = git::import(root, &share, base, &stage.id)?;
+    Ok(LaunchResult {
+        report: format!("{report}\n{result}"),
+        worker_id: Some(stage.id.clone()),
+    })
 }
 
 /// Resolve npm's JavaScript launcher to the bundled Linux executable so
@@ -468,12 +558,15 @@ impl Drop for Stage {
 }
 
 /// Drain both pipes even for a very chatty test or agent, keeping only their tails.
-fn tail(mut pipe: impl Read) -> String {
+fn tail(mut pipe: impl Read, stream: Option<std::sync::mpsc::SyncSender<String>>) -> String {
     let mut buf = [0; 8192];
     let mut out = Vec::new();
     while let Ok(n) = pipe.read(&mut buf) {
         if n == 0 {
             break;
+        }
+        if let Some(stream) = &stream {
+            let _ = stream.try_send(String::from_utf8_lossy(&buf[..n]).into_owned());
         }
         out.extend_from_slice(&buf[..n]);
         if out.len() > MAX_OUTPUT {
@@ -484,10 +577,20 @@ fn tail(mut pipe: impl Read) -> String {
 }
 
 fn run(
+    cmd: Command,
+    timeout: Duration,
+    stop: &mut dyn FnMut() -> bool,
+    include_stderr: bool,
+) -> Result<String> {
+    run_with_progress(cmd, timeout, stop, include_stderr, &mut |_| {})
+}
+
+fn run_with_progress(
     mut cmd: Command,
     timeout: Duration,
     stop: &mut dyn FnMut() -> bool,
     include_stderr: bool,
+    progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -497,10 +600,15 @@ fn run(
         .with_context(|| format!("starting {}", cmd.get_program().to_string_lossy()))?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let stdout = std::thread::spawn(move || tail(stdout));
-    let stderr = std::thread::spawn(move || tail(stderr));
+    // Bounded and lossy so a slow observer never blocks guest output.
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let stdout = std::thread::spawn(move || tail(stdout, Some(tx)));
+    let stderr = std::thread::spawn(move || tail(stderr, None));
     let start = Instant::now();
     let status = loop {
+        for chunk in rx.try_iter().take(8) {
+            progress(&chunk);
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }

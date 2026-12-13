@@ -44,6 +44,18 @@ manifests, including Rust, Go, Node.js, Python and C/C++ build tools. Test
 the available versions with `vm_test`. Package downloads for language
 dependencies remain offline.
 
+## Running and reviewing jobs
+
+Add `"background": true` to `vm_task` or `vm_test` for [parallel work](worker-jobs.md).
+Each launch returns a job ID. Use `vm_git jobs`, `wait` or `cancel` to manage
+those runs. A successful edit returns a separate Git result ID for review.
+
+Open [`/workers`](worker-review.md) in the TUI to browse running jobs,
+inspect test output and review commits and diffs. Press Enter to open a
+result. Use `t` to prepare a test, `b` to prepare a rebase or `m` to prepare
+a merge. The merge command asks for confirmation and checks that the
+reviewed result and host branch still match.
+
 ## Working with a result
 
 The following tools are available in `delegate` mode. Normal permission

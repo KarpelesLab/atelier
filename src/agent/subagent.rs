@@ -1049,7 +1049,7 @@ mod tests {
         // The model has not had the block: it leads the next prompt.
         ui.0.clear();
         let agents = session.roster();
-        let prompt = crate::agent::jobs::lead(&agents, "what now?", &mut ui);
+        let prompt = crate::agent::jobs::lead(&agents, &root, "what now?", &mut ui);
         assert!(
             prompt.starts_with("<subagent id=\"agent-1\" agent=\"explore\" status=\"done\""),
             "{prompt}"
@@ -1057,7 +1057,10 @@ mod tests {
         assert!(prompt.ends_with("\n\nwhat now?"), "{prompt}");
         // The user saw the line already; and the block goes out once.
         assert!(ui.0.is_empty(), "{:?}", ui.0);
-        assert_eq!(crate::agent::jobs::lead(&agents, "again", &mut ui), "again");
+        assert_eq!(
+            crate::agent::jobs::lead(&agents, &root, "again", &mut ui),
+            "again"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -3,9 +3,9 @@
 //! The intended interface (roadmap M2): a single input line plus a status strip
 //! (model · cwd · git branch · token counters). The input row redraws in place;
 //! **everything else — assistant text, reasoning, tool activity — prints to the
-//! terminal scrollback and is never redrawn.** No panes, no mouse, no
-//! alt-screen. Streamed output must interleave above the live input line
-//! without corrupting it. The terminal itself — raw mode, keys, size — is
+//! terminal scrollback and is never redrawn.** Only the settings and worker
+//! screens use the alternate buffer. Streamed output interleaves above
+//! the live input line. The terminal itself — raw mode, keys, size — is
 //! [`term`], atelier's own small layer over it.
 //!
 //! # Contract (stable — implementers must not change this signature)
@@ -99,6 +99,7 @@ mod config;
 mod host;
 mod input;
 mod term;
+mod workers;
 
 /// The interface as a remote of a session another atelier owns.
 pub use client::run as remote;
@@ -269,6 +270,13 @@ pub fn run(mut session: Session) -> Result<()> {
         // `r` is free again in the match arms.
         let outcome = if as_is {
             agent::Dispatch::Expanded(trimmed.clone().into())
+        } else if matches!(from, From::Typed) && trimmed == "/workers" && r.editor.is_empty() {
+            // The alternate screen belongs to this terminal. Attached
+            // clients get the same information in the command transcript.
+            if let Err(e) = workers::run(&mut session, &mut r) {
+                TuiUi { r: &mut r }.info(&format!("{e:#}").replace(char::is_control, " "));
+            }
+            agent::Dispatch::Handled
         } else {
             let mut ui = TuiUi { r: &mut r };
             agent::dispatch(&mut session, &trimmed, &mut ui)
@@ -470,6 +478,8 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             }
             // Messages from other atelier instances (see `coord`).
             if session.poll_peers(&mut TuiUi { r: &mut *r }) {
+                // Includes completion notices from background Azusa jobs.
+                r.status = build_status(session, turn);
                 r.refresh()?;
             }
             if let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice) {
@@ -1602,6 +1612,10 @@ fn build_status(session: &Session, turn: u32) -> String {
         s.push_str(&branch);
     }
     s.push_str(&format!(" · turn {turn}"));
+    let workers = session.active_workers();
+    if workers != 0 {
+        s.push_str(&format!(" · {workers} running in Azusa"));
+    }
     let mode = session.mode();
     if mode != Mode::default() {
         s.push_str(&format!(" · {mode}"));

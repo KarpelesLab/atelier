@@ -485,6 +485,7 @@ fn attach(live: &own::Live) -> Result<u8> {
 /// servers of the `symbols` tool, which would otherwise outlive atelier.
 pub fn finish<T>(result: T) -> T {
     tools::bash::kill_all();
+    crate::workers::jobs::shutdown();
     lsp::kill_all();
     own::release();
     result

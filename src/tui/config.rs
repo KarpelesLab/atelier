@@ -151,10 +151,10 @@ fn parse_context_limit(s: &str) -> u32 {
 /// Enters the alternate screen and hides the cursor on construction; its `Drop`
 /// leaves the alternate screen and shows the cursor again — so every exit path,
 /// including a mid-function `?` early return or a panic, restores the terminal.
-struct ScreenGuard;
+pub(super) struct ScreenGuard;
 
 impl ScreenGuard {
-    fn enter() -> io::Result<Self> {
+    pub(super) fn enter() -> io::Result<Self> {
         let mut out = io::stdout();
         write!(out, "{}{}", term::ENTER_ALT_SCREEN, term::HIDE_CURSOR)?;
         out.flush()?;

@@ -64,6 +64,7 @@ mod script;
 mod standalone;
 mod subagent;
 mod turn_model;
+mod worker_review;
 
 pub use subagent::process::{HELPER as SUBAGENT_HELPER, main as subagent_main};
 pub(crate) use subagent::{clip, summarize};
@@ -407,6 +408,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/agents stop <id>", "stop a background agent"),
     (
+        "/workers [help]",
+        "review Azusa jobs, tests and commits, or merge a result",
+    ),
+    (
         "/agents clean [id]",
         "remove the worktrees agents left: the unchanged\nones, or the one named whatever it holds",
     ),
@@ -436,6 +441,13 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
     session.user_typed();
     if !trimmed.starts_with('/') {
         return Dispatch::Prompt;
+    }
+    // Keep the shell command in `/workers test` exactly as entered.
+    if let Some(rest) = trimmed.strip_prefix("/workers")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        session.workers_command(rest.trim(), ui);
+        return Dispatch::Handled;
     }
     // `/send`'s message is free text (apostrophes, runs of spaces), so it
     // is taken as typed rather than split into shell words.
@@ -1279,7 +1291,7 @@ impl Session {
     /// Background jobs and agents that ended are shown on the same occasion
     /// (see `jobs`).
     pub fn poll_peers(&mut self, ui: &mut dyn Ui) -> bool {
-        let ended = jobs::announce(&self.roster(), ui);
+        let ended = jobs::announce(&self.roster(), &self.root, ui);
         let Some(coord) = &self.coord else {
             return ended;
         };
@@ -1488,7 +1500,8 @@ impl Session {
     pub fn set_mode(&mut self, mode: Mode) {
         if self.project_tools && self.tools.get("vm_task").is_some() != (mode == Mode::Delegate) {
             if mode == Mode::Delegate {
-                crate::workers::register(&mut self.tools, &self.cfg.backend);
+                let limit = self.layered().agents.max_background;
+                crate::workers::register_with_limit(&mut self.tools, &self.cfg.backend, limit);
             } else {
                 self.tools = self
                     .tools
@@ -1571,6 +1584,11 @@ impl Session {
         self.claude.as_ref().map_or(0, Bridge::background)
     }
 
+    /// Azusa worker and test jobs still running in this project.
+    pub fn active_workers(&self) -> usize {
+        crate::workers::jobs::active(&self.root)
+    }
+
     /// Whether exiting may proceed. Exiting ends claude and any background
     /// work in it, and stops the subagents running in the background, so
     /// with work running the first attempt only warns; asking again
@@ -1578,7 +1596,8 @@ impl Session {
     pub fn confirm_quit(&mut self, ui: &mut dyn Ui) -> bool {
         let n = self.background_tasks();
         let agents = self.background_agents();
-        if (n == 0 && agents == 0) || self.quit_warned {
+        let workers = self.active_workers();
+        if (n == 0 && agents == 0 && workers == 0) || self.quit_warned {
             return true;
         }
         self.quit_warned = true;
@@ -1590,6 +1609,11 @@ impl Session {
         if agents > 0 {
             ui.info(&format!(
                 "{agents} background agent(s) are running; quitting would stop them."
+            ));
+        }
+        if workers > 0 {
+            ui.info(&format!(
+                "{workers} Azusa job(s) are running. Quitting would stop them."
             ));
         }
         ui.info("quit again to quit anyway");
@@ -2171,8 +2195,12 @@ impl Session {
         // turn lead the prompt, the ones that end during this turn join
         // what is queued.
         let agents = &self.roster();
-        let user_input = &jobs::lead(agents, user_input, ui);
-        let ui = &mut jobs::JobsUi { inner: ui, agents };
+        let user_input = &jobs::lead(agents, &self.root, user_input, ui);
+        let ui = &mut jobs::JobsUi {
+            inner: ui,
+            agents,
+            project: self.root.clone(),
+        };
         let Some(coord) = self.coord.clone() else {
             return self.run_turn(user_input, ui);
         };

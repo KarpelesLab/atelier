@@ -235,14 +235,6 @@ pub fn run_command(args: &[String]) -> Result<u8> {
         Err(msg) => return usage(msg),
     };
     let mut cfg = Config::from_env(false);
-    let mut offered = tools::builtin_registry();
-    if mode == Mode::Delegate {
-        crate::workers::register(&mut offered, &cfg.backend);
-    }
-    let tools = match opts.select(offered) {
-        Ok(tools) => tools,
-        Err(msg) => return usage(msg),
-    };
     let settings = Settings::load(&root).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}; using empty settings");
         Settings::default()
@@ -260,12 +252,25 @@ pub fn run_command(args: &[String]) -> Result<u8> {
     for warning in cfg.apply_settings(&trust.effective(&settings), &user) {
         eprintln!("warning: {warning}");
     }
+    let mut offered = tools::builtin_registry();
+    if mode == Mode::Delegate {
+        crate::workers::register_with_limit(
+            &mut offered,
+            &cfg.backend,
+            trust.layered(&settings, &user).agents.max_background,
+        );
+    }
+    let tools = match opts.select(offered) {
+        Ok(tools) => tools,
+        Err(msg) => return usage(msg),
+    };
     let mut session = Session::with_user(cfg, root, tools, Vec::new(), settings, user, trust);
     session.set_mode(mode);
 
     let served = serve(&mut session, io::stdin().lock(), io::stdout().lock());
     // Background `bash` jobs and language servers would outlive the server.
     tools::bash::kill_all();
+    crate::workers::jobs::shutdown();
     crate::lsp::kill_all();
     served.map(|()| 0)
 }

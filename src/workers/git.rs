@@ -58,7 +58,19 @@ fn reference(id: &str) -> Result<String> {
     Ok(format!("{PREFIX}{id}"))
 }
 
-pub(super) fn inspect(root: &Path, action: &str, id: &str) -> Result<String> {
+fn head(root: &Path) -> Result<String> {
+    let rev = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let branch = git(root, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+    Ok(format!("{rev} {branch}"))
+}
+
+pub(super) fn inspect(
+    root: &Path,
+    action: &str,
+    id: &str,
+    expected_tip: Option<&str>,
+    expected_head: Option<&str>,
+) -> Result<String> {
     match action {
         "list" => git(
             root,
@@ -68,6 +80,8 @@ pub(super) fn inspect(root: &Path, action: &str, id: &str) -> Result<String> {
                 PREFIX,
             ],
         ),
+        "tip" => git(root, &["rev-parse", "--verify", &reference(id)?]),
+        "head" => head(root),
         "status" => git(root, &["status", "--short", "--branch"]),
         "diff" => git(
             root,
@@ -96,6 +110,16 @@ pub(super) fn inspect(root: &Path, action: &str, id: &str) -> Result<String> {
             );
             git(root, &["merge-base", "--is-ancestor", "HEAD", &tip])
                 .context("the worker needs a rebase first")?;
+            ensure!(
+                expected_tip.is_none_or(|expected| tip == expected),
+                "worker tip changed, review again before merging"
+            );
+            if let Some(expected) = expected_head {
+                ensure!(
+                    head(root)? == expected,
+                    "checkout changed, review again before merging"
+                );
+            }
             git(
                 root,
                 &[
@@ -162,9 +186,7 @@ pub(super) fn import(root: &Path, share: &Path, base: &str, id: &str) -> Result<
     );
     git(root, &["merge-base", "--is-ancestor", base, tip])
         .context("worker history does not extend its base")?;
-    if tip == base {
-        return Ok(format!("No changes from {base}."));
-    }
+    ensure!(tip != base, "worker returned a bundle without changes");
     let name = reference(id)?;
     git(root, &["update-ref", &name, tip, ""])?;
     Ok(format!(

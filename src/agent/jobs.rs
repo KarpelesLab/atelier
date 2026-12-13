@@ -32,6 +32,8 @@
 //! started is announced to the main conversation, which is the one still
 //! there when it ends.
 
+use std::path::{Path, PathBuf};
+
 use super::subagent::{self, Roster};
 use super::{Approval, Ui};
 use crate::tools::ask::{Answer, Question};
@@ -51,25 +53,36 @@ pub(super) struct Notice {
 }
 
 /// What ended since `audience` was last told: jobs, then agents.
-fn notices(agents: &Roster, audience: Audience) -> Vec<Notice> {
+fn notices(agents: &Roster, project: &Path, audience: Audience) -> Vec<Notice> {
     let jobs = bash::notices(audience).into_iter().map(|job| Notice {
         line: job.line(),
         block: job.block(),
         announced: job.announced,
     });
-    jobs.chain(agents.notices(audience)).collect()
+    let workers = crate::workers::jobs::notices(project, audience)
+        .into_iter()
+        .map(|(summary, announced)| Notice {
+            line: format!("Azusa {summary}"),
+            block: format!("<azusa-job>{summary}</azusa-job>\nAtelier job update. Use vm_git jobs with the job id to inspect the report."),
+            announced,
+        });
+    jobs.chain(agents.notices(audience))
+        .chain(workers)
+        .collect()
 }
 
 /// Whether `text`, a queued message, is one of the blocks made here rather
 /// than something the user typed.
 fn is_notice(text: &str) -> bool {
-    text.starts_with(bash::NOTICE_OPEN) || text.starts_with(subagent::NOTICE_OPEN)
+    text.starts_with(bash::NOTICE_OPEN)
+        || text.starts_with(subagent::NOTICE_OPEN)
+        || text.starts_with("<azusa-job>")
 }
 
 /// Show the user what ended since the last look, without telling the model
 /// yet. Returns whether there was anything.
-pub(super) fn announce(agents: &Roster, ui: &mut dyn Ui) -> bool {
-    let notices = notices(agents, Audience::User);
+pub(super) fn announce(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> bool {
+    let notices = notices(agents, project, Audience::User);
     for notice in &notices {
         ui.info(&notice.line);
     }
@@ -78,8 +91,8 @@ pub(super) fn announce(agents: &Roster, ui: &mut dyn Ui) -> bool {
 
 /// The model's notices as queued messages, showing the user the ones they
 /// have not seen.
-fn blocks(agents: &Roster, ui: &mut dyn Ui) -> Vec<String> {
-    let notices = notices(agents, Audience::Model);
+fn blocks(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> Vec<String> {
+    let notices = notices(agents, project, Audience::Model);
     for notice in notices.iter().filter(|n| !n.announced) {
         ui.info(&notice.line);
     }
@@ -88,9 +101,9 @@ fn blocks(agents: &Roster, ui: &mut dyn Ui) -> Vec<String> {
 
 /// `prompt` with the notices of what ended since the last turn in front of
 /// it.
-pub(super) fn lead(agents: &Roster, prompt: &str, ui: &mut dyn Ui) -> String {
+pub(super) fn lead(agents: &Roster, project: &Path, prompt: &str, ui: &mut dyn Ui) -> String {
     let mut input = String::new();
-    for block in blocks(agents, ui) {
+    for block in blocks(agents, project, ui) {
         input.push_str(&block);
         input.push_str("\n\n");
     }
@@ -105,6 +118,7 @@ pub(super) struct JobsUi<'a> {
     pub(super) inner: &'a mut dyn Ui,
     /// The session's background agents.
     pub(super) agents: &'a Roster,
+    pub(super) project: PathBuf,
 }
 
 impl Ui for JobsUi<'_> {
@@ -155,7 +169,7 @@ impl Ui for JobsUi<'_> {
     }
     fn take_queued(&mut self) -> Vec<String> {
         let mut queued = self.inner.take_queued();
-        queued.extend(blocks(self.agents, &mut *self.inner));
+        queued.extend(blocks(self.agents, &self.project, &mut *self.inner));
         queued
     }
     fn queued_delivered(&mut self, text: &str) {
