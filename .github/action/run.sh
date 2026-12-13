@@ -40,8 +40,8 @@ if [ -z "$permission_mode" ]; then
   if [ "$mode" = review ]; then permission_mode=plan; else permission_mode=auto-edit; fi
 fi
 case $permission_mode in
-  plan | ask-edits | auto-edit | yolo) ;;
-  *) die "permission-mode: expected plan, ask-edits, auto-edit or yolo" ;;
+  plan | delegate | ask-edits | auto-edit | yolo) ;;
+  *) die "permission-mode: expected plan, delegate, ask-edits, auto-edit or yolo" ;;
 esac
 
 max_turns=${INPUT_MAX_TURNS:-30}

@@ -43,7 +43,7 @@ inputs:
     description: "`true` accepts the gated settings of the checkout's atelier.toml (MCP servers, hooks, allow rules, providers). Only for workflows that run on branches you trust; ignored for code from a fork."
     default: "false"
   permission-mode:
-    description: "atelier's permission mode: `plan` (read-only), `ask-edits`, `auto-edit` or `yolo`. Default: `plan` for review, `auto-edit` for prompt and comment."
+    description: "atelier's permission mode: `plan` (read-only), `delegate`, `ask-edits`, `auto-edit` or `yolo`. Default: `plan` for review, `auto-edit` for prompt and comment."
     default: ""
   working-directory:
     description: "Directory to run in, relative to the workspace."

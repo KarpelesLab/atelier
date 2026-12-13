@@ -1,5 +1,10 @@
 # Built-in tools
 
+[Delegate mode](workers.md) adds `issues`, `vm_test`, `vm_task` and
+`vm_git`. The main agent inspects the host checkout and delegates changes
+to standalone CLI workers. See [the worker tool reference](workers.md#working-with-a-result)
+for arguments and approvals.
+
 Most tools live in `src/tools/` and are registered in `builtin_registry`;
 the `node` tool is in `src/js/`, `task` is added at startup (not with the
 [Claude backend](claude.md), where claude has its own), and `peers` /

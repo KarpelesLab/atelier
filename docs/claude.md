@@ -200,6 +200,11 @@ built-ins, hooks, the approval reviewer, `atelier acp --claude` and
 
 ## Permissions
 
+In [delegate mode](workers.md), Atelier disables the main Claude process's
+native tools and limits it to the Atelier relay. This also applies when
+`ATELIER_CLAUDE_BUILTINS=keep` is set. A Claude worker launched by
+`vm_task` runs with its own native tools inside Azusa.
+
 atelier's own tools run under atelier's [permission rules and
 mode](permissions.md) on this backend as on the other.
 

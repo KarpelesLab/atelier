@@ -510,7 +510,7 @@ Every call goes through the same decision as in a session — the
 
 | | |
 |---|---|
-| `--mode MODE` | `plan`, `ask-edits`, `auto-edit` or `yolo`. Default **`auto-edit`**: edits inside the project run, `bash`, the web tools and reads outside the project need approval |
+| `--mode MODE` | `plan`, `delegate`, `ask-edits`, `auto-edit` or `yolo`. Defaults to [`delegate`](workers.md) in Git projects with nixvm and `auto-edit` elsewhere |
 | `ATELIER_MODE` | the same, from the environment (the flag wins) |
 | `--allow-all` | the same as `--mode yolo` |
 

@@ -50,7 +50,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
   together; a project's table replaces yours.
 - **The permission mode can only get more careful.** A project's
   `[defaults] mode` (or `approve`) counts only where it is at least as
-  careful as the one your file names — `plan`, `ask-edits`, `auto-edit`,
+  careful as the one your file names — `plan`, `delegate`, `ask-edits`, `auto-edit`,
   `yolo`, from the most careful — trusted or not: like a deny rule, a
   project may tighten what you chose, never loosen it. Without a mode in
   your file, the project's applies (its `yolo` once trusted).
@@ -96,6 +96,9 @@ record a decision outside both files.
 |----------------------------|-----------------------------------|---------|---------|
 | `ATELIER_BACKEND`         | *(unset)*                        | `Config::from_env` | Choose [`claude`](claude.md), [`codex`](codex.md) or [`local`](local.md). The default is OpenAI-compatible |
 | `ATELIER_BACKEND=local`, `ATELIER_LOCAL_MODEL`, `ATELIER_LOCAL_ACCEPT`, `ATELIER_LOCAL_IDLE`, `ATELIER_LOCAL_EXISTING`, `ATELIER_OXINFER_BIN` | *(unset)* | `local` | The [model on this machine](local.md): select it, name the model, agree to its download unattended, the server's idle time, `0` not to use an oxinfer already running, use your own oxinfer |
+| `ATELIER_NIXVM_BIN` | `nixvm` on `PATH`, then `~/.local/bin` and `~/.cargo/bin` | `workers` | Executable for [Azusa workers](workers.md) |
+| `ATELIER_WORKER` | Same as the CLI backend, otherwise Codex if detected or Claude | `workers` | Choose `codex` or `claude` inside the guest |
+| `ATELIER_WORKER_BIN` | The selected CLI's Linux executable | `workers` | Override the executable copied into Azusa |
 | `ATELIER_CODEX_BIN`       | `codex` on `PATH`, then `~/.npm-global/bin/codex` | `Config::from_env` | Codex CLI executable for `--codex` |
 | `ATELIER_CLAUDE_BIN`      | `claude`                         | `Config::from_env` | Claude backend: the Claude Code executable to launch |
 | `ATELIER_CLAUDE_BUILTINS` | *(unset)*                        | `Config::from_env` | Claude backend: `keep` leaves claude's own file/shell/fetch tools on next to atelier's (default: switched off — see [claude.md](claude.md#tools)) |
@@ -103,7 +106,7 @@ record a decision outside both files.
 | `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | `Config::from_env` | The main model: a model id, or `provider/model#variant` (see [addressing a model](#addressing-a-model)). Wins over `[models] main` and `[defaults] model`. Claude backend: passed as `--model` when set (e.g. `opus`, `sonnet`); unset leaves the choice to claude. Codex also picks its own model unless this variable is set |
 | `ATELIER_API_KEY`         | *(unset)*                        | `Config::from_env` | Bearer token of the `env` provider; sent to it as `Authorization: Bearer <key>` when set to a non-empty value |
 | `ATELIER_APPROVE`         | *(unset)*                        | `agent::Session::new` | `all`, `yes`, or `1` disables every approval prompt for the session: the `yolo` [mode](permissions.md#modes). Meant for headless/CI runs — `--print` asks nobody, so without it (or an allow rule) a call that needs approval is denied |
-| `ATELIER_MODE`            | *(unset)*                        | `main`, `permissions::Mode::from_env` | The permission [mode](permissions.md#modes) to start in: `plan`, `ask-edits`, `auto-edit` (the default) or `yolo`. Overridden by `--mode`; overrides `ATELIER_APPROVE` and `[defaults] mode`. Any other value is an error |
+| `ATELIER_MODE`            | *(unset)*                        | `main`, `permissions::Mode::from_env` | The permission [mode](permissions.md#modes) to start in: `plan`, `delegate`, `ask-edits`, `auto-edit` or `yolo`. The default is [`delegate`](workers.md) in Git projects with nixvm and `auto-edit` elsewhere. Overridden by `--mode`; overrides `ATELIER_APPROVE` and `[defaults] mode`. Any other value is an error |
 | `ATELIER_CONTEXT_LIMIT`   | *(unset)*                        | `agent::Session::new` | Token threshold (last request's total tokens) past which older history is compacted into a summary. A positive integer; anything else is ignored. Unset, the threshold follows the model's context window — 80% of it where atelier knows it, else 24,000 — see [Sessions](sessions.md#compaction) |
 | `ATELIER_PARALLEL_TOOLS`  | *(unset)*                        | `agent::batch` | `0`, `off`, `no` or `false` runs the read-only tool calls of one model step one after the other instead of [at the same time](tools.md#read-only-calls-run-in-parallel); any other value turns that on. Overrides `[defaults] parallel_tools` |
 | `ATELIER_REVIEW`          | *(unset)*                        | `agent::Session::new` | `on`, `yes`, `1`, or `true` turns on the parallel "subconscious" reviewer for the session, overriding `[review].enabled` — see [Review mode](review.md) |
@@ -283,8 +286,11 @@ mcp_tool_budget = 8192      # no environment variable
 parallel_tools = true       # overridden by ATELIER_PARALLEL_TOOLS
 ```
 
-`mode` is the permission [mode](permissions.md#modes) sessions start in:
-`plan`, `ask-edits`, `auto-edit` (the default when unset) or `yolo`.
+Pick a starting [permission mode](permissions.md#modes) with `mode`.
+The choices are `plan`, `delegate`, `ask-edits`, `auto-edit` and `yolo`.
+When unset, Git projects with nixvm use [`delegate`](workers.md).
+Others use `auto-edit`. Projects need trust to opt out of delegation
+in favor of host edits.
 `approve = true` is the older spelling of `mode = "yolo"`; `mode` wins when
 both are set. On the command line, `--mode <name>` (or `--mode=<name>`)
 selects the mode for one run, interactive or `--print`; `/mode <name>`

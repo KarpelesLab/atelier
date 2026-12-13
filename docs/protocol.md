@@ -23,7 +23,7 @@ slash commands.
 | `--claude` | Use the [Claude backend](claude.md) |
 | `--codex` | Use the [Codex backend](codex.md) |
 | `-c`, `--continue` | Resume this directory's saved session first (see [Sessions](sessions.md)) |
-| `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, `ask-edits`, `auto-edit` (default), `yolo` |
+| `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, [`delegate`](workers.md) (default in Git projects with nixvm), `ask-edits`, `auto-edit` (default elsewhere), `yolo` |
 | `--approval-timeout SECS` | How long an [`approval/request`](#approvalrequest) or a [`question/request`](#questionrequest) waits for the client's answer. Without it they wait for as long as it takes |
 | `--attach`, `--take-over`, `--cancel` | What to do when another atelier is already running this directory's session: join it as a [remote](#a-session-shared-with-its-terminal), take it over, or exit with status 8. Without any, the client is asked: see [A session that is in use](#a-session-that-is-in-use) |
 
@@ -427,7 +427,7 @@ a command runs.
     "settable":true,"scopes":["project"],"env":"ATELIER_CONTEXT_LIMIT",
     "value":4000,"source":"project",
     "layers":[{"source":"project","value":4000},{"source":"default","value":24000}]},
-   {"key":"defaults.mode","type":"string","values":["plan","ask-edits","auto-edit","yolo"],
+   {"key":"defaults.mode","type":"string","values":["plan","delegate","ask-edits","auto-edit","yolo"],
     "description":"The permission mode sessions start in; `yolo` is honoured in a trusted project only",
     "settable":false,"scopes":[],"env":"ATELIER_MODE",
     "value":"auto-edit","source":"default",

@@ -39,6 +39,10 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
   who calls it, what is in this file" from the project's language server
   when one is installed (rust-analyzer, gopls, …) and from the text when
   not — saying which. See [Tools](docs/tools.md#symbols).
+- **Delegate edits in Git projects.** When the nixvm CLI is installed,
+  Atelier defaults to [Azusa workers](docs/workers.md). Inspect locally,
+  test in an offline guest and review a worker's commits before merging.
+  Use `--mode auto-edit` to edit directly.
 - **Confinement over coarse yes/no.** Every file tool and the `node`
   scripting tool are sandboxed to the project root and run without
   prompting; only genuinely unconfined execution (`bash`, MCP tools,
@@ -131,7 +135,8 @@ first conversation, the REPL/TUI fallback).
 | [Hooks](docs/hooks.md) | Commands run on events (before/after a tool call, on a prompt, at turn end) that can observe or decide: `[[hooks]]`, the stdin/stdout contract, trust, `/hooks`, examples |
 | [Subagents](docs/agents.md) | The `task` tool: `explore` and `general`, your own agents as Markdown files in `.atelier/agents/` (also `.claude/agents/`), the step cap, parallel runs, background agents that report when done, worktree isolation, agents as processes that message each other through the coordinator, `/agents` |
 | [Project trust](docs/trust.md) | What a project's `atelier.toml` may not do until you accept it (start MCP servers, run checkers and hooks, add providers, allow commands): `/trust`, `atelier trust`, `ATELIER_TRUST_PROJECT`, what is gated and why |
-| [Permissions](docs/permissions.md) | The confinement/approval model, rules, modes (`plan`, `ask-edits`, `auto-edit`, `yolo`), risk signals |
+| [Permissions](docs/permissions.md) | The confinement/approval model, rules, modes (`plan`, `delegate`, `ask-edits`, `auto-edit`, `yolo`), risk signals |
+| [Azusa workers](docs/workers.md) | Standalone Codex or Claude Code in nixvm, offline tests and local Git handoff |
 | [Sandboxed `bash`](docs/sandbox.md) | Experimental (`--features sandbox`): commands in a nixvm guest that sees only the project — setup, what works there, measurements, what is missing |
 | [Scripting](docs/scripting.md) | The `node` tool: sandboxed JS, `fs`, optional network, calling other tools from a script (code mode) |
 | [MCP](docs/mcp.md) | Connecting MCP servers (stdio + HTTP), tool namespacing, deferred tools and code mode; [`atelier mcp`](docs/mcp.md#atelier-as-an-mcp-server): atelier's own tools as an MCP server for another agent |

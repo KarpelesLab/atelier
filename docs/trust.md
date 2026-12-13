@@ -28,6 +28,7 @@ wait for `/trust`.
 | `[permissions] allow` | Calls the agent then makes without asking: a file that says `allow = ["bash"]` would approve its own commands |
 | `[permissions.reviewer]` with `enabled = true` | A model answering approval prompts in your place, under a policy file of the repository's choosing: a file that could switch it on could appoint a lenient judge of its own commands |
 | `[defaults] mode = "yolo"`, or `approve = true` | Turns every approval prompt off |
+| `[defaults] mode = "ask-edits"` or `"auto-edit"`, or `approve = false`, in Git projects with nixvm | Allows host edits where [delegation](workers.md) would otherwise be the default |
 | `[[hooks]]` | Shell commands run on lifecycle events |
 | `[search] key_env`, `[search] url` | An environment variable of the file's choosing, sent as the key to a search endpoint — and the endpoint itself, which would also be sent the key in your own `ATELIER_SEARCH_KEY`, and the agent's queries |
 | `[sandbox] enabled` | Either way it is a say over the `bash` tool: `true` stops the commands the [sandbox](sandbox.md) can run from asking; `false` takes away a sandbox you switched on in your own file, so commands — and the project's hooks and checkers, which run [where `bash` does](sandbox.md#what-runs-where) — run on the host |
@@ -39,8 +40,8 @@ Not gated, because they only restrict or are harmless:
 - `[permissions.reviewer]` with `enabled = false` — it switches your own
   [approval reviewer](permissions.md#the-approval-reviewer) off for the
   project, which only means more prompts.
-- `[defaults] mode = "plan"`, `"ask-edits"` or `"auto-edit"` (the built-in
-  default), `context_limit`, `model`.
+- `[defaults] mode = "plan"` or `"delegate"`, `context_limit`, `model`. Where
+  delegation is unavailable, `"ask-edits"` and `"auto-edit"` also count.
 - `[review]`, `[variant.*]`, `[[price]]`, `[search] provider` on its own.
 - `[models]` and `[defaults] provider`, as long as they name a provider of
   your own (the environment's, or one from your user-global file).
@@ -84,7 +85,8 @@ endpoint and model.
   usual, and count in later sessions once the project is trusted).
 - The project's approval reviewer is not consulted; yours (from the
   user-global file) is, under your policy.
-- Sessions start in the mode your own file names, else `auto-edit`, unless
+- Sessions start in the mode your own file names, else `delegate` in Git projects
+  with nixvm or `auto-edit` elsewhere, unless
   you choose otherwise (`--mode`, `ATELIER_MODE`, `ATELIER_APPROVE`); the
   project can only make it more careful.
 - `[coordinator]` and `[loops]` are yours: the project's are not read.

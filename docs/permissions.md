@@ -35,23 +35,29 @@ asks before them, `yolo` asks about nothing.
 ## Modes
 
 A **mode** sets how much runs without asking where no rule decides. There
-are four, from the most careful to the least:
+are five, from the most careful to the least:
 
 | Mode | What it is for |
 |------|----------------|
 | `plan` | Read-only. The agent investigates and proposes; anything that can change something is refused, with a message telling the model to present a plan. Switch modes to let it carry the plan out. |
+| [`delegate`](workers.md) | The default in Git projects with nixvm. Inspect locally and send edits and tests to Azusa guests. |
 | `ask-edits` | Every file change asks first, like commands do. |
-| `auto-edit` | **The default.** File changes inside the project run; commands and the network ask. |
+| `auto-edit` | The default elsewhere. Project edits run automatically. Commands and network access ask. |
 | `yolo` | Nothing asks. What `ATELIER_APPROVE=all` has always done. |
 
 What each mode does with each class of tool, when no rule matches the call:
 
-| Tool class | Tools | `plan` | `ask-edits` | `auto-edit` | `yolo` |
-|------------|-------|--------|-------------|-------------|--------|
-| Read-only, confined | `read` (in the project), `grep`, `glob`, `ls`, `tree`, `symbols`, `todo`, `skill`, `memory` `read`/`list`, `bash_output`, `bash_kill`, `peers`, `peer_answer`, `peer_lock` | run | run | run | run |
-| Read-only, unconfined | `web_fetch`, `web_search`, `read` outside the project, MCP tools their server marks `readOnlyHint: true`, MCP `read_resource` / `get_prompt` | ask | ask | ask | run |
-| Modifying, confined | `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit`, `node` (its `fs` can write), `memory` `save`/`delete` | **refused** | **ask** | run | run |
-| Modifying, unconfined | `bash`, `node` with `network: true` or outside paths, every other MCP tool, `peer_send`, `peer_ask` | **refused** (but see `bash` below) | ask | ask | run |
+| Tool class | Tools | `plan` | `delegate` | `ask-edits` | `auto-edit` | `yolo` |
+|------------|-------|--------|------------|-------------|-------------|--------|
+| Read-only, confined | `read` (in the project), `grep`, `glob`, `ls`, `tree`, `symbols`, `todo`, `skill`, `memory` `read`/`list`, `bash_output`, `bash_kill`, `peers`, `peer_answer`, `peer_lock` | run | run | run | run | run |
+| Read-only, unconfined | `web_fetch`, `web_search`, `read` outside the project, MCP tools their server marks `readOnlyHint: true`, MCP `read_resource` / `get_prompt` | ask | ask | ask | ask | run |
+| Modifying, confined | `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit`, `node` (its `fs` can write), `memory` `save`/`delete` | **refused** | **refused** | **ask** | run | run |
+| Modifying, unconfined | `bash`, `node` with `network: true` or outside paths, every other MCP tool, `peer_send`, `peer_ask` | **refused** (but see `bash` below) | **refused** | ask | ask | run |
+
+In [delegate mode](workers.md), `vm_test` runs offline, `vm_task` asks
+before launching a coding worker, and `vm_git` asks before a merge.
+Even an allow rule cannot enable host edits, host `bash` or ordinary
+`task` calls in this mode.
 
 And with [rules](#rules):
 
@@ -111,14 +117,13 @@ In order of precedence:
    your user-global one.
 6. `[defaults] approve = true` — `yolo` (what the `/config` screen's
    auto-approve switch sets); in one file, `mode` wins over it.
-7. Otherwise `auto-edit`.
+7. Otherwise `delegate` in a Git checkout with nixvm and `auto-edit` elsewhere.
 
-A project's file gets to choose `yolo` (5 or 6) only in a project you have
-[trusted](trust.md); in an untrusted one that default is ignored. The more
-careful modes need no trust. And where your user-global file names a mode,
-a project's counts only if it is at least as careful — trusted or not, a
-project can tighten the mode you chose but not loosen it (see
-[precedence](configuration.md#precedence)).
+A project must be [trusted](trust.md) to choose `yolo` (5 or 6).
+Where delegation is the default, a project also needs trust to select
+`ask-edits` or `auto-edit`. If your user-global file names a mode,
+the project can only choose a mode at least as restrictive as yours.
+See [precedence](configuration.md#precedence).
 
 A name that is no mode is an error, not a fallback: `--mode pln` and
 `ATELIER_MODE=pln` stop atelier before it runs anything.

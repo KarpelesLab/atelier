@@ -52,7 +52,7 @@ also apply independently.
 
 | Atelier mode | Sandbox requested from Codex | Approval policy |
 |---|---|---|
-| `plan` | Read-only | No escalation |
+| `plan`, [`delegate`](workers.md) | Read-only | No escalation |
 | `ask-edits` | Read-only | Ask for untrusted actions |
 | `auto-edit`, `yolo` | Workspace write | Ask for untrusted actions |
 

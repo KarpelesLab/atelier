@@ -83,7 +83,7 @@ Three things in that checkout step matter:
 | `max-turns` | `30` | Stop after this many model requests (exit status 3) |
 | `post` | `comments` on a `pull_request` event, else `summary` | `review` mode: `comments` (a pull request review), `summary` (the step summary) or `none` |
 | `trust-project` | `false` | `true` accepts the gated settings of the checkout's `atelier.toml` ([Project trust](trust.md)). See [Safety](#safety) |
-| `permission-mode` | `plan` for `review`; `auto-edit` for `prompt` and `comment` | atelier's [mode](permissions.md#modes): `plan`, `ask-edits`, `auto-edit`, `yolo` |
+| `permission-mode` | `plan` for `review`; `auto-edit` for `prompt` and `comment` | atelier's [mode](permissions.md#modes): `plan`, `delegate`, `ask-edits`, `auto-edit`, `yolo` |
 | `working-directory` | | Directory to run in, relative to the workspace |
 | `extra-args` | | More arguments for atelier, split on whitespace (no quoting): `--commit HEAD`, `--goal tests-pass` |
 | `github-token` | `${{ github.token }}` | Reads the pull request, posts reviews and replies. Never given to atelier |

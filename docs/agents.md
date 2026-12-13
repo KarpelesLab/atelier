@@ -1,5 +1,9 @@
 # Subagents
 
+In [delegate mode](workers.md), the main agent uses `vm_task` to launch
+standalone CLI workers in Azusa. The ordinary `task` tool described below
+is available in the other modes on Atelier's own model loop.
+
 A subagent is a second conversation the agent starts for one piece of work:
 "find every place the config is read", "fix the flaky test in `net/`". It runs
 in a **fresh context** — it sees only the task it was given — uses its own

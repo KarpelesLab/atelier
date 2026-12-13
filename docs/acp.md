@@ -15,7 +15,7 @@ atelier acp [--claude | --codex] [--mode MODE] [--max-turns N]
 |------|---------|
 | `--claude` | Use the [Claude backend](claude.md) |
 | `--codex` | Use the [Codex backend](codex.md). Omit `--max-turns` with this backend |
-| `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, `ask-edits`, `auto-edit` (default), `yolo`. The editor can switch it |
+| `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, [`delegate`](workers.md) (default in Git projects with nixvm), `ask-edits`, `auto-edit` (default elsewhere), `yolo`. The editor can switch it |
 | `--max-turns N` | Stop a prompt after N model requests (it ends with the stop reason `max_turn_requests`). Without it there is no limit |
 
 Everything else — the model, the endpoint, `atelier.toml`, instruction
@@ -214,7 +214,7 @@ Anything else — the `cancelled` outcome, an error, an option that was not
 offered — is a refusal. `session/cancel` answers a pending request itself;
 atelier does not wait for the client's `cancelled`.
 
-The four permission modes are ACP session modes with the same ids: `plan`,
+The five permission modes have the same ids in ACP. They are `plan`, `delegate`,
 `ask-edits`, `auto-edit`, `yolo`. `session/set_mode` switches; a switch
 made with `/mode` is reported as `current_mode_update`. A `session/set_mode`
 sent while a turn runs takes effect, and is answered, when that turn ends.

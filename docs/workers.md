@@ -1,0 +1,125 @@
+# Delegating edits to Azusa workers
+
+In a Git checkout with a [nixvm CLI](https://github.com/KarpelesLab/nixvm)
+installed, Atelier starts in **`delegate` mode** by default. The main
+agent can investigate the project, read GitHub issues, run tests in a
+disposable guest and review changes. A standalone Codex or Claude Code
+process does the editing in its own AzusaOS guest. Returning a result
+leaves your branch, index and working files alone.
+
+## Getting started
+
+Install a nixvm release with Azusa support (tested with 0.0.17 on Linux
+x86-64), Git and the Linux CLI for your worker. If building nixvm from
+source, include its `apkg` feature. The first boot can download Azusa
+packages into nixvm's cache. Atelier's optional Rust `sandbox` feature
+is independent of this workflow.
+
+```sh
+atelier doctor --offline --codex
+atelier --codex
+```
+
+For example, ask the main agent to “Inspect issue 42, delegate a fix, run
+the regression test on the result and show me the diff before merging.”
+
+- Atelier looks for `nixvm` on `PATH`, in `~/.local/bin` and in
+  `~/.cargo/bin`. Set `ATELIER_NIXVM_BIN` to use a particular executable.
+  A broken explicit path leaves delegation on and reports a launch error.
+- `--codex` selects a Codex worker and `--claude` selects Claude. With
+  Atelier's own model loop the default is Codex if found, otherwise Claude.
+  `ATELIER_WORKER=codex` or `ATELIER_WORKER=claude` overrides this choice.
+  `ATELIER_WORKER_BIN` names a Linux executable for that worker. This can
+  differ from the host CLI. Atelier resolves the native executable inside
+  a standard Codex npm installation, including `~/.npm-global/bin/codex`.
+- `atelier doctor --offline` reports the starting mode and the selected
+  executable paths. It does not launch a guest or verify credentials.
+- Explicit [mode choices](permissions.md#selecting-a-mode) take precedence.
+  Use `--mode delegate` to require delegation even if detection fails.
+  `--mode auto-edit` restores ordinary local edits. A project file needs
+  [trust](trust.md) to switch back to host editing when delegation would
+  otherwise be the default.
+
+## Working with a result
+
+The following tools are available in `delegate` mode. Normal permission
+rules apply to each call. Direct host edits, host `bash`, `node`, mutating
+MCP calls and ordinary `task` calls are refused even with an allow rule.
+
+| Tool | Example arguments | Effect |
+|---|---|---|
+| `issues` | `{}` or `{"number":42}` | Ask to run `gh issue list` or `gh issue view 42` on the host |
+| `vm_git` | `{"action":"status"}` | Inspect the host branch and working tree |
+| `vm_test` | `{"command":"make test"}` | Run a shell script on a disposable offline copy of committed HEAD |
+| `vm_task` | `{"prompt":"Fix the failing parser test and commit the fix"}` | Ask to start a worker with its own model access. Wait for its report and worker ID |
+| `vm_git` | `{"action":"list"}` | List results, including results from earlier sessions |
+| `vm_git` | `{"action":"diff","id":"<id>"}` | Review the worker's diff from the merge base. Use `log` for the commits |
+| `vm_test` | `{"from":"<id>","command":"make test"}` | Test a result without touching the host checkout |
+| `vm_task` | `{"from":"<id>","prompt":"Cover the empty input case too"}` | Continue from that revision in a fresh guest |
+| `vm_git` | `{"action":"rebase","id":"<id>"}` | Replay the worker branch onto current HEAD offline. Review the new ID before merging |
+| `vm_git` | `{"action":"merge","id":"<id>"}` | Request a fast-forward into a clean host checkout |
+
+A worker sees the task text and Git history. Give it all the context it
+needs, including details from issues. It starts from committed files only.
+Untracked files, staged edits and local build caches stay on the host. A
+successful worker's remaining non-ignored edits are committed as a
+checkpoint, so review generated files too. Failed runs and rebase conflicts
+leave earlier results available. A worker with no changes returns its report
+without creating another ref.
+
+A merge asks by default. An allow rule for `vm_git` also authorizes merges.
+For [headless runs](headless.md) allow `vm_task` explicitly if you want
+workers to start unattended. This authorizes use of the worker's credentials
+and model budget. The parent decides whether to launch the worker as a
+whole. **Both CLIs have unrestricted tool use inside Azusa.** Atelier runs
+Codex with `--dangerously-bypass-approvals-and-sandbox` and Claude with
+`--dangerously-skip-permissions`. There is no worker tool allowlist.
+The VM still restricts filesystem and network access. These flags apply
+only to the guest processes.
+
+Results are ordinary local Git refs. You can review one manually and delete
+the ref when you no longer need it. Substitute the reported ID for `ID`.
+
+```sh
+git log --oneline HEAD..refs/atelier/workers/ID
+git diff HEAD...refs/atelier/workers/ID
+git update-ref -d refs/atelier/workers/ID
+```
+
+## What crosses the VM boundary
+
+Atelier runs `nixvm run --azusa` once per job with a 4 GiB guest memory
+budget and a one-hour timeout. The checkout lives on Azusa's temporary
+filesystem at the same absolute path as on the host. Opening a session in
+a subdirectory preserves that working directory. The VM's writable
+`/work` share is a private staging directory, removed after the run. It
+contains the input Git bundle, task text and, for coding jobs, the selected
+CLI binary and a copy of just these files when present.
+
+| Worker | Files copied | Allowed model hosts |
+|---|---|---|
+| Codex | `auth.json`, `config.toml` from `CODEX_HOME` or `~/.codex` | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
+| Claude | `.credentials.json`, `settings.json` from `CLAUDE_CONFIG_DIR` or `~/.claude` | `api.anthropic.com`, `platform.claude.com`, `console.anthropic.com` |
+
+The guest gets the same `HOME` path. Changes to its copy, including
+memories and token refreshes, are discarded. Host keychains, SSH agents,
+ambient API keys and other agents' state are unavailable. Use a dedicated
+CLI profile for sensitive accounts. **Code in a coding guest can read the
+copied credentials.** Review the profile and the project before approving
+a worker. Tests run via `vm_test` and rebases use `--no-network` and
+receive no agent configuration. Projects that need external dependency
+downloads may need an offline build setup.
+
+Git is initialized afresh inside Azusa with no remote, no host config or
+hooks, and Git transports disabled. nixvm limits guest network access to
+the model hosts above. The only code handoff is a result bundle. Atelier
+checks that its single HEAD descends from the expected base before
+creating a ref. A guest cannot push to the project's remote or pull from
+it. Publication stays a separate host operation.
+
+The main agent still runs on the host. This mode governs Atelier tool calls.
+Existing trusted hooks, diagnostics, language servers and external services
+retain their own access. The main Codex CLI receives a read-only sandbox
+with no escalation. The main Claude CLI uses Atelier's tool relay with
+native tools disabled. See [Codex permissions](codex.md) and
+[project trust](trust.md) before enabling additional services.
