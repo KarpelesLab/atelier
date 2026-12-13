@@ -23,8 +23,16 @@ which executable Atelier found. A Codex session can launch
 
 - Codex chooses its default model unless you set `ATELIER_MODEL`. Use
   `/models` to list models and `/model <name>` to change the next turn's
-  model. Provider prefixes, variants, per-command model overrides and
-  `/effort` are unavailable on this backend.
+  model. Provider prefixes, custom request variants and per-command
+  model overrides are unavailable on this backend.
+- `/effort high` sets reasoning effort on the next and subsequent turns.
+  `/models` shows supported levels when Codex reports them. Use
+  `/model name#high` to pick both at once, or set `ATELIER_EFFORT=high`
+  to use the CLI's default model. The environment variable takes precedence
+  over a suffix in `ATELIER_MODEL`. A bare `/model` change keeps the level.
+  `/effort` shows the override. `/effort off` restores the CLI configuration
+  or the model's reported default. Codex keeps effort in its own thread,
+  so omitting an override on resume can keep the previous level.
 - Atelier sends project context and instructions inside an
   `<atelier-context>` block when they change. Codex also loads its own
   instructions. `/image` attaches images to the next message.
@@ -62,6 +70,9 @@ Atelier handles native command requests as `bash` and file requests as
 atelier's policy. Broader permission grants and unsupported forms are
 declined. Even in `yolo`, atelier requests a Codex sandbox. A tool call
 that runs through the relay always goes through atelier's own checks.
+In read-only modes the relay uses Codex's
+[`default_tools_approval_mode`](https://learn.chatgpt.com/docs/config-file/config-reference)
+to pass calls directly to those checks. Other servers keep their own policies.
 
 ## JSON integration
 
@@ -81,11 +92,22 @@ event stream directly, Codex also offers
 
 Codex app-server has no equivalent of atelier's per-prompt request cap.
 A prompt with `--max-turns` or `max_turns` fails before the turn starts.
-`atelier review` and `atelier debug prompt` require atelier's own loop.
+`atelier debug prompt` requires atelier's own loop.
+
+## Read-only review
+
+[`atelier review`](headless.md#atelier-review) opens a fresh ephemeral
+thread with a read-only sandbox, disables native shell tools, apps, plugins
+and hooks, and disables configured MCP servers for that thread. The Atelier
+relay offers only inspection tools. If Codex cannot report the configured
+servers or confirm the sandbox, the review stops before sending the diff.
+Reserve the server name `atelier` for this relay.
 
 ## Verification
 
 `cargo test --test codex` drives a scripted app-server through the real
 atelier binary. The bridge was also checked on Linux with Codex CLI 0.177.4
 and a local mock Responses API, including a read through the relay,
-streaming, token usage and immediate resume. That check used no account.
+streaming, token usage and immediate resume. A separate review check
+verified the effort setting, relay reads and JSON output against a local
+mock Responses API. These checks used no account.

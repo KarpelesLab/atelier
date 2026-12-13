@@ -653,9 +653,11 @@ show (see [Addressing a model](configuration.md#addressing-a-model)).
 | `roles[].own` | The role has a model of its own, rather than falling back towards the main one |
 | `variants[]` | The known variants (`low`, `medium`, `high` and the `[variant.*]` tables) with the request fields each stands for |
 
-With either CLI backend (Claude or Codex), `providers`,
-`roles` and `variants` are empty and `current` has only `label` and `model`
-(the others `null`).
+With either CLI backend (Claude or Codex), `providers` and `roles` are
+empty. `variants` lists the CLI effort options Atelier accepts. The model
+can support a subset. `current.variant` and `current.options.reasoning_effort`
+show any explicit effort override. `current.provider` and `current.id` are
+`null`.
 
 ### `mcp/list`
 

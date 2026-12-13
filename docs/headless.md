@@ -306,7 +306,7 @@ atelier review --output-format json --fail-on P1   # for CI
 | `--commit SHA` | What one commit changed, with its message (a merge: what it brought into its first parent) |
 | `--output-format text\|json` | Default `text`; see below |
 | `--fail-on P0\|P1\|P2\|P3` | Exit with status 5 when a finding is at least that severe |
-| `--max-turns N` | Stop after N model requests (status 3) |
+| `--max-turns N` | Stop after N model requests (status 3). Codex cannot enforce this option and rejects it |
 
 **What the reviewer gets.** The diff, taken by atelier itself (`git diff`,
 with paths relative to the current directory and limited to it); the
@@ -318,11 +318,16 @@ files that were cut or left out, telling the reviewer to read them itself.
 
 **What it can do.** Only look: its tools are the built-in [`explore`
 agent](agents.md)'s (`read`, `grep`, `glob`, `ls`, `tree`, `symbols`,
-`web_fetch`, `web_search`) — no `bash`, no editing, no subagents. Nothing is saved: the
-session kept for `--continue` is neither read nor replaced. Approvals and
-[hooks](hooks.md) apply as in any headless run. It runs on atelier's own
-loop only. The [Claude](claude.md) and [Codex](codex.md) CLIs have native
-tools outside this read-only tool set.
+`web_fetch`, `web_search`) — no `bash`, no editing, no subagents. The
+review leaves your saved conversations alone. Atelier approvals and
+[hooks](hooks.md) apply as in any headless run.
+
+Reviews use the usual [backend selection](configuration.md#main-ai).
+Both [Claude](claude.md#permissions) and [Codex](codex.md#read-only-review)
+start fresh, disable native shell tools, omit external MCP servers and
+use Atelier's read-only tools through the relay. Native approval requests
+are denied even when `ATELIER_MODE=yolo`. Use `ATELIER_EFFORT=high atelier
+review` to request a specific reasoning level from either CLI.
 
 **What it reports.** Defects with consequences (correctness, security, data
 loss, concurrency, API misuse) that it could confirm against the code — no

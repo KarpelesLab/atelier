@@ -171,6 +171,15 @@ version takes are listed instead.
 or, while background tasks run, once they finish. `ATELIER_MODEL` sets the
 model to start with.
 
+`/effort high` changes the reasoning level using Claude Code's
+[`--effort` option](https://code.claude.com/docs/en/cli-reference).
+It follows the same restart rules as a model change. Use `/effort` to
+show the current override and `/effort off` to leave the choice to Claude.
+The CLI accepts `low`, `medium`, `high`, `xhigh` and `max`. Available levels
+depend on the model. Use `/model sonnet#high` to change both settings
+together. `ATELIER_EFFORT` sets the starting level and takes precedence over
+a suffix in `ATELIER_MODEL`.
+
 ## Stopping a turn, and background agents
 
 **Background work is never killed unless you explicitly ask.** Background
@@ -198,10 +207,9 @@ tools through the relay and as replacements — reading, images, background
 jobs, approval policy (both run a few cheap Haiku turns on your account).
 
 Both were last run on 2026-11-18, against Claude Code 2.1.326 on Linux:
-their eight tests passed. Those eight are the only tests there are against
-the real CLI: what they do not reach — permission rules over claude's
-built-ins, hooks, the approval reviewer, `atelier acp --claude` and
-`atelier serve` on this backend — is tested without it, or not at all.
+their eight tests passed. A separate check with Claude Code 2.1.346 and a
+local mock Messages API verified the reasoning effort and read-only
+review tool list without a login.
 
 ## Permissions
 
@@ -209,6 +217,13 @@ In [delegate mode](workers.md), Atelier disables the main Claude process's
 native tools and limits it to the Atelier relay. This also applies when
 `ATELIER_CLAUDE_BUILTINS=keep` is set. A Claude worker launched by
 `vm_task` runs with its own native tools inside Azusa.
+
+[`atelier review`](headless.md#atelier-review) starts a fresh Claude Code
+process with `--restricted`, `--tools ""`, `--strict-mcp-config`,
+`--disable-slash-commands` and `--no-session-persistence`. Only the
+read-only Atelier relay is supplied. Claude's restricted mode omits
+ordinary user and project settings. Use a CLI version that supports
+these flags.
 
 atelier's own tools run under atelier's [permission rules and
 mode](permissions.md) on this backend as on the other.
@@ -247,9 +262,9 @@ request, so atelier's rules and modes do not see them — this matters with
   claude is idle does not make it start a turn.
 - Ctrl-C while claude is still on a *queued* message (behind a turn it
   started itself) stops that turn, and the queued message then runs.
-- Providers, `[models]` roles and variants (`/providers`, `/effort`) don't
-  apply: claude chooses and calls its own models. Its requests are not in
-  the usage log either; `/usage` shows the token counts claude reports.
+- Providers, `[models]` roles and custom request variants don't apply to
+  Claude's model requests. See [usage and cost](configuration.md#usage-and-cost-price-atelier-stats-usage)
+  for how Atelier records Claude's reports.
 
 ## Terms of use
 
