@@ -2,7 +2,6 @@
 //! Looking at the board neither claims a project nor attaches a remote.
 //! Only the project owner knows what its UI is waiting for.
 
-use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -30,6 +29,7 @@ pub(crate) struct Board {
 
 #[derive(Serialize)]
 pub(crate) struct Entry {
+    pub id: Option<String>,
     pub pid: u32,
     pub since: u64,
     pub name: String,
@@ -84,6 +84,7 @@ impl Entry {
             None => s["prompt"].as_str().unwrap_or_default().to_owned(),
         };
         Self {
+            id: peer["id"].as_str().map(str::to_owned),
             pid: record
                 .as_ref()
                 .map_or_else(|| peer["pid"].as_u64().unwrap_or(0) as u32, |r| r.pid),
@@ -150,11 +151,12 @@ impl Board {
     }
 
     fn merge(data: &Value) -> Result<Self> {
-        let mut peers: HashMap<_, _> = data["instances"]
+        // A process can register several instances. Pair each claim with
+        // at most one, preferring the instance in that directory.
+        let mut peers: Vec<_> = data["instances"]
             .as_array()
             .context("missing coordinator instances")?
             .iter()
-            .filter_map(|p| Some((u32::try_from(p["pid"].as_u64()?).ok()?, p)))
             .collect();
         let mut sessions = Vec::new();
         for claim in data["claims"]
@@ -167,10 +169,14 @@ impl Board {
             let Some(dir) = claim["dir"].as_str() else {
                 continue;
             };
-            let peer = peers.remove(&record.pid).unwrap_or(&Value::Null);
+            let matching = peers
+                .iter()
+                .position(|p| p["pid"] == record.pid && p["cwd"] == dir)
+                .or_else(|| peers.iter().position(|p| p["pid"] == record.pid));
+            let peer = matching.map_or(&Value::Null, |i| peers.swap_remove(i));
             sessions.push(Entry::from_peer(peer, dir, Some(record)));
         }
-        for peer in peers.into_values() {
+        for peer in peers {
             sessions.push(Entry::from_peer(
                 peer,
                 peer["cwd"].as_str().unwrap_or("?"),
@@ -309,4 +315,28 @@ pub(crate) fn launch(path: &str) -> Result<std::sync::mpsc::Receiver<Result<u32>
         let _ = child.wait();
     });
     Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_claims_to_instances_without_collapsing_a_shared_process() {
+        let board = Board::merge(&json!({
+            "claims":[{"dir":"/two", "owner":{
+                "kind":"acp","pid":1234,"started":"1","since":12
+            }}],
+            "instances":[
+                {"pid":1234, "id":"one", "name":"one", "cwd":"/one"},
+                {"pid":1234, "id":"two", "name":"two", "cwd":"/two"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(board.sessions.len(), 2);
+        assert_eq!(board.sessions[0].id.as_deref(), Some("one"));
+        assert_eq!(board.sessions[0].kind, "instance");
+        assert_eq!(board.sessions[1].id.as_deref(), Some("two"));
+        assert_eq!(board.sessions[1].kind, "acp");
+    }
 }

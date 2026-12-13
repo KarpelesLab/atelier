@@ -981,6 +981,16 @@ impl Hub {
     pub(super) fn publish(&self, snapshot: Snapshot) {
         let (line, targets) = {
             let mut state = lock(&self.state);
+            // A cleared conversation must lose its dashboard excerpts
+            // and any in-memory CLI reply along with its transcript.
+            if snapshot.history.is_empty()
+                && snapshot.codex_thread.is_none()
+                && snapshot.claude_session.is_none()
+            {
+                state.last_prompt.clear();
+                state.last_reply.clear();
+                state.last_error.clear();
+            }
             let changed = state.snapshot.describe != snapshot.describe;
             state.snapshot = snapshot;
             if !changed || state.remotes.is_empty() {

@@ -48,6 +48,7 @@ impl Panel {
             .and_then(|old| {
                 board.sessions.iter().position(|e| {
                     (e.pid, e.since, &e.project) == (old.pid, old.since, &old.project)
+                        && (old.remote || e.id == old.id)
                 })
             })
             .unwrap_or_else(|| self.selected.min(board.sessions.len().saturating_sub(1)));

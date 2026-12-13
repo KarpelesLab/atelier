@@ -3015,11 +3015,9 @@ fn attach_needs_an_owner_that_takes_remotes() {
     let mut owner = Piped::repl(&mock, &dir, &[]);
     let mut remote = Term::start(&mock, &dir, &["--attach"]);
     assert_eq!(remote.exit(), EXIT_IN_USE);
+    // The PTY reader may still be draining the child's last output.
+    remote.wait_for("it takes no remote. Attach to a terminal or managed session");
     let said = remote.text();
-    assert!(
-        said.contains("it takes no remote: only a terminal interface does"),
-        "{said}"
-    );
     assert!(said.contains(&format!("pid {}", owner.pid())), "{said}");
     // The question does not offer it either, and says why.
     let mut asking = Term::start(&mock, &dir, &[]);
@@ -3031,7 +3029,9 @@ fn attach_needs_an_owner_that_takes_remotes() {
         "{asked}"
     );
     assert!(
-        asked.contains("(remote control is not offered: only a terminal interface takes remotes)"),
+        asked.contains(
+            "(remote control is not offered: only terminal and managed sessions take remotes)"
+        ),
         "{asked}"
     );
     asking.line("2");
@@ -3461,6 +3461,12 @@ read -r line
     term.keys(b"\r");
     term.wait_for("latest managed reply");
     term.wait_for("detached reply");
+    term.line("/new");
+    term.wait_for("previous session cleared");
+    wait_until("dashboard excerpts cleared", || {
+        let row = &board(&mock, &dir)["sessions"][0];
+        row["preview"] == "" && row["reply"] == ""
+    });
     term.keys(b"\x04");
     term.wait_for("Back in Manager");
     term.keys(b"xy");
