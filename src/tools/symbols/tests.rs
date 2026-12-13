@@ -50,7 +50,7 @@ fn fake_config(timeout_secs: u64) -> Vec<LspServerConfig> {
 fn tool_on(server: &FakeServer) -> SymbolsTool {
     let server = server.clone();
     SymbolsTool {
-        servers: Arc::new(Servers::new(Box::new(move |_, root| {
+        servers: Arc::new(Servers::new(Box::new(move |_, root, _| {
             std::fs::write(root.join("server-started"), "")?;
             Ok(server.transport())
         }))),
@@ -60,7 +60,7 @@ fn tool_on(server: &FakeServer) -> SymbolsTool {
 /// A tool with no way to start a server: for calls that must not try.
 fn tool_alone() -> SymbolsTool {
     SymbolsTool {
-        servers: Arc::new(Servers::new(Box::new(|_, _| {
+        servers: Arc::new(Servers::new(Box::new(|_, _, _| {
             panic!("no server should be started")
         }))),
     }

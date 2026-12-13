@@ -49,7 +49,7 @@ pub(crate) mod testutil;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 
 pub(crate) use client::{Client, Failure, Transport};
 
+use crate::sandbox::{self, State, project};
 use crate::settings::LspServerConfig;
 
 /// How long a detected server is given to answer a call, readiness
@@ -198,6 +199,17 @@ impl ServerSpec {
     }
 }
 
+/// Look for auto-detected programs where the server will actually run.
+/// Configured servers (including relative paths) are tried as written.
+pub(crate) fn programs(root: &Path) -> impl Fn(&str) -> bool + use<> {
+    let state = sandbox::state(root);
+    move |program| match &state {
+        State::Off => crate::context::on_path(program),
+        State::Ready(setup) => project::in_image(setup, program),
+        State::Unavailable(_) => false,
+    }
+}
+
 /// The server for files with extension `ext` in the project at `root`, or
 /// why there is none (a clause that completes "no language server for X:
 /// …"). `has` says whether a program is on `PATH`.
@@ -334,20 +346,18 @@ pub(crate) fn path_of_uri(uri: &str) -> Option<PathBuf> {
 }
 
 /// Starts a server: its stdio, and its process.
-pub(crate) type Spawn = dyn Fn(&ServerSpec, &Path) -> Result<Transport> + Send + Sync;
+pub(crate) type Spawn = dyn Fn(&ServerSpec, &Path, &State) -> Result<Transport> + Send + Sync;
 
 /// Run `spec`'s command in `root`, as its own process group — so that
 /// killing the group reaches what the server starts — with its stderr
 /// discarded (servers log there, at length).
-fn spawn(spec: &ServerSpec, root: &Path) -> Result<Transport> {
+fn spawn(spec: &ServerSpec, root: &Path, state: &State) -> Result<Transport> {
     let argv = crate::shlex::split(&spec.command)?;
     let Some((program, args)) = argv.split_first() else {
         bail!("empty command");
     };
-    let mut command = Command::new(program);
+    let mut command = project::server(state, root, program, args, &[])?;
     command
-        .args(args)
-        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -366,6 +376,9 @@ fn spawn(spec: &ServerSpec, root: &Path) -> Result<Transport> {
 /// One server of one project, across its restarts.
 #[derive(Default)]
 struct Slot {
+    /// Never reuse a host process after the sandbox is switched on, or
+    /// an old guest after its network or image settings change.
+    launch: Option<(String, State)>,
     client: Option<Arc<Client>>,
     /// How many times it was started.
     starts: u32,
@@ -451,7 +464,18 @@ impl Servers {
         spec: &ServerSpec,
         deadline: Instant,
     ) -> Result<Arc<Client>, String> {
+        let state = sandbox::state(root);
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot
+            .launch
+            .as_ref()
+            .is_some_and(|(command, policy)| command == &spec.command && policy == &state)
+        {
+            *slot = Slot {
+                launch: Some((spec.command.clone(), state.clone())),
+                ..Slot::default()
+            };
+        }
         loop {
             if let Some(why) = &slot.given_up {
                 return Err(why.clone());
@@ -466,14 +490,17 @@ impl Servers {
                 continue;
             }
             slot.starts += 1;
-            let transport = match (self.spawn)(spec, root) {
+            let transport = match (self.spawn)(spec, root, &state) {
                 Ok(transport) => transport,
                 Err(e) => {
                     slot.given_up = Some(format!("could not be started (`{}`: {e})", spec.command));
                     continue;
                 }
             };
-            match Client::start(transport, root, spec.options(), deadline) {
+            // Language servers may monitor this PID to notice a client
+            // exit. A host PID is meaningless inside the guest.
+            let pid = matches!(state, State::Off).then(std::process::id);
+            match Client::start(transport, root, spec.options(), pid, deadline) {
                 Ok(client) => slot.client = Some(Arc::new(client)),
                 // Exited during the handshake: counts as a death.
                 Err(Failure::Died) => continue,
@@ -673,7 +700,7 @@ mod tests {
 
     fn fake_servers(server: &FakeServer) -> Servers {
         let server = server.clone();
-        Servers::new(Box::new(move |_, _| Ok(server.transport())))
+        Servers::new(Box::new(move |_, _, _| Ok(server.transport())))
     }
 
     fn spec(timeout: Duration) -> ServerSpec {
@@ -687,6 +714,69 @@ mod tests {
 
     fn ping(client: &Client, deadline: Instant) -> Result<Value, Failure> {
         client.request("ping", Value::Null, deadline)
+    }
+
+    #[test]
+    fn a_changed_sandbox_policy_retires_the_previous_language_server() {
+        let root = dir("new-policy");
+        let server = FakeServer::new(|_, _| Act::Reply(json!("pong")));
+        let servers = Servers::new(Box::new(move |spec, root, state| {
+            if matches!(state, State::Off) {
+                Ok(server.transport())
+            } else {
+                spawn(spec, root, state)
+            }
+        }));
+        let spec = spec(Duration::from_secs(10));
+        assert_eq!(servers.with(&root, &spec, ping), Ok(json!("pong")));
+        let _reset = sandbox::testing::set(State::Unavailable("no image".into()));
+        let why = servers.with(&root, &spec, ping).unwrap_err();
+        assert!(why.contains("no image"), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn language_server_session_in_the_guest() {
+        let Some(setup) = sandbox::testing::live_setup() else {
+            return;
+        };
+        let _reset = sandbox::testing::set(State::Ready(setup));
+        let root = dir("guest");
+        // Read length-delimited requests and answer without newlines. A
+        // line-buffered helper would hang waiting for the next request.
+        std::fs::write(
+            root.join("fake-ls.sh"),
+            r#"
+read_frame() {
+    read -r header length && read -r blank || exit 1
+    body=$(dd bs=1 count="${length%?}" 2>/dev/null)
+}
+reply() {
+    printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_frame
+case "$body" in
+    *'"processId":null'*) ;;
+    *) exit 1 ;;
+esac
+reply '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
+read_frame # initialized
+read_frame
+reply '{"jsonrpc":"2.0","id":2,"result":"pong"}'
+read_frame
+reply '{"jsonrpc":"2.0","id":3,"result":"again"}'
+read_frame
+"#,
+        )
+        .unwrap();
+        let servers = Servers::processes();
+        let mut spec = spec(Duration::from_secs(30));
+        spec.command = "sh fake-ls.sh".into();
+        assert!(programs(&root)("sh"));
+        assert_eq!(servers.with(&root, &spec, ping), Ok(json!("pong")));
+        assert_eq!(servers.with(&root, &spec, ping), Ok(json!("again")));
+        servers.kill_all();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -756,7 +846,7 @@ mod tests {
     fn a_server_that_cannot_start_is_given_up_on_with_the_reason() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&attempts);
-        let servers = Servers::new(Box::new(move |_, _| {
+        let servers = Servers::new(Box::new(move |_, _, _| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             bail!("No such file or directory")
         }));

@@ -297,8 +297,9 @@ command fails or hangs until its timeout, and nobody — least of all the
 model — knows beforehand which command will ask. So where **somebody is at
 an interface that can pass keys on** (the terminal interface, or a
 [`serve`](protocol.md#typing-to-a-command) client that says it has a
-terminal), a foreground command on the host runs on a **pseudo-terminal of
-its own**, and can be handed the keyboard at any point of its run:
+terminal), a foreground command runs on a **pseudo-terminal of its own**.
+This works on the host and in the [sandbox](sandbox.md), including for
+programs that open `/dev/tty`. You can take the keyboard at any point.
 
 - **You take it**: `Ctrl-T` while a command runs. Your keys go to the
   command as the terminal sends them — `Ctrl-C` is then the command's
@@ -322,8 +323,8 @@ its own**, and can be handed the keyboard at any point of its run:
 - **The model says so**: `interactive: true`, when it knows the command will
   ask (the tool's description says when). The keyboard is handed over as
   the command starts — unless you have something typed on the input line,
-  in which case you get the hint instead — and the command keeps your own
-  `TERM`.
+  in which case you get the hint instead. The host keeps your own `TERM`
+  and the guest uses `TERM=xterm-256color`.
 
 **Time.** While you have the keyboard the command's timeout does not run. A
 command seen waiting (or started `interactive`) has at least five minutes
@@ -383,10 +384,6 @@ like a prompt gets a line in its result saying that it seems to have asked
 for input, that nobody could answer and why, and that the model should
 tell the user rather than try to answer. `interactive: true` in such a run
 is noted in the result as not honoured.
-
-The [sandbox](sandbox.md)'s guest is not wired to this yet: a command that
-runs there cannot be typed to, the same report applies, and the way to a
-terminal is `"sandbox": false` (which needs approval, as ever).
 
 `interactive` changes nothing about [permissions](permissions.md): rules
 read the command, and a call that needed approval still does.
@@ -631,6 +628,11 @@ left to itself it answers `search` with types only.
 scripts and proc macros, the TypeScript server loads the `typescript` in
 `node_modules` — so one is started, configured or detected, only in a
 [trusted project](trust.md), like the diagnostics checkers.
+
+With the [sandbox](sandbox.md) enabled, every language server runs in its
+own guest, including those configured globally. Detection looks on the
+guest's `PATH`. Install the server and its toolchain in the image. If the
+guest or its tools are unavailable, `symbols` falls back to textual search.
 
 **Without a server** — none for the language, not installed, the project not
 trusted, or no answer in time — the tool answers from the text: declarations

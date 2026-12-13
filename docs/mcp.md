@@ -19,6 +19,15 @@ once the project is trusted. `/mcp add` and `/mcp remove` edit the
 project's file; one of yours is removed by editing your file. See
 [precedence](configuration.md#precedence).
 
+With the optional [sandbox](sandbox.md) enabled, each project's stdio
+server runs in its own guest for the life of the connection. This includes
+servers added with `/mcp add` and project commands handed to Claude. Install
+the server and its runtime in the image or keep them in the project. The
+guest has a fresh environment and only the configured network access.
+If it cannot run, the connection fails. User-global stdio servers and HTTP
+connections stay on the host, so keep commands that run project code in
+the project's file.
+
 The other direction — atelier's own tools, offered to another program's
 agent over MCP — is [`atelier mcp`](#atelier-as-an-mcp-server), at the end
 of this page.

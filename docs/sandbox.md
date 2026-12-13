@@ -144,6 +144,13 @@ the tool would (with your terminal's input as its stdin).
 - The tool's description gains a paragraph telling the model all this, only
   while the sandbox is on.
 
+A foreground `bash` command in the guest gets a private terminal when the
+interface accepts keyboard input. You can [type to it](tools.md#a-command-you-can-type-to),
+including when the program opens `/dev/tty`. Unattended commands and
+background jobs still have empty stdin. Terminal results include the exit
+code and network refusals. CPU backend and unsupported syscall counts are
+available only for commands run over pipes.
+
 ## What runs where
 
 `bash` is not the only thing atelier runs. With the sandbox on, a command
@@ -161,10 +168,10 @@ project, stays on the host, and is listed here so that nobody has to guess.
 | **Project hooks** (`[[hooks]]` in the project's `atelier.toml`) | guest | They run the repository's scripts, on every tool call, unasked |
 | **Diagnostics checkers**, configured or detected | guest | They run the project's build: `cargo check` runs build scripts and proc macros, `npx tsc` a binary from `node_modules` |
 | **Your own hooks** (the user-global `atelier.toml`) | host | They are your commands, they usually live outside the project (a notifier, a script in your home), and nothing in the project can add one |
-| `node`'s own `fs`, and its `fetch` with `network: true` | host, in atelier's process | Not a command: `fs` is confined to the project by atelier, the network asks. `fs` is **not** held to the guest's [read-only paths](#what-the-guest-sees): a script can write `.git/hooks` or `atelier.toml`, as `write` can |
-| MCP servers (`[[mcp]]`) | host | [below](#what-stays-on-the-host-and-what-it-would-take) |
-| Language servers (the `symbols` tool) | host | below — and note that they run the project's code |
-| The Claude backend (`claude`) | host | below |
+| [`node` file access](scripting.md) and `fetch` | host | Atelier applies the guest's [read-only paths](#what-the-guest-sees) to `fs`. Network access requires approval. |
+| Project stdio MCP servers and language servers | guest | Each [project server](#project-servers) can execute project code and gets its own guest. |
+| Global MCP servers and HTTP connections | host | These use your configured commands and network. |
+| Main Claude and Codex CLIs | host | [Backend tools](#what-stays-on-the-host) have their own permissions. |
 | A provider's `api_key_command`, the browser for a login, atelier's own `git` calls for context | host | The first two are about your credentials; `git` only reads, and what it could be made to run (`.git/config`, hooks) the guest cannot write |
 
 ### Project hooks
@@ -232,32 +239,28 @@ once the image has cargo (`apk add cargo`), and none before.
   tried once more after the next change.
 - On but unavailable: reported once as not run, and not run on the host.
 
-### What stays on the host, and what it would take
+### Project servers
 
-**MCP servers.** A stdio server is a long-lived process that atelier talks
-to over its stdin and stdout, usually an `npx` or `uvx` package that calls a
-service with a token from your environment. In the guest it would have none of your environment, an empty home, no
-network beyond the allowlist, and no `node` unless the image has one — and
-a fresh guest per command, where a server needs one for the session. Servers are
-not the project's content either: `[[mcp]]` names a command, which
-[trust](trust.md) gates, and `atelier.toml` is read-only in the guest, so a
-sandboxed command cannot add or change one. *It would take:* a guest that lives as long as the session, with the
-server's stdin and stdout streamed (a guest now has a stdin and an
-environment, which hooks use), and a per-server network list —
-and would be worth it for a server the project ships in its own tree (`command
-= "./tools/server.py"`), which today runs on the host with the project's
-code. That case is not covered: trust such a project knowing it.
+Each [project stdio MCP server](mcp.md) and each [language server](tools.md)
+gets its own guest for the life of the connection. Requests and replies
+travel over pipes. The server sees the same project path, guest environment
+and network allowlist as a sandboxed command. Install its runtime and
+toolchain in the image. A failed guest leaves the MCP server disconnected
+and `symbols` can still search the text.
 
-**Language servers.** Same shape (long-lived, spoken to over stdio), and
-they need the host's toolchain to say anything true about your build. They
-are the one thing left that runs the project's code on the host unasked:
-rust-analyzer runs build scripts and proc macros, the TypeScript server
-loads `node_modules/typescript`. They start only in a trusted project and
-only when `symbols` is first used; with the sandbox on that is still a way
-for a sandboxed command to have something run outside. An
-[`[[lsp]]`](configuration.md#lsp) entry replaces the detected server for
-its extensions, and one whose command does not speak LSP is given up on:
-`symbols` then answers from the text.
+Language servers run project code even when configured globally, so all of
+them run in guests. Automatic detection checks the guest's `PATH`. Project
+stdio MCP entries also use guests when added with `/mcp add`, tested with
+`doctor --mcp` or launched by Claude. User-global MCP servers and HTTP
+connections remain on the host. Keep commands that execute project code in
+the project's file.
+
+### What stays on the host
+
+The main [Codex](codex.md) and [Claude](claude.md) processes run on the host.
+An [Azusa worker](workers.md) has a separate VM, project copy and network
+policy. The embedded command sandbox described here applies to tools run by
+Atelier on behalf of the main session.
 
 **The Claude backend.** `claude` is your own installed CLI: it reads its
 login from `~/.claude`, talks to Anthropic, and is a glibc program — the
@@ -576,20 +579,6 @@ sandbox tests. The arm64 build omits the feature.
 - **`[sandbox] root` from a project file** is ignored on purpose: the root is
   what the guest can read, and a cloned repository naming `/` would hand it
   the machine.
-- **Typing to a command in the guest.** On the host a foreground command
-  runs on a terminal you can be handed
-  ([A command you can type to](tools.md#a-command-you-can-type-to)); in the
-  guest a `bash` command has no terminal and an empty stdin. A command that stops at a prompt there is reported to the
-  model as having asked for input, and `interactive: true` as not honoured;
-  `"sandbox": false` runs it on the host, with approval.
-- **MCP servers, language servers and the Claude backend run on the host**,
-  as do your own hooks ([what runs where](#what-runs-where)). Of these,
-  language servers and an MCP server that lives in the project's tree run
-  the project's code there. Running them in a guest needs a guest that
-  outlives one command.
-- **The `node` tool's `fs` is not held to the guest's read-only paths**
-  (`.git/hooks`, `.git/config`, `atelier.toml`): it writes them on the
-  host, unasked, sandbox or not.
 - **A hook that must run on the host cannot be a project hook** while the
   sandbox is on: there is no per-hook switch, only your own file.
 - **Packages an agent installs do not stay**, and there is one layer of

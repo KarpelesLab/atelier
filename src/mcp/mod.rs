@@ -101,6 +101,7 @@ mod tool;
 
 use std::collections::HashMap;
 use std::io::BufRead;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -109,6 +110,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::sandbox::{self, State, project};
+use crate::settings::McpServerConfig;
 use crate::tools::Tool;
 use conn::Conn;
 use jsonrpc::JsonRpc;
@@ -229,6 +232,94 @@ pub fn connect_all(servers: &[Server]) -> Vec<Result<Connection>> {
     in_order(servers, Server::connect)
 }
 
+/// Only the trusted project's own stdio entries run in its sandbox. User
+/// settings, HTTP connections and clients supplied by an embedder keep
+/// their usual transports. Resolve the policy once, before starting threads.
+pub(crate) struct Project<'a> {
+    root: &'a Path,
+    entries: &'a [McpServerConfig],
+    state: State,
+}
+
+impl<'a> Project<'a> {
+    pub(crate) fn new(root: &'a Path, entries: &'a [McpServerConfig]) -> Self {
+        let state = if entries.is_empty() {
+            State::Off
+        } else {
+            sandbox::state(root)
+        };
+        Self {
+            root,
+            entries,
+            state,
+        }
+    }
+
+    fn sandboxed(&self, name: &str) -> bool {
+        !matches!(self.state, State::Off) && self.entries.iter().any(|s| s.name == name)
+    }
+
+    pub(crate) fn connect_all(&self, servers: &[Server]) -> Vec<Result<Connection>> {
+        in_order(servers, |server| match server {
+            Server::Stdio(s) => self.connect_stdio(s),
+            Server::Http(s) => connect_http(s),
+        })
+    }
+
+    pub(crate) fn connect_stdio(&self, server: &StdioServer) -> Result<Connection> {
+        if !self.sandboxed(&server.name) {
+            return connect_stdio(server);
+        }
+        let cmd = project::server(
+            &self.state,
+            self.root,
+            &server.command,
+            &server.args,
+            &server.env,
+        )?;
+        launch_stdio(server, cmd)
+    }
+
+    /// Claude starts its own MCP processes. Give it the same helper command
+    /// that we would run and clear its inherited environment. A server we
+    /// cannot wrap must never be handed through as its original command.
+    pub(crate) fn for_claude(&self, servers: &mut Vec<McpServerConfig>) -> Vec<String> {
+        let mut errors = Vec::new();
+        servers.retain_mut(|s| {
+            if !s.options.enabled || !self.sandboxed(&s.name) {
+                return true;
+            }
+            match self.claude_args(s) {
+                Ok(args) => {
+                    s.command = "/usr/bin/env".to_string();
+                    s.args = args;
+                    true
+                }
+                Err(e) => {
+                    errors.push(format!("mcp: '{}' skipped: {e:#}", s.name));
+                    false
+                }
+            }
+        });
+        errors
+    }
+
+    fn claude_args(&self, server: &McpServerConfig) -> Result<Vec<String>> {
+        // The file format has no per-server environment. No credentials or
+        // protocol traffic belong in Claude's --mcp-config argument.
+        let cmd = project::server(&self.state, self.root, &server.command, &server.args, &[])?;
+        let mut args = vec!["-i".to_string()];
+        for arg in std::iter::once(cmd.get_program()).chain(cmd.get_args()) {
+            args.push(
+                arg.to_str()
+                    .context("sandbox helper needs UTF-8 paths for Claude")?
+                    .to_string(),
+            );
+        }
+        Ok(args)
+    }
+}
+
 /// `f` applied to every item at once, each on a scoped thread, with the
 /// results in the items' order whichever finished first. A panic in `f`
 /// resurfaces here, as it would have in a plain loop.
@@ -259,9 +350,14 @@ fn in_order<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
 /// alive for as long as any of the returned tools are, and is killed once
 /// they're all dropped — or right here, if the handshake fails or times out.
 pub fn connect_stdio(server: &StdioServer) -> Result<Connection> {
-    let mut child = Command::new(&server.command)
-        .args(&server.args)
-        .envs(server.env.iter().map(|(name, value)| (name, value)))
+    let mut cmd = Command::new(&server.command);
+    cmd.args(&server.args)
+        .envs(server.env.iter().map(|(name, value)| (name, value)));
+    launch_stdio(server, cmd)
+}
+
+fn launch_stdio(server: &StdioServer, mut cmd: Command) -> Result<Connection> {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -638,6 +734,87 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method 
             env: Vec::new(),
             options: ServerOptions::default(),
         }
+    }
+
+    fn config(server: &StdioServer) -> McpServerConfig {
+        McpServerConfig {
+            name: server.name.clone(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            options: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_unavailable_sandbox_blocks_only_the_project_stdio_server() {
+        let _reset = sandbox::testing::set(State::Unavailable("no image".into()));
+        let user = StdioServer {
+            name: "user".into(),
+            ..fake_server()
+        };
+        let entries = [config(&fake_server())];
+        let project = Project::new(Path::new("/p"), &entries);
+        let mut claude = vec![entries[0].clone(), config(&user)];
+        let errors = project.for_claude(&mut claude);
+        assert!(errors[0].contains("no image"));
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].command, "sh");
+        assert_eq!(claude[0].name, "user");
+
+        // Even when both servers are connected on worker threads, the
+        // project's command must not start on the host.
+        let servers = [Server::Stdio(fake_server()), Server::Stdio(user)];
+        let results = project.connect_all(&servers);
+        assert!(
+            results[0]
+                .as_ref()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("no image")
+        );
+        assert_eq!(results[1].as_ref().unwrap().tools.len(), 4);
+    }
+
+    #[test]
+    fn project_mcp_session_in_the_guest() {
+        let Some(setup) = sandbox::testing::live_setup() else {
+            return;
+        };
+        let _reset = sandbox::testing::set(State::Ready(setup));
+        let root = crate::trust::testing::dir("mcp-guest");
+        let mut server = fake_server();
+        // The script and the opaque argument have to reach the same
+        // process, inside the guest, as the later tools/call request.
+        server.args[1] = format!(
+            "[ \"$GIT_CONFIG_KEY_0\" = safe.directory ] && [ \"$1\" = \"it's \\$HOME\" ] || exit 1\n{}",
+            FAKE_SERVER_SCRIPT
+        );
+        server.args.extend(["server".into(), "it's $HOME".into()]);
+        let entries = [config(&server)];
+        let project = Project::new(&root, &entries);
+        let mut claude = entries.to_vec();
+        assert!(project.for_claude(&mut claude).is_empty());
+        assert_eq!(claude[0].command, "/usr/bin/env");
+        assert_eq!(claude[0].args[0], "-i");
+        for connection in [
+            project.connect_stdio(&server),
+            connect_stdio(&crate::agent::to_stdio(&claude[0])),
+        ] {
+            let connection = connection.unwrap();
+            let mut ctx = ToolCtx {
+                project_root: &root,
+                fstate: &mut FileState::new(),
+                approved: false,
+            };
+            assert_eq!(
+                connection.tools[0]
+                    .call(&mut ctx, json!({"text":"hi"}))
+                    .unwrap(),
+                "hello \nworld"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn names(tools: &[Box<dyn Tool>]) -> Vec<&str> {

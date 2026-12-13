@@ -150,12 +150,18 @@ pub enum End {
 
 /// What a command did on its terminal.
 pub struct Finished {
-    pub end: End,
     /// `None` if it was killed.
     pub status: Option<ExitStatus>,
     /// What it printed, as the model is to see it: cleaned, and without
     /// what the user typed (see the module's notes).
     pub output: String,
+    pub interaction: Interaction,
+}
+
+/// What to report about the user's interaction alongside the command
+/// output and exit status, whether the command ran locally or in a guest.
+pub struct Interaction {
+    pub end: End,
     /// The user typed to it.
     pub typed: bool,
     /// It was killed while it seemed to wait for input nobody gave: the
@@ -189,7 +195,6 @@ impl Terminal {
         interactive: bool,
         console: &mut dyn Console,
     ) -> Result<Finished> {
-        let path = self.0.path.clone();
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command).current_dir(root);
         // Seen as a terminal, and still asked to print plainly.
@@ -197,6 +202,20 @@ impl Terminal {
         if !interactive || std::env::var_os("TERM").is_none() {
             cmd.env("TERM", "dumb").env("NO_COLOR", "1");
         }
+        self.run_command(cmd, command, timeout, interactive, console)
+    }
+
+    /// The same terminal lifecycle for a prepared command, e.g. a sandbox
+    /// helper. Only the requested command line is shown to the user.
+    pub(crate) fn run_command(
+        self,
+        mut cmd: Command,
+        command: &str,
+        timeout: Duration,
+        interactive: bool,
+        console: &mut dyn Console,
+    ) -> Result<Finished> {
+        let path = self.0.path.clone();
         let master = self.0.attach(&mut cmd).context("preparing the terminal")?;
         pty::resize(&master, COLS, ROWS);
         let child = cmd.spawn().context("spawning shell command")?;
@@ -239,10 +258,12 @@ impl Terminal {
         let (end, status) = run.until_done(console);
         console.event(CommandEvent::Ended);
         Ok(Finished {
-            end,
             status,
-            typed: run.record.typed_anything,
-            unanswered: run.waiting.filter(|_| end == End::TimedOut),
+            interaction: Interaction {
+                end,
+                typed: run.record.typed_anything,
+                unanswered: run.waiting.filter(|_| end == End::TimedOut),
+            },
             output: run.record.finish(),
         })
     }

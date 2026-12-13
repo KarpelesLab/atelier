@@ -244,6 +244,7 @@ fn examine(root: &Path, opts: &Options) -> Report {
     check_mcp(
         &mut report,
         &Settings::layered(&user, &settings),
+        &mcp::Project::new(root, &settings.mcp),
         &cfg,
         opts.mcp,
     );
@@ -643,7 +644,7 @@ fn check_extensions(report: &mut Report, root: &Path, settings: &Settings, trust
             root,
             &Settings::layered(&user, settings),
             trust.active(),
-            &context::on_path,
+            &crate::lsp::programs(root),
         ),
     );
     let (user, project) = hooks.counts();
@@ -726,7 +727,13 @@ fn counted(report: &mut Report, name: &str, found: usize, invalid: &[String]) {
 
 /// The configured MCP servers; with `connect`, each is started (or
 /// contacted) and reports how long that took and how many tools it has.
-fn check_mcp(report: &mut Report, settings: &Settings, cfg: &Config, connect: bool) {
+fn check_mcp(
+    report: &mut Report,
+    settings: &Settings,
+    project: &mcp::Project<'_>,
+    cfg: &Config,
+    connect: bool,
+) {
     if settings.mcp.is_empty() && settings.mcp_http.is_empty() {
         report.ok("mcp", "no MCP servers configured");
         return;
@@ -758,7 +765,7 @@ fn check_mcp(report: &mut Report, settings: &Settings, cfg: &Config, connect: bo
     for s in &settings.mcp {
         let target = format!("{} {}", s.command, s.args.join(" "));
         server(&s.name, target.trim().to_string(), &|| {
-            mcp::connect_stdio(&to_stdio(s)).map(|c| c.tools.len())
+            project.connect_stdio(&to_stdio(s)).map(|c| c.tools.len())
         });
     }
     for s in &settings.mcp_http {

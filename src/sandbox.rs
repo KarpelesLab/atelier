@@ -39,9 +39,9 @@
 //! outcome in a status file. That costs a few milliseconds and buys two
 //! things. A command that outlives its timeout can always be killed,
 //! whatever state the guest kernel is in. And a crash in the emulator ends
-//! that process, not the session. (The guest itself is nixvm's
-//! `Sandbox::execute`, which prints nothing and reads nothing of the
-//! process's environment; the helper is started with none all the same.)
+//! that process, not the session. For an attended command, the helper's
+//! own stdio is a private pseudo-terminal. Only then do we let nixvm
+//! forward the guest's terminal ioctls to the helper's terminal.
 //!
 //! Nothing outlives the command but what it wrote in the project: the next
 //! one starts in a fresh guest, so a file left in `/tmp` or a package
@@ -67,6 +67,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::settings::{SandboxSettings, Settings};
+use crate::tools::{bash::Captured, terminal};
 
 pub mod gitdirs;
 #[cfg(sandbox)]
@@ -413,6 +414,84 @@ pub fn run_with(
     setup: &Setup,
     timeout: Duration,
 ) -> Result<Output> {
+    let mode = if input.is_some() {
+        Input::Pipe
+    } else {
+        Input::Closed
+    };
+    run_captured(
+        command,
+        env,
+        mode,
+        project_root,
+        setup,
+        timeout,
+        |mut cmd| {
+            let mut child = cmd.spawn().context("starting the sandbox process")?;
+            if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+                // A command that does not read its input must not hold this
+                // thread up. The pipe closes when the command ends.
+                let input = input.to_vec();
+                std::thread::spawn(move || {
+                    let _ = std::io::Write::write_all(&mut stdin, &input);
+                });
+            }
+            // Only kill the helper if the guest's own time limit didn't work.
+            crate::tools::bash::capture(child, timeout + GRACE)
+        },
+    )
+}
+
+/// Run the guest on a private terminal. Only the terminal's cleaned
+/// transcript is kept. The user's interaction is absent if image setup
+/// failed before we could start a command.
+pub(crate) fn run_attended(
+    command: &str,
+    project_root: &Path,
+    setup: &Setup,
+    timeout: Duration,
+    term: terminal::Terminal,
+    interactive: bool,
+    console: &mut dyn terminal::Console,
+) -> Result<(Output, Option<terminal::Interaction>)> {
+    let mut interaction = None;
+    let mut env = vec![("PAGER", "cat".into()), ("GIT_PAGER", "cat".into())];
+    if interactive {
+        env.push(("TERM", "xterm-256color".into()));
+    } else {
+        env.push(("NO_COLOR", "1".into()));
+    }
+    let output = run_captured(
+        command,
+        &env,
+        Input::Terminal,
+        project_root,
+        setup,
+        timeout,
+        |cmd| {
+            let done = term.run_command(cmd, command, timeout, interactive, console)?;
+            let timed_out = done.interaction.end == terminal::End::TimedOut;
+            interaction = Some(done.interaction);
+            Ok(Captured {
+                status: done.status,
+                timed_out,
+                stdout: done.output.into_bytes(),
+                stderr: Vec::new(),
+            })
+        },
+    )?;
+    Ok((output, interaction))
+}
+
+fn run_captured(
+    command: &str,
+    env: &[(&str, String)],
+    input: Input,
+    project_root: &Path,
+    setup: &Setup,
+    timeout: Duration,
+    capture: impl FnOnce(Command) -> Result<Captured>,
+) -> Result<Output> {
     // The image, the first time: fetched before the command and outside
     // its time limit, and said in its result.
     let fetched = match fetch_image(setup) {
@@ -427,33 +506,34 @@ pub fn run_with(
         }
     };
     let status_path = status_path();
-    let mut child = helper_command(
+    let helper = helper_command(
         command,
         project_root,
         setup,
         timeout,
         &status_path,
         env,
-        input.is_some(),
-    )?
-    .spawn()
-    .context("starting the sandbox process")?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        // On a thread of its own: a command that does not read its input
-        // must not hold this one up (the pipe closes when it ends).
-        let input = input.to_vec();
-        std::thread::spawn(move || {
-            let _ = std::io::Write::write_all(&mut stdin, &input);
-        });
-    }
-    // The guest's own time limit ends it at `timeout`; the helper is only
-    // killed if that didn't work.
-    let captured = crate::tools::bash::capture(child, timeout + GRACE)?;
+        input,
+    )?;
+    let captured = capture(helper);
     let status = std::fs::read_to_string(&status_path).ok();
     let _ = std::fs::remove_file(&status_path);
+    let captured = captured?;
     let (outcome, report) = match status.as_deref().and_then(parse_status) {
         Some(parsed) => parsed,
         None if captured.timed_out => (Outcome::TimedOut, Report::default()),
+        // The PTY sends Ctrl-C to the whole foreground process group.
+        // The helper dies with the guest, before it can write a report.
+        #[cfg(unixlike)]
+        None if input == Input::Terminal
+            && captured
+                .status
+                .as_ref()
+                .and_then(std::os::unix::process::ExitStatusExt::signal)
+                == Some(2) =>
+        {
+            (Outcome::Exited(130), Report::default())
+        }
         None => {
             let how = captured
                 .status
@@ -535,6 +615,7 @@ const NET_FLAG: &str = "net=";
 /// command that is given the helper's standard input.
 const IMAGE_FLAG: &str = "image";
 const STDIN_FLAG: &str = "stdin";
+const TERMINAL_FLAG: &str = "tty";
 /// What a variable of the helper's environment is called that is one of
 /// the guest's: the helper is started with no others, and passes on none.
 const GUEST_ENV: &str = "ATELIER_GUEST_ENV_";
@@ -554,7 +635,27 @@ pub fn background(command: &str, project_root: &Path, setup: &Setup) -> Result<C
         BACKGROUND_LIMIT,
         Path::new(NO_STATUS),
         &[],
-        false,
+        Input::Closed,
+    )
+}
+
+/// A long-running guest with pipes in both directions. The caller owns
+/// the pipes and the process, just as for a service running on the host.
+pub(crate) fn service(
+    command: &str,
+    env: &[(&str, String)],
+    project_root: &Path,
+    setup: &Setup,
+) -> Result<Command> {
+    fetch_image(setup).map_err(anyhow::Error::msg)?;
+    helper_command(
+        command,
+        project_root,
+        setup,
+        BACKGROUND_LIMIT,
+        Path::new(NO_STATUS),
+        env,
+        Input::Pipe,
     )
 }
 
@@ -574,6 +675,13 @@ pub fn with_arguments(line: &str, arguments: &str, words: &[String]) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Closed,
+    Pipe,
+    Terminal,
+}
+
 fn helper_command(
     command: &str,
     project_root: &Path,
@@ -581,7 +689,7 @@ fn helper_command(
     timeout: Duration,
     status_path: &Path,
     env: &[(&str, String)],
-    stdin: bool,
+    input: Input,
 ) -> Result<Command> {
     let helper = match &setup.helper {
         Some(path) => path.clone(),
@@ -594,8 +702,10 @@ fn helper_command(
     if setup.image {
         flags.push(IMAGE_FLAG.to_string());
     }
-    if stdin {
-        flags.push(STDIN_FLAG.to_string());
+    match input {
+        Input::Closed => (),
+        Input::Pipe => flags.push(STDIN_FLAG.to_string()),
+        Input::Terminal => flags.push(TERMINAL_FLAG.to_string()),
     }
     // No entry holds a `,` or a `+` ([`net::Allowlist::entries`]).
     if !setup.network.is_empty() {
@@ -622,7 +732,11 @@ fn helper_command(
                 .map(|(name, value)| (format!("{GUEST_ENV}{name}"), value)),
         )
         .current_dir(project_root)
-        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input == Input::Pipe {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(cmd)
@@ -872,7 +986,13 @@ pub fn helper_main(args: &[String]) -> u8 {
         memory_mb: memory_mb.parse().unwrap_or(DEFAULT_MEMORY_MB),
         interp: flags.split(',').any(|f| f == "interp"),
         image: flags.split(',').any(|f| f == IMAGE_FLAG),
-        stdin: flags.split(',').any(|f| f == STDIN_FLAG),
+        input: if flags.split(',').any(|f| f == TERMINAL_FLAG) {
+            Input::Terminal
+        } else if flags.split(',').any(|f| f == STDIN_FLAG) {
+            Input::Pipe
+        } else {
+            Input::Closed
+        },
         env: std::env::vars()
             .filter_map(|(name, value)| Some(format!("{}={value}", name.strip_prefix(GUEST_ENV)?)))
             .collect(),
@@ -949,8 +1069,7 @@ struct Spec<'a> {
     /// A directory holding a userland, or with `image` the image's store.
     rootfs: &'a Path,
     image: bool,
-    /// The command reads this process's standard input (else an empty one).
-    stdin: bool,
+    input: Input,
     /// `NAME=value` entries added to the guest's environment.
     env: Vec<String>,
     project: &'a Path,
@@ -976,11 +1095,7 @@ struct Spec<'a> {
 fn execute(spec: &Spec) -> (Outcome, Report) {
     #[cfg(sandbox)]
     {
-        match guest::exec(
-            spec,
-            Box::new(std::io::stdout()),
-            Box::new(std::io::stderr()),
-        ) {
+        match guest::exec(spec) {
             Ok(done) => done,
             Err(why) => (Outcome::Failed(why), Report::default()),
         }
@@ -990,7 +1105,7 @@ fn execute(spec: &Spec) -> (Outcome, Report) {
         let _ = (
             spec.rootfs,
             spec.image,
-            spec.stdin,
+            spec.input,
             &spec.env,
             spec.project,
             spec.state,
@@ -1095,7 +1210,7 @@ pub fn run_command(args: &[String]) -> Result<u8> {
                 rootfs: &rootfs,
                 image,
                 // The terminal's, for a command typed by hand.
-                stdin: true,
+                input: Input::Pipe,
                 env: Vec::new(),
                 project: &root,
                 state: state.as_deref(),
@@ -1277,9 +1392,9 @@ pub fn tool_note(network: &[String]) -> String {
 #[cfg(sandbox)]
 mod guest {
     //! One command in a nixvm guest, through nixvm's embedding API
-    //! (`Sandbox::execute`): the root, the project and the git directory as
-    //! filesystems of atelier's own making, the command's output on the
-    //! writers given, and the outcome read from what nixvm returns.
+    //! (`Sandbox::execute`, or `Sandbox::run` on a terminal): the root,
+    //! the project and the git directory as filesystems of atelier's own
+    //! making, and the outcome read from what nixvm returns.
 
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
@@ -1293,13 +1408,9 @@ mod guest {
     use nixvm::limits::Quota;
     use nixvm::sandbox::{LimitHit, Network, Sandbox, Unsupported};
 
-    use super::{Outcome, Report, Spec};
+    use super::{Input, Outcome, Report, Spec};
 
-    pub fn exec(
-        spec: &Spec,
-        stdout: Box<dyn Write + Send>,
-        stderr: Box<dyn Write + Send>,
-    ) -> Result<(Outcome, Report), String> {
+    pub fn exec(spec: &Spec) -> Result<(Outcome, Report), String> {
         let project = spec
             .project
             .to_str()
@@ -1325,8 +1436,6 @@ mod guest {
             .ncpus(1)
             .mem_bytes((spec.memory_mb << 20).max(64 << 20))
             .prefer_interp(spec.interp)
-            .stdout(stdout)
-            .stderr(stderr)
             // What nixvm's kernel has to say about a guest it killed — a
             // fault, memory running out — goes where the command's own
             // complaints go. Not the time limit: the outcome says that.
@@ -1342,11 +1451,23 @@ mod guest {
         for entry in &spec.env {
             guest = guest.env(entry.clone());
         }
-        if spec.stdin {
-            guest = guest.stdin(io::stdin());
-        }
-        if let Some(limit) = spec.timeout {
-            guest = guest.wall_time(limit);
+        if spec.input != Input::Terminal {
+            // Bypass Rust's line buffering. A service may write a complete
+            // reply without a newline and then wait for the next request.
+            use std::os::unix::io::AsFd;
+            let stdout = io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            guest = guest
+                .stdout(std::fs::File::from(stdout))
+                .stderr(io::stderr());
+            if spec.input == Input::Pipe {
+                guest = guest.stdin(io::stdin());
+            }
+            if let Some(limit) = spec.timeout {
+                guest = guest.wall_time(limit);
+            }
         }
         // `/`: a filesystem atelier makes, mounted over the empty one nixvm
         // starts from (of two mounts at one path, nixvm's table takes the
@@ -1381,10 +1502,19 @@ mod guest {
             None => Network::None,
         });
 
-        let ran = guest.execute().map_err(|e| e.to_string())?;
-        let report = Report {
-            backend: Some(ran.backend.to_string()),
-            unsupported: ran
+        let mut report = Report {
+            filtered: policy.is_some(),
+            ..Report::default()
+        };
+        let outcome = if spec.input == Input::Terminal {
+            // Only run(), with all three streams inherited, forwards
+            // terminal ioctls. It returns just the exit code. The parent
+            // enforces the timeout, pausing it while the user is attached.
+            Outcome::Exited(run_on_terminal(&guest.build())?)
+        } else {
+            let ran = guest.execute().map_err(|e| e.to_string())?;
+            report.backend = Some(ran.backend.to_string());
+            report.unsupported = ran
                 .unsupported
                 .iter()
                 .map(|call| match call {
@@ -1395,18 +1525,39 @@ mod guest {
                         count,
                     } => format!("{syscall} {sub:#x} ×{count}"),
                 })
-                .collect(),
-            filtered: policy.is_some(),
-            refused: policy.map_or_else(Vec::new, |policy| {
-                let policy = policy.lock().unwrap_or_else(|e| e.into_inner());
-                policy.refused().to_vec()
-            }),
+                .collect();
+            match ran.limit {
+                Some(LimitHit::WallTime) => Outcome::TimedOut,
+                _ => Outcome::Exited(ran.exit_code),
+            }
         };
-        let outcome = match ran.limit {
-            Some(LimitHit::WallTime) => Outcome::TimedOut,
-            _ => Outcome::Exited(ran.exit_code),
-        };
+        if let Some(policy) = policy {
+            let policy = policy.lock().unwrap_or_else(|e| e.into_inner());
+            report.refused = policy.refused().to_vec();
+        }
         Ok((outcome, report))
+    }
+
+    /// nixvm writes the inherited stdout through Rust's line buffer. Keep
+    /// prompts visible even when the guest blocks reading before a newline.
+    fn run_on_terminal(guest: &Sandbox) -> Result<i32, String> {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        std::thread::scope(|scope| {
+            let (done, wait) = channel::<()>();
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_millis(20))
+                {
+                    let _ = io::stdout().flush();
+                }
+            });
+            let ran = guest.run().map_err(|e| e.to_string());
+            drop(done);
+            let _ = io::stdout().flush();
+            ran
+        })
     }
 
     /// A filesystem made here, as the factory nixvm's builder asks for: it
@@ -2425,7 +2576,7 @@ mod tests {
             Duration::from_secs(1),
             Path::new(NO_STATUS),
             &[],
-            false,
+            Input::Closed,
         )
         .unwrap();
         let args: Vec<_> = command.get_args().collect();

@@ -194,8 +194,8 @@ fn wants_interactive(args: &Value) -> bool {
 
 impl BashTool {
     /// [`call`](Tool::call), with the interface when it is one the user can
-    /// type to a command through (`console`): then a foreground command on
-    /// the host runs on a terminal of its own ([`terminal`]). What needs
+    /// type to a command through (`console`): then a foreground command
+    /// runs on a terminal of its own ([`terminal`]). What needs
     /// approval is decided before this, and by nothing given here.
     pub fn call_on(
         &self,
@@ -241,14 +241,42 @@ impl BashTool {
             };
         }
         let timeout = Duration::from_millis(timeout_ms);
+        let interactive = wants_interactive(&args);
+        let mut no_terminal = NOBODY.to_string();
+        let attended = console.and_then(|console| match terminal::open() {
+            Ok(term) => Some((term, console)),
+            Err(e) => {
+                no_terminal = format!("no terminal could be opened for it ({e})");
+                None
+            }
+        });
         match state {
             sandbox::State::Ready(setup) if !wants_host(&args) => {
-                let out = sandbox::run(command, ctx.project_root, &setup, timeout)?;
-                let mut out = format_sandboxed(ctx.project_root, timeout_ms, out, filter.as_ref());
+                let (out, interaction) = match attended {
+                    Some((term, console)) => sandbox::run_attended(
+                        command,
+                        ctx.project_root,
+                        &setup,
+                        timeout,
+                        term,
+                        interactive,
+                        console,
+                    )?,
+                    None => (
+                        sandbox::run(command, ctx.project_root, &setup, timeout)?,
+                        None,
+                    ),
+                };
+                let mut out = format_sandboxed(
+                    ctx.project_root,
+                    timeout_ms,
+                    out,
+                    filter.as_ref(),
+                    interaction,
+                    &no_terminal,
+                    interactive,
+                );
                 append(&mut out, filter::pipe_note(command));
-                if wants_interactive(&args) {
-                    append(&mut out, Some(format!("[{NOT_INTERACTIVE}: {IN_SANDBOX}]")));
-                }
                 return Ok(out);
             }
             // Asked for and not there: refused, not run on the host instead,
@@ -261,26 +289,17 @@ impl BashTool {
             _ => {}
         }
 
-        // Somebody can type to it: on a terminal, if one can be had.
-        let mut no_terminal = NOBODY.to_string();
-        if let Some(console) = console {
-            match terminal::open() {
-                Ok(term) => {
-                    let interactive = wants_interactive(&args);
-                    let done =
-                        term.run(command, ctx.project_root, timeout, interactive, console)?;
-                    let mut out = format_attended(ctx.project_root, timeout_ms, done, &filter);
-                    append(&mut out, filter::pipe_note(command));
-                    if sandboxed {
-                        append(
-                            &mut out,
-                            Some("[ran on the host, not in the sandbox]".into()),
-                        );
-                    }
-                    return Ok(out);
-                }
-                Err(e) => no_terminal = format!("no terminal could be opened for it ({e})"),
+        if let Some((term, console)) = attended {
+            let done = term.run(command, ctx.project_root, timeout, interactive, console)?;
+            let mut out = format_attended(ctx.project_root, timeout_ms, done, &filter);
+            append(&mut out, filter::pipe_note(command));
+            if sandboxed {
+                append(
+                    &mut out,
+                    Some("[ran on the host, not in the sandbox]".into()),
+                );
             }
+            return Ok(out);
         }
 
         let child = Command::new("sh")
@@ -325,7 +344,6 @@ impl BashTool {
 
 /// Why a command had nobody to type to it.
 const NOBODY: &str = "nobody is at a terminal in this mode";
-const IN_SANDBOX: &str = "a command in the sandbox cannot be typed to yet";
 /// What opens the note on a call that asked for `interactive` in vain.
 const NOT_INTERACTIVE: &str = "interactive was asked for, but the command ran without a terminal";
 
@@ -356,21 +374,32 @@ fn format_attended(
     done: terminal::Finished,
     filter: &Option<Filter>,
 ) -> String {
-    let grace = terminal::ANSWER_GRACE.as_secs();
-    let status = match (done.end, done.status) {
-        (terminal::End::Stopped, _) => "[stopped by the user and killed]\n".to_string(),
-        (terminal::End::TimedOut, _) if done.unanswered.is_some() => {
-            format!("[command killed: it waited {grace}s for input that nobody gave]\n")
-        }
-        (terminal::End::TimedOut, _) => timed_out_line(timeout_ms),
-        (_, Some(status)) => exited_line(status),
-        (_, None) => "[exit status: unknown]\n".to_string(),
-    };
+    let status = interrupted_line(&done.interaction, timeout_ms).unwrap_or_else(|| {
+        done.status
+            .map_or_else(|| "[exit status: unknown]\n".to_string(), exited_line)
+    });
     let failed = !done.status.is_some_and(|s| s.success());
     let mut out = format_result(root, status, done.output, filter.as_ref(), failed);
+    note_interaction(&mut out, done.interaction);
+    out
+}
+
+fn interrupted_line(done: &terminal::Interaction, timeout_ms: u64) -> Option<String> {
+    let grace = terminal::ANSWER_GRACE.as_secs();
+    match done.end {
+        terminal::End::Stopped => Some("[stopped by the user and killed]\n".to_string()),
+        terminal::End::TimedOut if done.unanswered.is_some() => Some(format!(
+            "[command killed: it waited {grace}s for input that nobody gave]\n"
+        )),
+        terminal::End::TimedOut => Some(timed_out_line(timeout_ms)),
+        terminal::End::Exited => None,
+    }
+}
+
+fn note_interaction(out: &mut String, done: terminal::Interaction) {
     if done.typed {
         append(
-            &mut out,
+            out,
             Some(
                 "[the user typed to this command while it ran. What they typed, and the \
                  terminal's echo of it, is not part of this output]"
@@ -380,7 +409,7 @@ fn format_attended(
     }
     if let Some(prompt) = done.unanswered {
         append(
-            &mut out,
+            out,
             Some(format!(
                 "[the command was waiting for input at the prompt {prompt:?}. The user was \
                  told and did not answer in time. Do not try to answer it yourself: tell \
@@ -388,7 +417,6 @@ fn format_attended(
             )),
         );
     }
-    out
 }
 
 /// Add the output filter's parameters to a tool's schema.
@@ -483,22 +511,39 @@ fn format_sandboxed(
     timeout_ms: u64,
     out: sandbox::Output,
     filter: Option<&Filter>,
+    interaction: Option<terminal::Interaction>,
+    no_terminal: &str,
+    interactive: bool,
 ) -> String {
-    let status = match &out.outcome {
+    let interrupted = interaction
+        .as_ref()
+        .and_then(|i| interrupted_line(i, timeout_ms));
+    let blame = if interrupted.is_some() {
+        None
+    } else {
+        sandbox::diagnose(&out)
+    };
+    let failed = interrupted.is_some() || !matches!(out.outcome, sandbox::Outcome::Exited(0));
+    let status = interrupted.unwrap_or_else(|| match &out.outcome {
         // As for a command on the host (`exited_line`).
         sandbox::Outcome::Exited(code) => format!("[exit status: {code}]\n"),
         sandbox::Outcome::TimedOut => timed_out_line(timeout_ms),
         sandbox::Outcome::Failed(_) => "[not run: the sandbox failed]\n".to_string(),
-    };
-    let blame = sandbox::diagnose(&out);
-    let failed = !matches!(out.outcome, sandbox::Outcome::Exited(0));
-    let asked = failed
+    });
+    let asked = (failed && interaction.is_none())
         .then(|| prompt_left(&out.stdout, &out.stderr))
         .flatten();
     let output = combine(out.stdout, out.stderr);
     let mut text = format_result(root, status, output, filter, failed);
-    if let Some(prompt) = asked {
-        append(&mut text, Some(unanswered(&prompt, IN_SANDBOX)));
+    if let Some(done) = interaction {
+        note_interaction(&mut text, done);
+    } else if let Some(prompt) = asked {
+        append(&mut text, Some(unanswered(&prompt, no_terminal)));
+    } else if interactive && !matches!(out.outcome, sandbox::Outcome::Failed(_)) {
+        append(
+            &mut text,
+            Some(format!("[{NOT_INTERACTIVE}: {no_terminal}]")),
+        );
     }
     if let Some(why) = blame {
         if !text.ends_with('\n') {
@@ -2337,6 +2382,109 @@ mod tests {
     /// Through a real guest: skipped without the feature, a root filesystem
     /// and the built binary (see `sandbox::testing::live_setup`).
     #[test]
+    fn a_guest_can_ask_on_its_own_terminal_and_keeps_the_answer_out_of_the_result() {
+        let Some(setup) = sandbox::testing::live_setup().filter(|_| terminal::supported()) else {
+            return;
+        };
+        let root = std::fs::canonicalize(tempdir("bash-sandbox-tty")).unwrap();
+        let _reset = sandbox::testing::set(sandbox::State::Ready(setup));
+        let mut typist = Typist {
+            answer: Some((Duration::ZERO, b"424242\r".to_vec())),
+            stop_after: Some(Duration::from_secs(10)),
+            ..Typist::default()
+        };
+        let command = "test -t 0 && test -t 1 && test -t 2 || exit 88; uname -n; \
+                       printf 'Enter code: '; read code < /dev/tty || exit 89; \
+                       echo \"Verifying $code\"; test \"$code\" = 424242";
+        let out = attended(&root, json!({"command": command}), &mut typist);
+        assert!(
+            out.starts_with("[exit status: 0]\nnixvm\nEnter code: "),
+            "{out}"
+        );
+        assert_eq!(typist.wanted, ["Enter code:"]);
+        assert!(typist.ended && typist.started.is_some_and(|(_, interactive)| !interactive));
+        assert!(String::from_utf8_lossy(&typist.screen).contains("Verifying 424242"));
+        assert!(
+            out.contains("Verifying [typed]") && out.contains("the user typed"),
+            "{out}"
+        );
+        assert!(!out.contains("424242"), "{out}");
+
+        // An explicit hand-over can outlive the command's original timeout.
+        let mut typist = Typist {
+            answer: Some((Duration::ZERO, b"yes\r".to_vec())),
+            stop_after: Some(Duration::from_secs(10)),
+            ..Typist::default()
+        };
+        let out = attended(
+            &root,
+            json!({
+                "command": "printf 'Continue? '; read answer && echo done",
+                "interactive": true, "timeout_ms": 250,
+            }),
+            &mut typist,
+        );
+        assert!(typist.started.is_some_and(|(_, interactive)| interactive));
+        assert!(
+            out.starts_with("[exit status: 0]\nContinue? ") && out.contains("done"),
+            "{out}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_guest_terminal_keeps_sandbox_diagnostics_and_can_be_stopped() {
+        let Some(setup) = sandbox::testing::live_setup().filter(|_| terminal::supported()) else {
+            return;
+        };
+        let root = std::fs::canonicalize(tempdir("bash-sandbox-tty-stop")).unwrap();
+        let _reset = sandbox::testing::set(sandbox::State::Ready(setup));
+        let out = attended(
+            &root,
+            json!({"command": "no-such-toolchain build"}),
+            &mut Typist::default(),
+        );
+        assert!(
+            out.starts_with("[exit status: 127]\n") && out.contains("[sandbox:"),
+            "{out}"
+        );
+        let out = attended(
+            &root,
+            json!({"command": "sleep 10", "timeout_ms": 200}),
+            &mut Typist::default(),
+        );
+        assert!(out.starts_with("[command timed out after 200ms"), "{out}");
+        let mut typist = Typist {
+            stop_after: Some(Duration::from_millis(200)),
+            ..Typist::default()
+        };
+        let out = attended(
+            &root,
+            json!({"command": "read x", "interactive": true}),
+            &mut typist,
+        );
+        assert_eq!(out, "[stopped by the user and killed]\n");
+        assert!(typist.ended);
+
+        // Ctrl-C on the private terminal interrupts the guest itself.
+        let mut typist = Typist {
+            answer: Some((Duration::ZERO, vec![0x03])),
+            stop_after: Some(Duration::from_secs(10)),
+            ..Typist::default()
+        };
+        let out = attended(
+            &root,
+            json!({"command": "printf 'Continue? '; read x"}),
+            &mut typist,
+        );
+        assert!(
+            out.starts_with("[exit status: 130]\n") && !out.contains("[sandbox:"),
+            "{out}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_sandboxed_command_reports_like_one_on_the_host_and_blames_the_sandbox_when_due() {
         let Some(setup) = sandbox::testing::live_setup() else {
             return;
@@ -2373,6 +2521,18 @@ mod tests {
             .call(&mut ctx, json!({"command": "echo no; exit 2"}))
             .unwrap();
         assert_eq!(out, "[exit status: 2]\nno\n");
+
+        // With no console, the guest still gets EOF.
+        let out = BashTool
+            .call(
+                &mut ctx,
+                json!({"command": "printf 'Continue? '; read reply", "interactive": true}),
+            )
+            .unwrap();
+        assert!(
+            out.contains("could not be answered") && out.contains(NOBODY),
+            "{out}"
+        );
 
         // A program the image doesn't have: the sandbox's doing, with the
         // way to the host.

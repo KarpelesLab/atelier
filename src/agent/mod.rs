@@ -1888,6 +1888,16 @@ impl Session {
         let _ = crate::session::save(&self.root, self.summary.as_deref(), &self.history);
     }
 
+    fn project_mcp(&self) -> mcp::Project<'_> {
+        // An inactive project entry may have the same name as the user's.
+        let entries = if self.trust.active() {
+            &self.settings.mcp[..]
+        } else {
+            &[]
+        };
+        mcp::Project::new(&self.root, entries)
+    }
+
     /// Connect every MCP server in the settings and register its tools.
     /// Returns human-readable status lines (one per server) for the caller to
     /// display; a failed server is reported but does not abort the others.
@@ -1929,7 +1939,8 @@ impl Session {
                 false => status.push(format!("mcp: '{}' (http) is disabled", s.name)),
             }
         }
-        for (server, outcome) in servers.iter().zip(mcp::connect_all(&servers)) {
+        let outcomes = self.project_mcp().connect_all(&servers);
+        for (server, outcome) in servers.iter().zip(outcomes) {
             let name = server.name();
             let kind = match server {
                 mcp::Server::Stdio(_) => "",
@@ -2021,7 +2032,8 @@ impl Session {
             self.settings.mcp.push(cfg);
             return self.claude_mcp_changed().map(|_| 0);
         }
-        let connection = mcp::connect_stdio(&to_stdio(&cfg))?;
+        let connection = mcp::Project::new(&self.root, std::slice::from_ref(&cfg))
+            .connect_stdio(&to_stdio(&cfg))?;
         let n = self.mcp_register(name, connection);
         self.mcp_defer();
         self.settings.mcp.push(cfg);
@@ -2752,12 +2764,21 @@ impl Session {
                 keep_builtins: *keep_builtins,
                 max_turns: self.max_steps,
             };
+            let mut settings = self.layered();
+            // In delegate mode the bridge omits configured MCP servers.
+            if self.mode == Mode::Delegate {
+                settings.mcp.clear();
+            } else {
+                for notice in self.project_mcp().for_claude(&mut settings.mcp) {
+                    ui.info(&notice);
+                }
+            }
             self.claude = Some(Bridge::spawn(
                 &launch,
                 &self.root,
                 // claude launches the MCP servers it is handed: the user's,
                 // and a trusted project's.
-                &self.layered(),
+                &settings,
                 self.offered_tools(),
             )?);
             self.claude_restart = false;

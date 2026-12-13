@@ -128,6 +128,7 @@ impl Client {
         transport: Transport,
         root: &Path,
         options: Value,
+        pid: Option<u32>,
         deadline: Instant,
     ) -> Result<Client, Failure> {
         let writer: Writer = Arc::new(Mutex::new(transport.writer));
@@ -147,7 +148,7 @@ impl Client {
             |n| n.to_string_lossy().into_owned(),
         );
         let params = json!({
-            "processId": std::process::id(),
+            "processId": pid,
             "clientInfo": { "name": "atelier", "version": env!("CARGO_PKG_VERSION") },
             "rootUri": uri,
             "workspaceFolders": [{ "uri": uri, "name": name }],
@@ -491,7 +492,14 @@ mod tests {
     }
 
     fn start(server: &FakeServer) -> Client {
-        Client::start(server.transport(), Path::new("/p"), Value::Null, soon()).unwrap()
+        Client::start(
+            server.transport(),
+            Path::new("/p"),
+            Value::Null,
+            None,
+            soon(),
+        )
+        .unwrap()
     }
 
     #[test]

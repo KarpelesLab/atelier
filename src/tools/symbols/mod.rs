@@ -189,7 +189,7 @@ impl SymbolsTool {
         let setup = Setup {
             configured: &configured,
             trusted,
-            has: &crate::context::on_path,
+            has: &lsp::programs(root),
         };
         self.run(root, args, &setup)
     }

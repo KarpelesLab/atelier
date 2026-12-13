@@ -956,7 +956,7 @@ for the terminal.
 A command that stops to ask its user something — a 2FA code, a password, a
 confirmation — needs a terminal and somebody at it. A client that has both
 says `"terminal": true` in `initialize`; then every foreground `bash`
-command on the host runs on a pseudo-terminal (see
+command runs on a pseudo-terminal, including in the [sandbox](sandbox.md) (see
 [A command you can type to](tools.md#a-command-you-can-type-to) for what
 that changes and what it does not), and the client is the terminal's
 screen and keyboard:
@@ -997,11 +997,9 @@ client                                         atelier
 - Approval comes first, as for any `bash` call: the events start once the
   call was allowed.
 
-Not covered: commands in the [sandbox](sandbox.md)'s guest, background
-jobs, and subagents' commands run with no terminal. A client that does not
-ask for the terminal sees none of this, and its commands run as they always
-did; one that stops at a prompt is reported to the model as having asked
-for input nobody could give.
+Background jobs and subagents' commands run with no terminal. Clients that
+omit `"terminal": true` receive none of these events. If a command then
+stops at a prompt, the model learns that nobody could answer it.
 
 ### `turn/ended`
 

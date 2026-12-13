@@ -1,5 +1,5 @@
-//! The project's own commands in the guest: its hooks and its diagnostics
-//! checkers.
+//! The project's own commands in the guest: hooks, diagnostics checkers,
+//! language servers and stdio MCP servers.
 //!
 //! With the sandbox on, `bash` runs unasked in a guest that can write the
 //! project. A command atelier runs by itself *on the host* and that executes
@@ -15,11 +15,12 @@
 //! where").
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
 
-use super::{Output, Setup};
+use super::{Output, Setup, State};
 
 /// Where the guest's shell looks for programs: the `PATH` the guest is
 /// given (a test asks a guest for it, so the two cannot drift apart).
@@ -57,6 +58,34 @@ pub fn in_image(setup: &Setup, program: &str) -> bool {
     GUEST_PATH
         .split(':')
         .any(|dir| super::in_root(setup, &format!("{}/{program}", dir.trim_start_matches('/'))))
+}
+
+/// A long-lived project server. Its owner speaks the protocol over the
+/// child's pipes and stops it when done. Only the program and its fixed
+/// arguments go on the helper command line.
+pub(crate) fn server(
+    state: &State,
+    root: &Path,
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<Command> {
+    match state {
+        State::Off => {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .current_dir(root);
+            Ok(command)
+        }
+        State::Unavailable(why) => Err(anyhow::Error::msg(unavailable("project servers", why))),
+        State::Ready(setup) => {
+            let line = format!("exec {} {}", quote(program), join(args));
+            let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            super::service(&line, &env, root, setup)
+        }
+    }
 }
 
 /// [`run`](super::run) for a command that reads its standard input and its
