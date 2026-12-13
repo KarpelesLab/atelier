@@ -751,7 +751,7 @@ impl<'a> View<'a> {
             effective_settings,
             layered: serde_json::to_value(&layered_settings).unwrap_or_default(),
             layered_settings,
-            delegate_default: crate::workers::available(root),
+            delegate_default: crate::workers::git_project(root),
             project,
             user,
         }

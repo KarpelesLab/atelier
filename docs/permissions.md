@@ -40,7 +40,7 @@ are five, from the most careful to the least:
 | Mode | What it is for |
 |------|----------------|
 | `plan` | Read-only. The agent investigates and proposes; anything that can change something is refused, with a message telling the model to present a plan. Switch modes to let it carry the plan out. |
-| [`delegate`](workers.md) | The default in Git projects with nixvm. Inspect locally and send edits and tests to Azusa guests. |
+| [`delegate`](workers.md) | The default in Git projects. Inspect locally and send edits and tests to Azusa guests. |
 | `ask-edits` | Every file change asks first, like commands do. |
 | `auto-edit` | The default elsewhere. Project edits run automatically. Commands and network access ask. |
 | `yolo` | Nothing asks. What `ATELIER_APPROVE=all` has always done. |
@@ -117,7 +117,7 @@ In order of precedence:
    your user-global one.
 6. `[defaults] approve = true` — `yolo` (what the `/config` screen's
    auto-approve switch sets); in one file, `mode` wins over it.
-7. Otherwise `delegate` in a Git checkout with nixvm and `auto-edit` elsewhere.
+7. Otherwise `delegate` in a Git checkout and `auto-edit` elsewhere.
 
 A project must be [trusted](trust.md) to choose `yolo` (5 or 6).
 Where delegation is the default, a project also needs trust to select

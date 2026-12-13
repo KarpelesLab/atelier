@@ -226,7 +226,7 @@ impl Mode {
         let mode = Self::configured(defaults);
         if mode == Self::AutoEdit
             && crate::settings::file_mode(defaults).is_none()
-            && crate::workers::available(root)
+            && crate::workers::git_project(root)
         {
             Self::Delegate
         } else {

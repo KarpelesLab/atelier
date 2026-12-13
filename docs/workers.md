@@ -1,7 +1,6 @@
 # Delegating edits to Azusa workers
 
-In a Git checkout with a [nixvm CLI](https://github.com/KarpelesLab/nixvm)
-installed, Atelier starts in **`delegate` mode** by default. The main
+In a Git checkout, Atelier starts in **`delegate` mode** by default. The main
 agent can investigate the project, read GitHub issues, run tests in a
 disposable guest and review changes. A standalone Codex or Claude Code
 process does the editing in its own AzusaOS guest. Returning a result
@@ -9,11 +8,16 @@ leaves your branch, index and working files alone.
 
 ## Getting started
 
-Install a nixvm release with Azusa support (tested with 0.0.17 on Linux
-x86-64), Git and the Linux CLI for your worker. If building nixvm from
-source, include its `apkg` feature. The first boot can download Azusa
-packages into nixvm's cache. Atelier's optional Rust `sandbox` feature
-is independent of this workflow.
+Atelier launches [nixvm](https://github.com/KarpelesLab/nixvm) directly
+at `/pkg/main/app-emulation.nixvm.core/bin/nixvm`. Set `ATELIER_NIXVM_BIN`
+to override that path. If the launcher is unavailable, worker calls fail
+and the host checkout stays read-only.
+
+You need Git and the Linux CLI for your worker. The packaged nixvm 0.0.16
+and a 0.0.17 source build with the `apkg` feature have both been tested
+on Linux x86-64. The first boot can download Azusa packages into nixvm's
+cache. Atelier's optional Rust `sandbox` feature is independent of this
+workflow.
 
 ```sh
 atelier doctor --offline --codex
@@ -23,9 +27,6 @@ atelier --codex
 For example, ask the main agent to “Inspect issue 42, delegate a fix, run
 the regression test on the result and show me the diff before merging.”
 
-- Atelier looks for `nixvm` on `PATH`, in `~/.local/bin` and in
-  `~/.cargo/bin`. Set `ATELIER_NIXVM_BIN` to use a particular executable.
-  A broken explicit path leaves delegation on and reports a launch error.
 - `--codex` selects a Codex worker and `--claude` selects Claude. With
   Atelier's own model loop the default is Codex if found, otherwise Claude.
   `ATELIER_WORKER=codex` or `ATELIER_WORKER=claude` overrides this choice.
@@ -35,8 +36,7 @@ the regression test on the result and show me the diff before merging.”
 - `atelier doctor --offline` reports the starting mode and the selected
   executable paths. It does not launch a guest or verify credentials.
 - Explicit [mode choices](permissions.md#selecting-a-mode) take precedence.
-  Use `--mode delegate` to require delegation even if detection fails.
-  `--mode auto-edit` restores ordinary local edits. A project file needs
+  Use `--mode auto-edit` to restore ordinary local edits. A project file needs
   [trust](trust.md) to switch back to host editing when delegation would
   otherwise be the default.
 
@@ -106,7 +106,7 @@ memories and token refreshes, are discarded. Host keychains, SSH agents,
 ambient API keys and other agents' state are unavailable. Use a dedicated
 CLI profile for sensitive accounts. **Code in a coding guest can read the
 copied credentials.** Review the profile and the project before approving
-a worker. Tests run via `vm_test` and rebases use `--no-network` and
+a worker. Tests run via `vm_test` and rebases use `NIXVM_NET=none` and
 receive no agent configuration. Projects that need external dependency
 downloads may need an offline build setup.
 

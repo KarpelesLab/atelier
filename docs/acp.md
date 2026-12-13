@@ -15,7 +15,7 @@ atelier acp [--claude | --codex] [--mode MODE] [--max-turns N]
 |------|---------|
 | `--claude` | Use the [Claude backend](claude.md) |
 | `--codex` | Use the [Codex backend](codex.md). Omit `--max-turns` with this backend |
-| `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, [`delegate`](workers.md) (default in Git projects with nixvm), `ask-edits`, `auto-edit` (default elsewhere), `yolo`. The editor can switch it |
+| `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, [`delegate`](workers.md) (default in Git projects), `ask-edits`, `auto-edit` (default elsewhere), `yolo`. The editor can switch it |
 | `--max-turns N` | Stop a prompt after N model requests (it ends with the stop reason `max_turn_requests`). Without it there is no limit |
 
 Everything else — the model, the endpoint, `atelier.toml`, instruction

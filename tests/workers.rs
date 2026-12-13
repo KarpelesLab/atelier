@@ -41,7 +41,8 @@ impl Project {
             &p.0.join("bin/nixvm"),
             r#"
 test "$1" = run && test "$2" = --azusa
-test -z "${NIXVM_NET:-}" && test -z "${ATELIER_API_KEY:-}"
+test "${NIXVM_NET:-}" != host
+test -z "${ATELIER_API_KEY:-}"
 case "$*" in
     *--allow-host*)
         test "$(cat config/auth.json)" = fixture
@@ -49,8 +50,7 @@ case "$*" in
         test -x codex
         test ! -e claude
         ;;
-    *--no-network*) test ! -e config && test ! -e codex ;;
-    *) exit 70 ;;
+    *) test "$NIXVM_NET" = none; test ! -e config; test ! -e codex ;;
 esac
 test -f input.bundle
 test ! -e .git
@@ -145,12 +145,10 @@ echo worker-report
         let mut cmd = self.command();
         cmd.env("ATELIER_WORKER", agent);
         if real {
+            if let Some(bin) = std::env::var_os("ATELIER_NIXVM_BIN") {
+                cmd.env("ATELIER_NIXVM_BIN", bin);
+            }
             cmd.env(
-                "ATELIER_NIXVM_BIN",
-                std::env::var_os("ATELIER_NIXVM_BIN")
-                    .expect("set ATELIER_NIXVM_BIN to a real nixvm"),
-            )
-            .env(
                 "NIXVM_CACHE",
                 std::env::var_os("NIXVM_CACHE")
                     .map(PathBuf::from)
@@ -158,6 +156,8 @@ echo worker-report
                         PathBuf::from(std::env::var_os("HOME").unwrap()).join(".nixvm")
                     }),
             );
+        } else {
+            cmd.env("ATELIER_NIXVM_BIN", self.0.join("bin/nixvm"));
         }
         let mut child = cmd
             .arg("mcp")
@@ -306,9 +306,37 @@ fn worker_returns_a_reviewable_ref_without_touching_the_checkout() {
 }
 
 #[test]
-#[ignore = "requires ATELIER_NIXVM_BIN with Azusa and its Git package"]
+#[ignore = "requires nixvm with Azusa and its Git package"]
 fn real_azusa_worker_and_offline_rebase() {
     workflow(true);
+}
+
+#[test]
+fn git_default_distinguishes_worktrees_from_empty_mount_points() {
+    let p = Project::new();
+    let mode = |path: &Path| {
+        let out = p
+            .command()
+            .current_dir(path)
+            .args(["doctor", "--offline", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "permissions")
+            .unwrap()["detail"]
+            .clone()
+    };
+    fs::create_dir(p.0.join(".git")).unwrap();
+    assert_eq!(mode(&p.0), "auto-edit");
+    let linked = p.0.join("linked");
+    p.git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let nested = linked.join("nested");
+    fs::create_dir(&nested).unwrap();
+    assert_eq!(mode(&nested), "delegate");
 }
 
 #[test]
@@ -331,10 +359,17 @@ fn the_main_agent_is_given_workers_instead_of_writers() {
     let diagnostic = p.command().args(["doctor", "--offline"]).output().unwrap();
     let diagnostic = String::from_utf8(diagnostic.stdout).unwrap();
     assert!(
-        diagnostic.contains("delegate via") && diagnostic.contains("bin/codex"),
+        diagnostic.contains("delegate via /pkg/main/app-emulation.nixvm.core/bin/nixvm ")
+            && diagnostic.contains("bin/codex"),
         "{diagnostic}"
     );
+    // Removing the decoy on PATH must not change the Git default.
+    fs::remove_file(p.0.join("bin/nixvm")).unwrap();
     let names = prompt(&mut p.command());
+    assert_eq!(
+        names,
+        prompt(p.command().env("ATELIER_NIXVM_BIN", p.0.join("missing")))
+    );
     for name in ["read", "vm_task", "vm_test", "vm_git", "issues"] {
         assert!(names.iter().any(|s| s == name), "{names:?}");
     }
@@ -374,7 +409,7 @@ fn invalid_guest_result_never_becomes_a_ref() {
 }
 
 #[test]
-#[ignore = "requires ATELIER_NIXVM_BIN with Azusa and its Git package"]
+#[ignore = "requires nixvm with Azusa and its Git package"]
 fn real_azusa_claude_has_unrestricted_tools_and_only_its_own_profile() {
     let p = Project::new();
     fs::write(

@@ -226,7 +226,7 @@ pub fn run_command(args: &[String]) -> Result<u8> {
     let root = std::env::current_dir()?;
     let mode = match opts.mode.map_or_else(Mode::from_env, |m| Ok(Some(m))) {
         Ok(mode) => mode.unwrap_or_else(|| {
-            if crate::workers::available(&root) {
+            if crate::workers::git_project(&root) {
                 Mode::Delegate
             } else {
                 Mode::AutoEdit

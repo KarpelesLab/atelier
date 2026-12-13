@@ -28,18 +28,17 @@ fn home() -> Option<PathBuf> {
     env("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-fn nixvm() -> Option<PathBuf> {
-    if let Some(bin) = env("ATELIER_NIXVM_BIN") {
-        return config::cli_path(&bin)?.canonicalize().ok();
-    }
-    config::cli_path("nixvm")
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            let home = home()?;
-            [".local/bin/nixvm", ".cargo/bin/nixvm"]
-                .iter()
-                .find_map(|p| config::cli_path(home.join(p).to_str()?))
-        })
+fn nixvm() -> Result<PathBuf> {
+    let Some(bin) = env("ATELIER_NIXVM_BIN") else {
+        return Ok(PathBuf::from(
+            "/pkg/main/app-emulation.nixvm.core/bin/nixvm",
+        ));
+    };
+    // Resolve an explicit override before switching to the staging directory.
+    config::cli_path(&bin)
+        .with_context(|| format!("ATELIER_NIXVM_BIN is not executable: {bin}"))?
+        .canonicalize()
+        .context("resolving ATELIER_NIXVM_BIN")
 }
 
 pub(crate) fn offered(tool: &dyn Tool) -> bool {
@@ -50,11 +49,14 @@ pub(crate) fn offered(tool: &dyn Tool) -> bool {
     }
 }
 
-pub(crate) fn available(root: &Path) -> bool {
-    // An explicitly selected VM that vanished should fail at launch.
-    // Never silently re-enable host writes because that path is broken.
-    root.ancestors().any(|p| p.join(".git").exists())
-        && (env("ATELIER_NIXVM_BIN").is_some() || nixvm().is_some())
+/// The Git boundary decides the default even if a VM fails to launch.
+pub(crate) fn git_project(root: &Path) -> bool {
+    root.ancestors().any(|dir| {
+        let git = dir.join(".git");
+        // Linked worktrees use a gitfile. A plain empty .git directory
+        // (e.g. a mount point in a temporary directory) is not a checkout.
+        git.is_file() || git.join("HEAD").is_file()
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +109,7 @@ fn selected_agent(backend: &Backend) -> String {
 }
 
 pub(crate) fn describe(backend: &Backend) -> Result<String> {
-    let vm = nixvm().context("install nixvm with Azusa support or set ATELIER_NIXVM_BIN")?;
+    let vm = nixvm()?;
     let agent = selected_agent(backend);
     let bin = agent_binary(
         &agent,
@@ -261,7 +263,7 @@ impl WorkerTool {
                 return run(cmd, Duration::from_secs(60), stop, false);
             }
         };
-        let bin = nixvm().context("install nixvm with Azusa support or set ATELIER_NIXVM_BIN")?;
+        let bin = nixvm()?;
         let home = home().context("VM workers require an absolute HOME")?;
         ensure!(
             root.parent().is_some()
@@ -294,7 +296,9 @@ impl WorkerTool {
         }
         match job {
             "test" | "rebase" => {
-                cmd.arg("--no-network");
+                // The packaged nixvm 0.0.16 has no --no-network option.
+                // Only NIXVM_NET=host enables egress without --allow-host.
+                cmd.env("NIXVM_NET", "none");
             }
             _ => {
                 stage_agent(job, &home, &share)?;

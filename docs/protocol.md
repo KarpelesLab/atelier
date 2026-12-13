@@ -23,7 +23,7 @@ slash commands.
 | `--claude` | Use the [Claude backend](claude.md) |
 | `--codex` | Use the [Codex backend](codex.md) |
 | `-c`, `--continue` | Resume this directory's saved session first (see [Sessions](sessions.md)) |
-| `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, [`delegate`](workers.md) (default in Git projects with nixvm), `ask-edits`, `auto-edit` (default elsewhere), `yolo` |
+| `--mode MODE` | The [permission mode](permissions.md) to start in: `plan`, [`delegate`](workers.md) (default in Git projects), `ask-edits`, `auto-edit` (default elsewhere), `yolo` |
 | `--approval-timeout SECS` | How long an [`approval/request`](#approvalrequest) or a [`question/request`](#questionrequest) waits for the client's answer. Without it they wait for as long as it takes |
 | `--attach`, `--take-over`, `--cancel` | What to do when another atelier is already running this directory's session: join it as a [remote](#a-session-shared-with-its-terminal), take it over, or exit with status 8. Without any, the client is asked: see [A session that is in use](#a-session-that-is-in-use) |
 

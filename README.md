@@ -39,8 +39,8 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
   who calls it, what is in this file" from the project's language server
   when one is installed (rust-analyzer, gopls, …) and from the text when
   not — saying which. See [Tools](docs/tools.md#symbols).
-- **Delegate edits in Git projects.** When the nixvm CLI is installed,
-  Atelier defaults to [Azusa workers](docs/workers.md). Inspect locally,
+- **Delegate edits in Git projects.** Atelier defaults to
+  [Azusa workers](docs/workers.md) in Git checkouts. Inspect locally,
   test in an offline guest and review a worker's commits before merging.
   Use `--mode auto-edit` to edit directly.
 - **Confinement over coarse yes/no.** Every file tool and the `node`

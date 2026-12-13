@@ -327,7 +327,7 @@ fn enables_host_edits(root: &Path, settings: &Settings) -> bool {
     matches!(
         crate::settings::file_mode(&settings.defaults),
         Some(Mode::AskEdits | Mode::AutoEdit)
-    ) && crate::workers::available(root)
+    ) && crate::workers::git_project(root)
 }
 
 /// The gated settings of the project at `root`, in the file's order.
