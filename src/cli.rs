@@ -49,7 +49,7 @@ usage: atelier [--claude | --codex | --local] [--continue] [--mode MODE]
       --claude               use the Claude Code backend
       --codex                use your installed Codex CLI (app-server)
       --mode MODE            how much runs without asking: plan (read-only),
-                             ask-edits, auto-edit (default), or yolo
+                             delegate (Git with nixvm), ask-edits, auto-edit, or yolo
       --attach               when a session is already running in this
                              directory: join it from here as a remote control
                              (without a flag, a terminal is asked and anything

@@ -65,6 +65,7 @@ pub mod trust;
 pub mod tui;
 pub mod update;
 pub mod usage;
+mod workers;
 
 pub use agent::{Approval, Session, Ui};
 pub use config::Config;

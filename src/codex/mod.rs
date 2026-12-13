@@ -57,7 +57,7 @@ fn input(text: &str, images: &[String]) -> Value {
 
 fn policy(mode: Mode) -> (&'static str, &'static str) {
     match mode {
-        Mode::Plan => ("read-only", "never"),
+        Mode::Plan | Mode::Delegate => ("read-only", "never"),
         Mode::AskEdits => ("read-only", "untrusted"),
         Mode::AutoEdit | Mode::Yolo => ("workspace-write", "untrusted"),
     }

@@ -208,7 +208,7 @@ impl Spec {
     }
 }
 
-const MODES: &[&str] = &["plan", "ask-edits", "auto-edit", "yolo"];
+const MODES: &[&str] = &["plan", "delegate", "ask-edits", "auto-edit", "yolo"];
 const WAKE: &[&str] = &["never", "questions", "always"];
 const SEARCH: &[&str] = &["searxng", "brave", "tavily", "duckduckgo"];
 
@@ -735,6 +735,7 @@ struct View<'a> {
     /// of a [`Spec::combined`] setting.
     layered: Value,
     layered_settings: Settings,
+    delegate_default: bool,
 }
 
 impl<'a> View<'a> {
@@ -750,6 +751,7 @@ impl<'a> View<'a> {
             effective_settings,
             layered: serde_json::to_value(&layered_settings).unwrap_or_default(),
             layered_settings,
+            delegate_default: crate::workers::available(root),
             project,
             user,
         }
@@ -858,6 +860,9 @@ impl<'a> View<'a> {
             Builtin::Unset => {}
             Builtin::Bool(b) => layers.push(Layer::new("default", Value::Bool(b))),
             Builtin::Int(n) => layers.push(Layer::new("default", Value::from(n))),
+            Builtin::Text(_) if spec.key == "defaults.mode" && self.delegate_default => {
+                layers.push(Layer::new("default", Value::from("delegate")))
+            }
             Builtin::Text(s) => layers.push(Layer::new("default", Value::from(s))),
         }
         layers

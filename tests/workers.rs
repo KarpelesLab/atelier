@@ -1,0 +1,354 @@
+//! Exercise the public tool interface in an isolated project. The live test
+//! uses a real Azusa guest and a scripted CLI, never a model or real login.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+struct Project(PathBuf);
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn executable(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+impl Project {
+    fn new() -> Self {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p =
+            Self(std::env::temp_dir().join(format!("atelier-workers-{}-{id}", std::process::id())));
+        fs::create_dir_all(p.dir()).unwrap();
+        fs::create_dir_all(p.0.join("bin")).unwrap();
+        fs::create_dir_all(p.0.join(".codex")).unwrap();
+        fs::write(p.0.join(".codex/auth.json"), "fixture").unwrap();
+        fs::write(p.0.join(".codex/history.jsonl"), "private").unwrap();
+        executable(
+            &p.0.join("bin/nixvm"),
+            r#"
+test "$1" = run && test "$2" = --azusa
+test -z "${NIXVM_NET:-}" && test -z "${ATELIER_API_KEY:-}"
+case "$*" in
+    *--allow-host*)
+        test "$(cat config/auth.json)" = fixture
+        test ! -e config/history.jsonl
+        test -x codex
+        test ! -e claude
+        ;;
+    *--no-network*) test ! -e config && test ! -e codex ;;
+    *) exit 70 ;;
+esac
+test -f input.bundle
+test ! -e .git
+while [ "$1" != -- ]; do shift; done
+shift 5
+project=$3
+case "$project" in */project\ space) ;; *) exit 71 ;; esac
+test "$PWD" != "$project"
+test "$HOME" = "$1"
+test "$4" = "$5"
+test "$6" = codex
+git init -q -b worker scratch
+git -C scratch bundle unbundle "$PWD/input.bundle" >/dev/null
+git -C scratch checkout -q "$5"
+test ! -e scratch/untracked
+echo worker >> scratch/note
+git -C scratch -c user.name=Worker -c user.email=worker@example.org commit -qam fix
+git -C scratch bundle create "$PWD/result.bundle" HEAD "^$5"
+echo worker-report
+"#,
+        );
+        executable(
+            &p.0.join("bin/codex"),
+            r#"
+test "$1" = exec
+test "$(cat "$HOME/.codex/auth.json")" = fixture
+test ! -e "$HOME/.codex/history.jsonl"
+test ! -e untracked
+test "$PWD" = "$HOME/project space"
+test -z "$(git remote)"
+test -z "$GIT_ALLOW_PROTOCOL"
+test -z "${ATELIER_API_KEY:-}"
+test "$(cat note)" = base
+echo worker >> note
+echo worker-report
+"#,
+        );
+        p.git(&["init", "-q", "-b", "main"]);
+        fs::write(p.dir().join("note"), "base\n").unwrap();
+        p.commit("note");
+        p.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/private.git",
+        ]);
+        p
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.0.join("project space")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(self.dir())
+            .env("HOME", &self.0)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+
+    fn commit(&self, name: &str) {
+        self.git(&["add", name]);
+        self.git(&["commit", "-qm", name]);
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_atelier"));
+        cmd.current_dir(self.dir())
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", self.0.display()))
+            .env("ATELIER_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("ATELIER_STATE_DIR", self.0.join("state"))
+            .env("ATELIER_NO_COORDINATOR", "1")
+            .env("ATELIER_WORKER", "codex")
+            .env("ATELIER_TRUST_PROJECT", "1")
+            .env("NIXVM_NET", "host")
+            .env("ATELIER_API_KEY", "must-not-leak");
+        cmd
+    }
+
+    fn call(&self, real: bool, name: &str, args: Value, expected: bool) -> String {
+        let mut cmd = self.command();
+        if real {
+            cmd.env(
+                "ATELIER_NIXVM_BIN",
+                std::env::var_os("ATELIER_NIXVM_BIN")
+                    .expect("set ATELIER_NIXVM_BIN to a real nixvm"),
+            )
+            .env(
+                "NIXVM_CACHE",
+                std::env::var_os("NIXVM_CACHE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(std::env::var_os("HOME").unwrap()).join(".nixvm")
+                    }),
+            );
+        }
+        let mut child = cmd
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["result"]["isError"], !expected, "{response}");
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+#[test]
+fn git_default_blocks_host_changes_even_when_allowed_and_honors_explicit_modes() {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['write','bash','task']\n",
+    )
+    .unwrap();
+    for (tool, args) in [
+        ("write", json!({"path":"note","content":"bad"})),
+        ("bash", json!({"command":"echo bad > note"})),
+        ("node", json!({"code":"fs.writeFileSync('note','bad')"})),
+    ] {
+        assert!(p.call(false, tool, args, false).contains("delegate mode"));
+    }
+    assert_eq!(fs::read_to_string(p.dir().join("note")).unwrap(), "base\n");
+    let decision = |mode: Option<&str>| {
+        let mut cmd = p.command();
+        if let Some(mode) = mode {
+            cmd.env("ATELIER_MODE", mode);
+        }
+        String::from_utf8(
+            cmd.args([
+                "permissions",
+                "check",
+                "--tool",
+                "write",
+                "--args",
+                r#"{"path":"file"}"#,
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+        )
+        .unwrap()
+    };
+    assert!(decision(None).contains("delegate"));
+    assert!(decision(Some("auto-edit")).contains("decision: allow"));
+    assert!(decision(Some("plan")).contains("decision: deny"));
+    assert!(
+        p.call(
+            false,
+            "vm_git",
+            json!({"action":"diff","id":"--all"}),
+            false
+        )
+        .contains("invalid worker id")
+    );
+}
+
+fn workflow(real: bool) {
+    let p = Project::new();
+    let base = p.git(&["rev-parse", "HEAD"]);
+    let local = p.dir().join("untracked");
+    fs::write(&local, "private").unwrap();
+    let policy = p.dir().join("atelier.toml");
+    fs::write(&policy, "[permissions]\nallow=['vm_task','vm_git']\n").unwrap();
+    let report = p.call(real, "vm_task", json!({"prompt":"Fix it"}), true);
+    assert!(report.contains("worker-report"), "{report}");
+    let git = |action: &str, id: &str, ok: bool| {
+        p.call(real, "vm_git", json!({"action":action,"id":id}), ok)
+    };
+    let id = git("list", "", true)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(report.contains(&id));
+    assert!(git("diff", &id, true).contains("+worker"));
+    assert_eq!(p.git(&["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read_to_string(p.dir().join("note")).unwrap(), "base\n");
+    assert_eq!(fs::read_to_string(&local).unwrap(), "private");
+    assert!(git("merge", &id, false).contains("local changes"));
+    if real {
+        let result=p.call(true,"vm_test",json!({"from":id,"command":"test ! -e /work/config && test ! -e /work/codex && cat note"}),true);
+        assert_eq!(result, "base\nworker\n");
+        p.commit("untracked");
+        let rebased = git("rebase", &id, true);
+        assert!(rebased.contains("refs/atelier/workers/"), "{rebased}");
+        assert!(git("merge", &id, false).contains("local changes"));
+    }
+    fs::remove_file(&policy).unwrap();
+    if !real {
+        fs::remove_file(&local).unwrap();
+    }
+    let denied = git("merge", &id, false);
+    assert!(
+        denied.contains("approval") || denied.contains("permission"),
+        "{denied}"
+    );
+    let chosen = if real {
+        git("list", "", true)
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .find(|v| *v != id)
+            .unwrap()
+            .to_string()
+    } else {
+        id
+    };
+    fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
+    fs::write(
+        p.0.join(".config/atelier/atelier.toml"),
+        "[permissions]\nallow=['vm_git']\n",
+    )
+    .unwrap();
+    git("merge", &chosen, true);
+    assert_eq!(
+        fs::read_to_string(p.dir().join("note")).unwrap(),
+        "base\nworker\n"
+    );
+}
+
+#[test]
+fn worker_returns_a_reviewable_ref_without_touching_the_checkout() {
+    workflow(false);
+}
+
+#[test]
+#[ignore = "requires ATELIER_NIXVM_BIN with Azusa and its Git package"]
+fn real_azusa_worker_and_offline_rebase() {
+    workflow(true);
+}
+
+#[test]
+fn the_main_agent_is_given_workers_instead_of_writers() {
+    let p = Project::new();
+    let prompt = |cmd: &mut Command| {
+        let out = cmd
+            .args(["debug", "prompt", "inspecting"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["function"]["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let names = prompt(&mut p.command());
+    for name in ["read", "vm_task", "vm_test", "vm_git", "issues"] {
+        assert!(names.iter().any(|s| s == name), "{names:?}");
+    }
+    for name in ["write", "task", "apply_patch", "bash", "node"] {
+        assert!(names.iter().all(|s| s != name), "{names:?}");
+    }
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[defaults]\nmode='auto-edit'\n",
+    )
+    .unwrap();
+    let untrusted = prompt(p.command().env_remove("ATELIER_TRUST_PROJECT"));
+    assert_eq!(untrusted, names);
+    let opted_out = prompt(&mut p.command());
+    assert!(opted_out.iter().any(|s| s == "write"));
+    assert!(opted_out.iter().all(|s| s != "vm_task"));
+}
+
+#[test]
+fn invalid_guest_result_never_becomes_a_ref() {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['vm_task']\n",
+    )
+    .unwrap();
+    executable(&p.0.join("bin/nixvm"), "ln -s /dev/null result.bundle");
+    let error = p.call(false, "vm_task", json!({"prompt":"a job"}), false);
+    assert!(error.contains("invalid or oversized"), "{error}");
+    assert_eq!(p.git(&["for-each-ref", "refs/atelier"]), "");
+    executable(&p.0.join("bin/nixvm"), "exit 45");
+    assert!(
+        p.call(false, "vm_task", json!({"prompt":"another job"}), false)
+            .contains("45")
+    );
+    assert_eq!(p.git(&["for-each-ref", "refs/atelier"]), "");
+}

@@ -129,7 +129,7 @@ this directory. Launched by an MCP client:
 
     {\"command\": \"atelier\", \"args\": [\"mcp\"]}
 
-  --mode MODE      plan | ask-edits | auto-edit (default) | yolo; also ATELIER_MODE
+  --mode MODE      plan | delegate | ask-edits | auto-edit | yolo; also ATELIER_MODE
   --allow-all      the same as --mode yolo: run everything without asking.
                    Dangerous: the client's agent gets a shell
   --tools LIST     serve only these tools (comma-separated)
@@ -222,16 +222,27 @@ pub fn run_command(args: &[String]) -> Result<u8> {
         return Ok(0);
     }
     // `--mode`, else `ATELIER_MODE` (a value naming no mode stops the run,
-    // as everywhere), else `auto-edit` whatever the settings say.
+    // as everywhere), else the same Git-aware default as an app session.
+    let root = std::env::current_dir()?;
     let mode = match opts.mode.map_or_else(Mode::from_env, |m| Ok(Some(m))) {
-        Ok(mode) => mode.unwrap_or(Mode::AutoEdit),
+        Ok(mode) => mode.unwrap_or_else(|| {
+            if crate::workers::available(&root) {
+                Mode::Delegate
+            } else {
+                Mode::AutoEdit
+            }
+        }),
         Err(msg) => return usage(msg),
     };
-    let tools = match opts.select(tools::builtin_registry()) {
+    let mut cfg = Config::from_env(false);
+    let mut offered = tools::builtin_registry();
+    if mode == Mode::Delegate {
+        crate::workers::register(&mut offered, &cfg.backend);
+    }
+    let tools = match opts.select(offered) {
         Ok(tools) => tools,
         Err(msg) => return usage(msg),
     };
-    let root = std::env::current_dir()?;
     let settings = Settings::load(&root).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}; using empty settings");
         Settings::default()
@@ -245,7 +256,6 @@ pub fn run_command(args: &[String]) -> Result<u8> {
     // No model is called for the tools themselves; the configuration is
     // what the approval reviewer, if one is configured, is reached through
     // (see `permissions::reviewer`).
-    let mut cfg = Config::from_env(false);
     let user = Settings::load_user().unwrap_or_default();
     for warning in cfg.apply_settings(&trust.effective(&settings), &user) {
         eprintln!("warning: {warning}");

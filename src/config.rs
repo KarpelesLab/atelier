@@ -85,7 +85,7 @@ pub(crate) fn cli_path(bin: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-fn default_codex_bin() -> String {
+pub(crate) fn default_codex_bin() -> String {
     if let Ok(home) = std::env::var("HOME")
         && Path::new(&home).is_absolute()
     {

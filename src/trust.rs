@@ -215,6 +215,7 @@ enum Kind {
     Provider,
     Allow,
     Yolo,
+    HostEdits,
     Hook,
     Search,
     Sandbox,
@@ -237,6 +238,7 @@ impl Kind {
             Kind::Provider => "provider",
             Kind::Allow => "allow",
             Kind::Yolo => "yolo",
+            Kind::HostEdits => "host-edits",
             Kind::Hook => "hooks",
             Kind::Search => "search",
             Kind::Sandbox => "sandbox",
@@ -256,6 +258,7 @@ impl Kind {
             Kind::Provider => ("provider", "providers"),
             Kind::Allow => ("allow rule", "allow rules"),
             Kind::Yolo => return "the yolo mode default".to_string(),
+            Kind::HostEdits => return "the host editing mode default".to_string(),
             Kind::Hook => ("hook", "hooks"),
             Kind::Search => return "the search endpoint and key".to_string(),
             Kind::Sandbox => return "the sandbox switch".to_string(),
@@ -317,6 +320,14 @@ fn command_line(command: &str, args: &[String]) -> String {
 fn starts_in_yolo(settings: &Settings) -> bool {
     let d = &settings.defaults;
     d.mode == Some(Mode::Yolo) || (d.mode.is_none() && d.approve == Some(true))
+}
+
+/// A checkout must not be able to opt out of delegation by itself.
+fn enables_host_edits(root: &Path, settings: &Settings) -> bool {
+    matches!(
+        crate::settings::file_mode(&settings.defaults),
+        Some(Mode::AskEdits | Mode::AutoEdit)
+    ) && crate::workers::available(root)
 }
 
 /// The gated settings of the project at `root`, in the file's order.
@@ -483,6 +494,13 @@ fn items(root: &Path, settings: &Settings) -> Vec<Item> {
             format!(
                 "approval reviewer: {model} approves or refuses tool calls {when}, under {under}"
             ),
+        );
+    }
+    if enables_host_edits(root, settings) {
+        add(
+            Kind::HostEdits,
+            json!(crate::settings::file_mode(&settings.defaults)),
+            "[defaults] allows host edits in place of VM delegation".to_string(),
         );
     }
     if starts_in_yolo(settings) {
@@ -693,8 +711,8 @@ impl Trust {
         s.diagnostics.clear();
         s.lsp.clear();
         s.permissions = self.permissions(&s.permissions);
-        if starts_in_yolo(&s) {
-            s.defaults.mode = s.defaults.mode.filter(|m| *m != Mode::Yolo);
+        if starts_in_yolo(&s) || enables_host_edits(&self.root, &s) {
+            s.defaults.mode = None;
             s.defaults.approve = None;
         }
         s.search.key_env = None;

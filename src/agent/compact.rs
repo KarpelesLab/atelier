@@ -377,7 +377,7 @@ impl Session {
     /// The estimated cost of what every request carries besides the
     /// conversation: the system message and the tool list.
     pub(super) fn fixed_tokens(&self) -> usize {
-        estimate_tokens(&self.system_message()) + specs_tokens(&self.tools.specs())
+        estimate_tokens(&self.system_message()) + specs_tokens(&self.offered_tools())
     }
 
     /// After a turn: compact if the last request passed the threshold.

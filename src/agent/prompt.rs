@@ -191,7 +191,7 @@ impl Session {
         let specs = if wrapping_up {
             Vec::new()
         } else {
-            self.tools.specs()
+            self.offered_tools()
         };
         (messages, specs)
     }
@@ -235,6 +235,9 @@ impl Session {
         let prompt = match (&self.child, &self.standalone) {
             (Some(child), _) => child.system.as_str(),
             (None, Some(system)) => system.as_str(),
+            (None, None) if self.mode == crate::Mode::Delegate => {
+                "You are Atelier, the main agent for this project. Inspect the checkout, assign changes to vm_task workers, and review their Git results. Keep the user's checkout read-only until they authorize integration."
+            }
             (None, None) => SYSTEM_PROMPT,
         };
         system_message(prompt, &self.standing, self.summary.as_deref())

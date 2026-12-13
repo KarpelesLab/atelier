@@ -455,8 +455,8 @@ fn open(
         agent::Session::with_user(cfg, root, tools, context, settings, user_settings, trust);
     if child.is_none() {
         own::watch_agents(session.agents_counter());
-    }
-    if let Some(mode) = mode {
+        session.start_project_tools(mode);
+    } else if let Some(mode) = mode {
         session.set_mode(mode);
     }
     if let Some(c) = coordinator {

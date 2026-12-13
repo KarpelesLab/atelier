@@ -195,6 +195,15 @@ pub trait Tool: Send + Sync {
     /// model as the tool result; return `Err` for a failure the model should
     /// see (it is rendered as an error result, not a crash).
     fn call(&self, ctx: &mut ToolCtx, args: Value) -> Result<String>;
+    /// Long-running tools may poll for cancellation on the UI thread.
+    fn call_interruptible(
+        &self,
+        ctx: &mut ToolCtx,
+        args: Value,
+        _stop: &mut dyn FnMut() -> bool,
+    ) -> Result<ToolOutput> {
+        self.call_output(ctx, args)
+    }
     /// [`call`](Tool::call), for tools that can also return images. The
     /// agent uses this; the default wraps `call`'s text.
     fn call_output(&self, ctx: &mut ToolCtx, args: Value) -> Result<ToolOutput> {

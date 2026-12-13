@@ -1399,7 +1399,7 @@ headers = { "X-Token" = "sk-secret-table" }
     assert_eq!(mode["type"], "string");
     assert_eq!(
         mode["values"],
-        json!(["plan", "ask-edits", "auto-edit", "yolo"])
+        json!(["plan", "delegate", "ask-edits", "auto-edit", "yolo"])
     );
     assert_eq!(mode["settable"], false);
     assert_eq!(limit["type"], "integer");

@@ -815,7 +815,7 @@ fn a_session_opens_in_the_directory_the_client_names() {
         .iter()
         .filter_map(|m| m["id"].as_str())
         .collect();
-    assert_eq!(ids, ["plan", "ask-edits", "auto-edit", "yolo"]);
+    assert_eq!(ids, ["plan", "delegate", "ask-edits", "auto-edit", "yolo"]);
 
     let commands = client.update("available_commands_update");
     let commands = commands["availableCommands"].as_array().unwrap();
@@ -1292,7 +1292,7 @@ fn slash_commands_run_and_their_output_is_the_answer() {
         "{listing}"
     );
     assert!(listing.contains("\n* ask-edits "), "{listing}");
-    assert_eq!(listing.trim_end().lines().count(), 6, "{listing}");
+    assert_eq!(listing.trim_end().lines().count(), 7, "{listing}");
 
     let prompt = client.prompt("/nonsense");
     assert_eq!(client.stopped(&prompt), "end_turn");

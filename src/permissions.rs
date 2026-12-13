@@ -142,6 +142,8 @@ pub const DENIED: &str = "error: the user denied permission to run this tool.";
 pub enum Mode {
     /// Read-only: calls that can modify something are refused.
     Plan,
+    /// Inspect the checkout and delegate edits to standalone Azusa workers.
+    Delegate,
     /// Modifying tools ask, even those confined to the project.
     AskEdits,
     /// Tools confined to the project run; the rest ask.
@@ -153,7 +155,13 @@ pub enum Mode {
 
 impl Mode {
     /// Every mode, from the most careful to the least.
-    pub const ALL: [Mode; 4] = [Mode::Plan, Mode::AskEdits, Mode::AutoEdit, Mode::Yolo];
+    pub const ALL: [Mode; 5] = [
+        Mode::Plan,
+        Mode::Delegate,
+        Mode::AskEdits,
+        Mode::AutoEdit,
+        Mode::Yolo,
+    ];
 
     /// Where it stands in [`ALL`](Self::ALL): the lower, the more careful.
     pub fn strictness(self) -> usize {
@@ -164,6 +172,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Plan => "plan",
+            Mode::Delegate => "delegate",
             Mode::AskEdits => "ask-edits",
             Mode::AutoEdit => "auto-edit",
             Mode::Yolo => "yolo",
@@ -174,6 +183,7 @@ impl Mode {
     pub fn summary(self) -> &'static str {
         match self {
             Mode::Plan => "read-only: the agent investigates and proposes; changes are refused",
+            Mode::Delegate => "inspect here, run tests and delegate changes to nixvm workers",
             Mode::AskEdits => "asks before every file change, command and network access",
             Mode::AutoEdit => "file changes inside the project run; commands and the network ask",
             Mode::Yolo => "nothing asks (deny rules still refuse)",
@@ -186,7 +196,9 @@ impl Mode {
         Self::ALL
             .into_iter()
             .find(|m| m.name() == name.trim())
-            .ok_or_else(|| format!("unknown mode '{name}' (plan, ask-edits, auto-edit, yolo)"))
+            .ok_or_else(|| {
+                format!("unknown mode '{name}' (plan, delegate, ask-edits, auto-edit, yolo)")
+            })
     }
 
     /// `ATELIER_MODE`, if set. `Err` when it names no mode.
@@ -209,6 +221,19 @@ impl Mode {
         Self::resolve(approve.as_deref(), defaults)
     }
 
+    /// Use VM delegation as the Git project default, after user choices.
+    pub(crate) fn for_project(defaults: &Defaults, root: &Path) -> Self {
+        let mode = Self::configured(defaults);
+        if mode == Self::AutoEdit
+            && crate::settings::file_mode(defaults).is_none()
+            && crate::workers::available(root)
+        {
+            Self::Delegate
+        } else {
+            mode
+        }
+    }
+
     /// [`configured`](Self::configured), given the value of `ATELIER_APPROVE`.
     fn resolve(approve: Option<&str>, defaults: &Defaults) -> Self {
         match approve {
@@ -228,6 +253,9 @@ impl Mode {
     /// (`was_told`), since the earlier statement may still be in front of it.
     pub fn note(self, was_told: bool) -> Option<String> {
         match self {
+            Mode::Delegate => Some(
+                "DELEGATE MODE. Keep the host checkout read-only. Inspect with read, grep, glob, symbols, vm_git status and issues. Use vm_test for commands and tests on a disposable offline copy of committed HEAD. Use vm_task for every coding task. Give the worker a complete prompt. Review its id with vm_git diff and log, pass it as from for further work or tests, and use vm_git rebase if HEAD advanced. Merge only after review and authorization. Host bash, file edits and ordinary task calls are unavailable.".into()
+            ),
             Mode::Plan => Some(
                 "PLAN MODE (read-only) is on. Tools that can change anything — write, edit, \
                  multiedit, apply_patch, notebook_edit, node, bash (but for commands the user's \
@@ -1056,6 +1084,12 @@ pub fn judge(
     let verdict = policy.decide(req.tool, args, root);
     let ruling = match verdict.decision {
         Decision::Deny => Ruling::Denied,
+        _ if mode == Mode::Delegate
+            && (req.tool == "task"
+                || (req.mutates && !matches!(req.tool, "vm_task" | "vm_test" | "vm_git"))) =>
+        {
+            Ruling::Planning
+        }
         _ if mode == Mode::Plan && req.mutates && !plan_exempt(policy, req.tool, args, root) => {
             Ruling::Planning
         }
@@ -1087,7 +1121,12 @@ fn plan_exempt(policy: &Policy, tool: &str, args: &Value, root: &Path) -> bool {
 }
 
 /// The tool result for a call plan mode refuses: what to do instead.
-fn plan_refusal(tool: &str) -> String {
+fn plan_refusal(mode: Mode, tool: &str) -> String {
+    if mode == Mode::Delegate {
+        return format!(
+            "error: delegate mode: {tool} is unavailable. Use vm_test for commands and vm_task for changes. Review results with vm_git."
+        );
+    }
     let mut msg = format!(
         "error: plan mode: {tool} is not available — investigate with the read-only tools, \
          then present a plan; the user will switch modes to let you carry it out."
@@ -1158,7 +1197,7 @@ pub(crate) fn approve_with(
     match ruling {
         Ruling::Run => return Ok(()),
         Ruling::Denied => return Err(deny_refusal(&verdict, root)),
-        Ruling::Planning => return Err(plan_refusal(req.tool)),
+        Ruling::Planning => return Err(plan_refusal(mode, req.tool)),
         // A `pre_tool` hook's approval answers the prompt — nothing more.
         Ruling::Ask if req.hook_allowed => return Ok(()),
         Ruling::Ask => {}
@@ -1316,7 +1355,7 @@ pub fn approve_unattended(
     match ruling {
         Ruling::Run => Ok(()),
         Ruling::Denied => Err(deny_refusal(&verdict, root)),
-        Ruling::Planning => Err(plan_refusal(req.tool)),
+        Ruling::Planning => Err(plan_refusal(mode, req.tool)),
         Ruling::Ask if req.hook_allowed => Ok(()),
         Ruling::Ask => policy
             .reviewer()
@@ -1446,11 +1485,20 @@ pub fn run_command(args: &[String]) -> Result<()> {
         Some(mode) => mode,
         None => Mode::from_env()
             .map_err(anyhow::Error::msg)?
-            .unwrap_or_else(|| Mode::configured(&settings.defaults)),
+            .unwrap_or_else(|| {
+                Mode::for_project(
+                    &Settings::layered(&Settings::load_user().unwrap_or_default(), &settings)
+                        .defaults,
+                    &root,
+                )
+            }),
     };
     // The built-in tools know their defaults; anything else (an MCP tool)
     // asks, and counts as able to modify.
-    let registry = tools::builtin_registry();
+    let mut registry = tools::builtin_registry();
+    if mode == Mode::Delegate {
+        crate::workers::register(&mut registry, &crate::config::Backend::OpenAi);
+    }
     let known = registry.get(&tool);
     let arguments = call_args.to_string();
     let req = Request {
@@ -1500,6 +1548,7 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
                 Mode::Plan if tool == "bash" =>
                     "read-only: `bash` runs only what an allow rule with a pattern covers",
                 Mode::Plan => "read-only: this call can modify something",
+                Mode::Delegate => "host changes must be delegated to vm_task",
                 Mode::AskEdits => "a modifying tool asks first",
                 Mode::AutoEdit | Mode::Yolo => "every prompt is answered yes",
             }
@@ -2797,7 +2846,10 @@ mod tests {
         assert_eq!(Mode::default(), Mode::AutoEdit);
         for bad in ["", "pln", "Plan", "default", "auto", "auto_edit"] {
             let err = Mode::parse(bad).unwrap_err();
-            assert!(err.contains("plan, ask-edits, auto-edit, yolo"), "{err}");
+            assert!(
+                err.contains("plan, delegate, ask-edits, auto-edit, yolo"),
+                "{err}"
+            );
         }
     }
 
@@ -2875,12 +2927,12 @@ mod tests {
     fn every_mode_and_tool_class_without_rules() {
         use Ruling::{Ask, Planning, Run};
         let none = policy(&[], &[], &[]);
-        // Rows follow CLASSES; columns are plan, ask-edits, auto-edit, yolo.
+        // Rows follow CLASSES; columns are plan, delegate, ask-edits, auto-edit, yolo.
         let expected = [
-            [Run, Run, Run, Run],
-            [Ask, Ask, Ask, Run],
-            [Planning, Ask, Run, Run],
-            [Planning, Ask, Ask, Run],
+            [Run, Run, Run, Run, Run],
+            [Ask, Ask, Ask, Ask, Run],
+            [Planning, Planning, Ask, Run, Run],
+            [Planning, Planning, Ask, Ask, Run],
         ];
         for ((class, needs, mutates), row) in CLASSES.into_iter().zip(expected) {
             for (mode, want) in Mode::ALL.into_iter().zip(row) {
@@ -2907,7 +2959,7 @@ mod tests {
                 // Plan mode refuses what can modify whatever the rules allow
                 // or ask; otherwise an ask rule prompts (but in yolo) and an
                 // allow rule runs.
-                let planning = mode == Mode::Plan && mutates;
+                let planning = matches!(mode, Mode::Plan | Mode::Delegate) && mutates;
                 let want_ask = match mode {
                     _ if planning => Planning,
                     Mode::Yolo => Run,

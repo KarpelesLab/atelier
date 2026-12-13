@@ -156,7 +156,7 @@ impl Session {
         let mut lines = report(
             &self.standing,
             self.summary.as_deref(),
-            &self.tools.specs(),
+            &self.offered_tools(),
             &self.history,
             self.compact_threshold() as usize,
             self.usage_ctx,

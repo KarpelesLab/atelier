@@ -352,7 +352,7 @@ const HELP: &[(&str, &str)] = &[
         "list the permission rules in force, by source",
     ),
     (
-        "/mode [plan|ask-edits|auto-edit|yolo]",
+        "/mode [plan|delegate|ask-edits|auto-edit|yolo]",
         "show or switch how much runs without asking",
     ),
     (
@@ -1048,6 +1048,9 @@ pub struct Session {
     /// How much runs without asking (see [`crate::permissions`]); `yolo` is
     /// `ATELIER_APPROVE=all`.
     mode: Mode,
+    /// Only app-owned sessions alter their tool sets on mode changes.
+    /// Library and MCP callers supply a potentially restricted registry.
+    project_tools: bool,
     /// Prompt+completion tokens of the most recent request (the live context
     /// size), and the cumulative completion tokens generated this session.
     usage_ctx: u32,
@@ -1227,6 +1230,7 @@ impl Session {
             settings,
             user,
             mode,
+            project_tools: false,
             usage_ctx: 0,
             usage_out: 0,
             steps: 0,
@@ -1474,8 +1478,26 @@ impl Session {
     pub fn mode(&self) -> Mode {
         self.mode
     }
+    pub(crate) fn start_project_tools(&mut self, mode: Option<Mode>) {
+        self.project_tools = true;
+        let mode = mode.unwrap_or_else(|| Mode::for_project(&self.layered().defaults, &self.root));
+        self.set_mode(mode);
+    }
+
     /// Switch the permission mode for this session (`--mode`, `/mode`).
     pub fn set_mode(&mut self, mode: Mode) {
+        if self.project_tools && self.tools.get("vm_task").is_some() != (mode == Mode::Delegate) {
+            if mode == Mode::Delegate {
+                crate::workers::register(&mut self.tools, &self.cfg.backend);
+            } else {
+                self.tools = self
+                    .tools
+                    .filtered(|name| !matches!(name, "vm_task" | "vm_test" | "vm_git" | "issues"));
+            }
+            // Both CLI bridges advertise a fixed set of tools at launch.
+            self.codex = None;
+            self.claude_restart = true;
+        }
         self.mode = mode;
     }
     /// The compaction threshold in force: what was set, else what follows
@@ -1494,9 +1516,9 @@ impl Session {
         // Auto-approve is the `yolo` mode; switching it off leaves any other
         // mode as it is.
         if on {
-            self.mode = Mode::Yolo;
+            self.set_mode(Mode::Yolo);
         } else if self.mode == Mode::Yolo {
-            self.mode = Mode::AutoEdit;
+            self.set_mode(Mode::AutoEdit);
         }
         self.settings.defaults.approve = Some(on);
     }
@@ -1716,9 +1738,23 @@ impl Session {
         Ok(model)
     }
 
+    /// Avoid suggesting host edits or ordinary subagents in delegate mode.
+    /// Permission checks also cover direct calls and stale tool lists.
+    fn offered_tools(&self) -> Vec<crate::provider::ToolSpec> {
+        if self.mode != Mode::Delegate {
+            return self.tools.specs();
+        }
+        self.tools
+            .all()
+            .filter(|tool| !self.tools.is_hidden(tool.name()))
+            .filter(|tool| crate::workers::offered(*tool))
+            .map(|tool| tool.spec())
+            .collect()
+    }
+
     /// Names of the tools advertised to the model, sorted.
     pub fn tool_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tools.specs().into_iter().map(|s| s.name).collect();
+        let mut names: Vec<String> = self.offered_tools().into_iter().map(|s| s.name).collect();
         names.sort();
         names
     }
@@ -2558,7 +2594,7 @@ impl Session {
         let mut bridge = match self.codex.take() {
             Some(bridge) => bridge,
             None => {
-                let mut bridge = codex::Bridge::spawn(bin, &self.root, self.tools.specs())?;
+                let mut bridge = codex::Bridge::spawn(bin, &self.root, self.offered_tools())?;
                 let (id, serving) = bridge.open(
                     &self.root,
                     self.codex_thread.as_deref(),
@@ -2694,7 +2730,7 @@ impl Session {
                 // claude launches the MCP servers it is handed: the user's,
                 // and a trusted project's.
                 &self.layered(),
-                self.tools.specs(),
+                self.offered_tools(),
             )?);
             self.claude_restart = false;
         }
@@ -2762,7 +2798,7 @@ impl Session {
         let was_told = self.last_ctx.contains_key(MODE_NOTE);
         if let Some(note) = self.mode.note(was_told) {
             let item = ContextItem::new(MODE_NOTE, note, u8::MAX);
-            items.push(if self.mode == Mode::Plan {
+            items.push(if matches!(self.mode, Mode::Plan | Mode::Delegate) {
                 item.standing()
             } else {
                 item
@@ -3143,7 +3179,7 @@ impl ToolRunner<'_> {
                 .call_on(&mut ctx, args, Some(&mut console))
                 .map(ToolOutput::text)
         } else {
-            tool.call_output(&mut ctx, args)
+            tool.call_interruptible(&mut ctx, args, &mut || ui.interrupted())
         };
         // Whatever the call wrote, it wrote — also when it failed after
         // (a patch that could not write its second file).
@@ -4109,8 +4145,8 @@ mod tests {
             dispatch(&mut session, "/mode", &mut ui),
             Dispatch::Handled
         ));
-        assert_eq!(ui.infos.len(), 4, "{:?}", ui.infos);
-        assert!(ui.infos[2].starts_with("* auto-edit"), "{:?}", ui.infos);
+        assert_eq!(ui.infos.len(), Mode::ALL.len(), "{:?}", ui.infos);
+        assert!(ui.infos[3].starts_with("* auto-edit"), "{:?}", ui.infos);
         assert!(ui.infos[0].starts_with("  plan"), "{:?}", ui.infos);
 
         dispatch(&mut session, "/mode plan", &mut ui);

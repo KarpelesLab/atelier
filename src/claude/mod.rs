@@ -294,6 +294,12 @@ impl Bridge {
     ) -> Result<Self> {
         let (tx, incoming) = mpsc::channel();
         let mut cmd = Command::new(launch.bin);
+        // In delegate mode all host tool calls must pass Atelier's gate,
+        // including calls Claude might otherwise approve internally.
+        let delegate = tools.iter().any(|t| t.name == "vm_task");
+        if delegate {
+            cmd.args(["--tools", "", "--strict-mcp-config"]);
+        }
         cmd.args([
             "-p",
             "--input-format",
@@ -314,7 +320,7 @@ impl Bridge {
         if let Some(n) = launch.max_turns {
             cmd.args(["--max-turns", &n.to_string()]);
         }
-        let mut mcp = mcp_config(settings);
+        let mut mcp = if delegate { None } else { mcp_config(settings) };
         // atelier's own tools, unless a configured server already took the
         // name. claude may run them without asking: atelier applies its own
         // policy (confined file tools run, `bash` and the like ask).
@@ -335,7 +341,7 @@ impl Bridge {
         #[cfg(not(unixlike))]
         let (host, _) = (None::<()>, tools);
         // Only take claude's tools away when atelier's are there instead.
-        let replacing = host.is_some() && !launch.keep_builtins;
+        let replacing = host.is_some() && !launch.keep_builtins && !delegate;
         if replacing {
             cmd.arg("--disallowedTools").args(REPLACED_BUILTINS);
         }

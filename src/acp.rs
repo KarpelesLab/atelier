@@ -587,7 +587,7 @@ const COMMANDS: &[(&str, &str, Option<&str>)] = &[
     (
         "mode",
         "Show or switch how much runs without asking",
-        Some("plan | ask-edits | auto-edit | yolo (optional)"),
+        Some("plan | delegate | ask-edits | auto-edit | yolo (optional)"),
     ),
     (
         "goal",
@@ -630,6 +630,7 @@ const COMMANDS: &[(&str, &str, Option<&str>)] = &[
 fn modes(current: Mode) -> Value {
     let title = |mode: Mode| match mode {
         Mode::Plan => "Plan",
+        Mode::Delegate => "Delegate edits to nixvm",
         Mode::AskEdits => "Ask before edits",
         Mode::AutoEdit => "Auto-edit",
         Mode::Yolo => "Yolo",
