@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/KarpelesLab/atelier/compare/v0.1.3...v0.1.4) - 2026-12-13
+
+### Other
+
+- Keep usage and discard truncated or over-budget tool calls
+- Interrupt Claude and Azusa generation at the live usage threshold
+- Enforce Codex step limits and interrupt active turns on budget exhaustion
+- Observe shell, provider CLI and worker merge edits for scoped file rewind
+- Document native plugin components, precedence and code activation
+- Cap priced streams and stop running model workers at the session limit
+- Support native plugin commands, agents and explicitly enabled hooks and MCP servers
+- Keep Claude fixture JSON intact on Ubuntu and await persistence before takeover
+- Isolate CLI and worker fixtures across simultaneous tests
+- Publish status changes made during the coordinator handshake
+- Protect saved context and reject incomplete file restores
+- Restrict Manager attachments to requests for program-owned sessions
+- Document saved conversations, checkpoint scope and Manager request handling
+- Route opt-in print, serve and ACP decisions through Manager with deadlines and cancellation
+- Browse and fork saved conversations from Atelier Manager
+- Flag partial CLI dollar estimates in usage summaries and stats
+- Reset Codex effort to project defaults and cover CLI effort controls
+- Preserve REPL tool approval prompts for MCP and scripted clients
+- Exercise CLI session forks and deferred chat rewinds through both adapters
+- Apply the shared spending limit to ChatGPT Responses requests and approval reviews
+- Exercise detached Manager replies through installed Codex and Claude CLIs
+- Save project conversations, fork and rewind checkpoints, and connect CLI controls
+- Share session budgets with Azusa workers and log their CLI usage
+- Document CLI review permissions, reasoning levels and model metadata
+- Share line REPL sessions with Manager while preserving piped input
+- Configure CLI reasoning effort and prepare isolated read-only review sessions
+- Account for distinct CLI token reports, prices and session budgets
+- Install and update native skill plugins from local marketplace catalogs
+- Wire plugin administration into the Atelier CLI
+- Manage Codex and Claude plugin marketplaces through Atelier
+
 ## [0.1.3](https://github.com/KarpelesLab/atelier/compare/v0.1.2...v0.1.3) - 2026-12-13
 
 ### Added
