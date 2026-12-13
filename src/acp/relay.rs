@@ -78,15 +78,27 @@ struct Child {
 
 impl Child {
     fn send(&self, message: &Value) -> bool {
+        self.forward(message, &None)
+    }
+
+    // Register a request while holding the same lock as close(). A
+    // request that never made it onto the pipe isn't an in-flight turn.
+    fn forward(&self, message: &Value, id: &Id) -> bool {
         let mut stdin = lock(&self.stdin);
         let Some(pipe) = stdin.as_mut() else {
             return false;
         };
+        if let Some(id) = id {
+            lock(&self.pending).insert(id.to_string());
+        }
         let sent = pipe
             .write_all(format!("{message}\n").as_bytes())
             .and_then(|()| pipe.flush());
         if sent.is_err() {
             *stdin = None;
+            if let Some(id) = id {
+                lock(&self.pending).remove(&id.to_string());
+            }
         }
         sent.is_ok()
     }
@@ -172,7 +184,7 @@ impl Relay {
 
     /// A request or notification of the client's for a child's session:
     /// passed to it. `false` when it names no child's session.
-    pub(super) fn route(&self, wire: &Wire, method: &str, id: &Id, params: &Value) -> bool {
+    pub(super) fn route(&self, method: &str, id: &Id, params: &Value) -> bool {
         let message = match id {
             Some(id) => json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
             None => json!({ "jsonrpc": "2.0", "method": method, "params": params }),
@@ -194,17 +206,9 @@ impl Relay {
         let Some(child) = child else {
             return false;
         };
-        if let Some(id) = id {
-            lock(&child.pending).insert(id.to_string());
-        }
-        if !child.send(&message) {
-            let why = "the atelier that had this session has ended";
-            if let Some(key) = id.as_ref().map(Value::to_string) {
-                lock(&child.pending).remove(&key);
-            }
-            wire.fail(id, Failure::new(rpc::code::INTERNAL_ERROR, why));
-        }
-        true
+        // The reader may not have removed an exited child yet. Let the
+        // usual session lookup return NOT_FOUND for a closed pipe.
+        child.forward(&message, id)
     }
 
     /// The client's answer to a request a child made: back to that child,

@@ -271,7 +271,7 @@ impl Shared {
     fn read_requests(&self, jobs: &Sender<Job>) {
         let on_request = |method: &str, id: &Id, params: &Value| {
             // Another session's, in an atelier of its own: passed on.
-            if self.relay.route(&self.wire, method, id, params) {
+            if self.relay.route(method, id, params) {
                 return;
             }
             match self.accept(method, id, params) {
