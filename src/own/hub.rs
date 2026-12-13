@@ -1,6 +1,7 @@
 //! The owner's socket: what a session's owner answers to the atelier that
-//! was started next to it, and — for an owner that is the terminal
-//! interface — the session itself, shared with the remotes attached to it.
+//! was started next to it, and the session it shares with attached remotes.
+//! Programs can opt into [`Hub::enable_requests`] to share questions,
+//! approvals, status and history while retaining control of their input.
 //!
 //! JSON-RPC 2.0, one message per line, as everywhere else in atelier (see
 //! [`crate::rpc`], `docs/protocol.md`). Two methods are every owner's:
@@ -66,8 +67,7 @@
 //! stopped and the process ends there. The remotes are told at once
 //! (`session/closed`) and let go.
 
-// The front's side is the terminal interface's: a build without it has
-// nobody to call it, and its owners take no remote.
+// Only the terminal interface offers full control of a shared session.
 #![cfg_attr(not(tui), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -295,6 +295,16 @@ pub(super) struct Hub {
     state: Mutex<State>,
 }
 
+/// A program can share pending questions and approvals while keeping
+/// exclusive control of its session. Each attachment inherits this limit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Sharing {
+    #[default]
+    Closed,
+    Requests,
+    Full,
+}
+
 #[derive(Default)]
 struct State {
     /// A turn is in progress (as the session itself says, whoever drives).
@@ -306,8 +316,7 @@ struct State {
     on_yield: Vec<Arc<Hook>>,
     on_forced_exit: Vec<Arc<Hook>>,
 
-    /// The interface takes remotes ([`Hub::serve_remotes`]).
-    front: bool,
+    sharing: Sharing,
     closing: bool,
     remotes: BTreeMap<u64, Arc<Remote>>,
     /// Remotes attached so far; the last one's number.
@@ -332,6 +341,10 @@ struct State {
 }
 
 impl State {
+    fn busy(&self) -> bool {
+        self.running.is_some() || (self.sharing == Sharing::Requests && self.turn)
+    }
+
     /// The remotes a message goes to.
     fn targets(&self, terminal: bool) -> Vec<Arc<Remote>> {
         let wanted = |r: &&Arc<Remote>| !terminal || r.terminal.load(Ordering::Relaxed);
@@ -451,7 +464,7 @@ impl Hub {
             terminal: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         });
-        let mut attached = false;
+        let mut attached = Sharing::Closed;
         let null = Some(Value::Null);
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
@@ -466,7 +479,9 @@ impl Hub {
             let Some(method) = message["method"].as_str() else {
                 // An answer to something asked of the remotes, or nothing.
                 if message.get("result").is_some() || message.get("error").is_some() {
-                    self.answered(&remote, &message);
+                    if attached != Sharing::Closed {
+                        self.answered(&remote, &message);
+                    }
                 } else {
                     let why = "neither a request nor an answer";
                     remote.fail(
@@ -487,7 +502,7 @@ impl Hub {
                 Err(failure) => remote.fail(&id, failure),
             }
         }
-        if attached {
+        if attached != Sharing::Closed {
             self.detach(&remote);
         }
         remote.close();
@@ -497,13 +512,23 @@ impl Hub {
     fn accept(
         self: &Arc<Self>,
         remote: &Arc<Remote>,
-        attached: &mut bool,
+        attached: &mut Sharing,
         method: &str,
         id: &Id,
         params: &Value,
     ) -> Result<Accepted, Failure> {
         if !(params.is_null() || params.is_object()) {
             return Err(Failure::params("\"params\" must be an object"));
+        }
+        // Apply the allowlist before even the owner control methods. An
+        // explicit takeover uses its own, unattached connection.
+        if *attached == Sharing::Requests
+            && !matches!(method, "session/status" | "session/history" | "shutdown")
+        {
+            return Err(Failure::new(
+                rpc::code::METHOD_NOT_FOUND,
+                "requests only: this session accepts replies, status, history and shutdown",
+            ));
         }
         // Every owner's, attached or not.
         match method {
@@ -514,7 +539,7 @@ impl Hub {
                 }
                 let status = self.status();
                 let mut state = lock(&self.state);
-                if !state.front
+                if state.sharing != Sharing::Full
                     || state.turn
                     || state.running.is_some()
                     || !state.pending.is_empty()
@@ -531,7 +556,7 @@ impl Hub {
                     ));
                 }
                 // Stop taking new work while the idle loop exits normally.
-                state.front = false;
+                state.sharing = Sharing::Closed;
                 state.closing = true;
                 return Ok(Accepted::Bye(json!({})));
             }
@@ -544,7 +569,7 @@ impl Hub {
             "initialize" => return self.attach(remote, attached, id, params),
             _ => {}
         }
-        if !*attached {
+        if *attached == Sharing::Closed {
             return Err(Failure::new(code::NOT_INITIALIZED, "initialize first"));
         }
         let mut state = lock(&self.state);
@@ -626,7 +651,7 @@ impl Hub {
                     Some(Running::Turn(turn)) => Value::from(turn),
                     _ => Value::Null,
                 };
-                status["busy"] = Value::Bool(state.running.is_some());
+                status["busy"] = Value::Bool(state.busy());
                 status["queued"] = Value::from(state.queued);
                 status["remotes"] = Value::from(state.remotes.len());
                 Ok(Accepted::Reply(status))
@@ -693,11 +718,11 @@ impl Hub {
     fn attach(
         &self,
         remote: &Arc<Remote>,
-        attached: &mut bool,
+        attached: &mut Sharing,
         id: &Id,
         params: &Value,
     ) -> Result<Accepted, Failure> {
-        if *attached {
+        if *attached != Sharing::Closed {
             let why = "initialize was already called";
             return Err(Failure::new(code::ALREADY_INITIALIZED, why));
         }
@@ -710,7 +735,7 @@ impl Hub {
             _ => return Err(Failure::params("\"terminal\" must be true or false")),
         };
         let mut state = lock(&self.state);
-        if !state.front {
+        if state.sharing == Sharing::Closed {
             return Err(Failure::new(
                 code::NO_REMOTE,
                 format!(
@@ -724,6 +749,8 @@ impl Hub {
             let why = "the session is being taken over";
             return Err(Failure::new(code::NO_REMOTE, why));
         }
+        let full = state.sharing == Sharing::Full;
+        let terminal = terminal && full;
         remote.terminal.store(terminal, Ordering::Relaxed);
         state.attached += 1;
         remote.number.store(state.attached, Ordering::Relaxed);
@@ -738,27 +765,28 @@ impl Hub {
                 "atelier": { "version": env!("CARGO_PKG_VERSION") },
                 "session": state.snapshot.describe,
                 "capabilities": {
-                    "steer": true,
-                    "interrupt": true,
+                    "steer": full,
+                    "interrupt": full,
                     "approvals": true,
                     "questions": true,
-                    "images": true,
-                    "commands": true,
+                    "images": full,
+                    "commands": full,
                     "history": true,
-                    "file_changes": true,
-                    "command_input": crate::tools::terminal::supported(),
-                    "queries": serve::query::METHODS,
+                    "file_changes": full,
+                    "command_input": full && crate::tools::terminal::supported(),
+                    "queries": if full { &serve::query::METHODS[..] } else { &[] },
                     "approval_timeout": Value::Null,
                     "shared": true,
                 },
                 "shared": {
                     "remote": remote.id(),
+                    "request_only": !full,
                     "owner": {
                         "pid": self.record.pid,
                         "kind": self.record.kind.name(),
                         "tty": self.record.tty,
                     },
-                    "busy": state.running.is_some(),
+                    "busy": state.busy(),
                     "turn": turn,
                     "remotes": state.remotes.len() + 1,
                 },
@@ -784,6 +812,11 @@ impl Hub {
             remote.send(&pending.line);
         }
         state.remotes.insert(remote.id(), Arc::clone(remote));
+        *attached = state.sharing;
+        // Program owners never drain the terminal's inbox.
+        if !full {
+            return Ok(Accepted::Later);
+        }
         let name = match params["client"]["name"].as_str() {
             Some(name) => format!(
                 "{name} {}",
@@ -795,14 +828,13 @@ impl Hub {
             remote: remote.id(),
             name,
         });
-        *attached = true;
         Ok(Accepted::Later)
     }
 
     /// A remote went away: whatever it held is let go.
     fn detach(&self, remote: &Remote) {
         let mut state = lock(&self.state);
-        if state.remotes.remove(&remote.id()).is_none() {
+        if state.remotes.remove(&remote.id()).is_none() || state.sharing != Sharing::Full {
             return;
         }
         if let Some(keys) = state.command.as_mut()
@@ -855,7 +887,8 @@ impl Hub {
             "jobs": jobs.iter().filter(|j| j.running).count(),
             "agents": state.agents.as_ref().map_or(0, |count| count()),
             "client": state.client,
-            "remote": state.front,
+            "remote": state.sharing != Sharing::Closed,
+            "request_only": state.sharing == Sharing::Requests,
             "remotes": state.remotes.len(),
         })
     }
@@ -964,7 +997,28 @@ impl Hub {
     /// The interface takes remotes from now on: it will look at the
     /// [inbox](Self::inbox) and report through [`event`](Self::event).
     pub(super) fn serve_remotes(&self) {
-        lock(&self.state).front = true;
+        lock(&self.state).sharing = Sharing::Full;
+    }
+
+    pub(super) fn enable_requests(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                self.record.kind,
+                super::Kind::Print | super::Kind::Serve | super::Kind::Acp
+            ),
+            "--manager-requests needs a print, serve or ACP session"
+        );
+        anyhow::ensure!(
+            self.socket.is_some(),
+            "--manager-requests needs the session socket"
+        );
+        let mut state = lock(&self.state);
+        anyhow::ensure!(
+            !state.closing && state.yielding.is_none() && state.sharing != Sharing::Full,
+            "this session cannot enable --manager-requests"
+        );
+        state.sharing = Sharing::Requests;
+        Ok(())
     }
 
     pub(super) fn closing(&self) -> bool {
@@ -1420,5 +1474,82 @@ mod tests {
         hub.settle(asked.id, None, json!({"decision": "deny"}));
         assert_eq!(origin(Some(2)), "remote-2");
         assert_eq!(origin(None), "terminal");
+    }
+
+    #[test]
+    fn requests_only_replays_pending_without_giving_the_remote_control() {
+        fn read(client: &mut BufReader<UnixStream>) -> Value {
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        fn call(client: &mut BufReader<UnixStream>, method: &str) -> Value {
+            let request = json!({"id":42,"method":method,"params":{"terminal":true}});
+            writeln!(client.get_mut(), "{request}").unwrap();
+            read(client)
+        }
+
+        let mut hub = hub();
+        let owner = Arc::get_mut(&mut hub).unwrap();
+        owner.record.kind = super::super::Kind::Serve;
+        assert!(owner.enable_requests().is_err());
+        // Feed each connection directly with a socket pair.
+        owner.socket = Some(PathBuf::from("test-socket"));
+        assert_eq!(owner.status()["remote"], false);
+        owner.enable_requests().unwrap();
+        owner.set_turn(true);
+        owner.publish(Snapshot {
+            history: vec![json!({"text":"start"})],
+            stored: true,
+            ..Default::default()
+        });
+        let status = owner.status();
+        assert_eq!(status["remote"], true);
+        assert_eq!(status["request_only"], true);
+        let asked = owner.request("question/request", json!({"question":"which?"}));
+        for number in 1..=2 {
+            let (server, client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(ANSWER)).unwrap();
+            let mut client = BufReader::new(client);
+            let owner = Arc::clone(&hub);
+            let server = std::thread::spawn(move || owner.connection(server));
+            // A status probe cannot answer a request before attaching.
+            let answer = json!({"id":asked.id, "result":{"text":"chosen"}});
+            writeln!(client.get_mut(), "{answer}").unwrap();
+            let hello = call(&mut client, "initialize");
+            assert_eq!(hello["result"]["shared"]["request_only"], true);
+            let caps = &hello["result"]["capabilities"];
+            assert_eq!(caps["queries"], json!([]));
+            for key in ["steer", "interrupt", "images", "commands", "command_input"] {
+                assert_eq!(caps[key], false);
+            }
+            let pending = read(&mut client);
+            assert_eq!(pending["method"], "question/request");
+            assert_eq!(pending["id"], asked.id);
+            assert!(asked.answers.try_recv().is_err());
+            for method in [
+                "settings/get",
+                "models/list",
+                "command/input",
+                "session/yield",
+            ] {
+                let reply = call(&mut client, method);
+                assert_eq!(reply["error"]["code"], rpc::code::METHOD_NOT_FOUND);
+            }
+            let status = call(&mut client, "session/status");
+            assert_eq!(status["result"]["busy"], true);
+            let history = call(&mut client, "session/history");
+            assert_eq!(history["result"]["items"][0]["text"], "start");
+            if number == 2 {
+                writeln!(client.get_mut(), "{answer}").unwrap();
+                let (by, answer) = asked.answers.recv_timeout(ANSWER).unwrap();
+                assert_eq!(by, number);
+                assert!(matches!(answer, Answered::Result(v) if v["text"] == "chosen"));
+            }
+            assert_eq!(call(&mut client, "shutdown")["result"], json!({}));
+            server.join().unwrap();
+            assert_eq!(hub.remotes(), 0);
+            assert!(hub.inbox().is_empty());
+        }
     }
 }

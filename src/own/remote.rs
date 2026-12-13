@@ -1,7 +1,7 @@
 //! The session shared with remotes, as the interface that owns it sees it:
 //! [`hub`](super::hub)'s front side, for this process's ownership. Every
-//! function is a no-op (and asks nothing of anybody) in a process that owns
-//! no session or has no socket — an interface calls them unconditionally.
+//! function except the explicit opt-in [`enable_requests`] is a no-op in a
+//! process that owns no session.
 //!
 //! In the order an interface meets them: [`serve`] once it is up;
 //! [`publish`] whenever the session comes to rest changed; [`inbox`]
@@ -23,6 +23,13 @@ use crate::tools::terminal::{CommandEvent, CommandInput};
 
 fn hub() -> Option<&'static Arc<Hub>> {
     super::imp::owner()
+}
+
+/// Let Manager answer requests without sharing control of a program's session.
+pub fn enable_requests() -> anyhow::Result<()> {
+    hub()
+        .ok_or_else(|| anyhow::anyhow!("--manager-requests needs a session with a coordinator"))?
+        .enable_requests()
 }
 
 /// Take remotes from now on. Whether there is anything to take them on:

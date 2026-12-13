@@ -94,6 +94,10 @@ impl Panel {
             self.note = "View only · this session has its own controller".into();
             return;
         };
+        if e.request_only {
+            self.note = "Requests only · press Enter to answer questions and approvals".into();
+            return;
+        }
         if e.waiting() {
             self.note = "Press Enter to answer the pending request first".into();
             return;
@@ -310,7 +314,9 @@ impl Panel {
         }
         if let Some(entry) = self.current() {
             if rows >= 14 {
-                let access = if entry.remote {
+                let access = if entry.request_only {
+                    "requests only · Enter to open"
+                } else if entry.remote {
                     "Enter to open"
                 } else {
                     "view only"
@@ -407,14 +413,12 @@ impl Panel {
                 term::SHOW_CURSOR
             );
         } else {
-            line(
-                bottom,
-                term::REVERSE,
-                &pad_to(
-                    " ↑↓ move  w waiting  Enter open  m message  n new  h history  x close  q quit",
-                    width,
-                ),
-            );
+            let help = if self.current().is_some_and(|entry| entry.request_only) {
+                " ↑↓ move  w waiting  Enter requests only  n new  h history  q quit"
+            } else {
+                " ↑↓ move  w waiting  Enter open  m message  n new  h history  x close  q quit"
+            };
+            line(bottom, term::REVERSE, &pad_to(help, width));
         }
         buf
     }

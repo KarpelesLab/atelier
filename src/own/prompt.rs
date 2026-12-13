@@ -12,8 +12,12 @@ use super::{Choice, Kind, Live, Picked};
 use crate::tools::ask::{Choice as Option_, Question};
 
 /// What a choice reads as at the prompt.
-fn option(choice: Choice) -> Option_ {
+fn option(choice: Choice, requests_only: bool) -> Option_ {
     let (label, description) = match choice {
+        Choice::Attach if requests_only => (
+            "Answer requests",
+            "answer questions and approvals here while the program controls the session",
+        ),
         Choice::Attach => (
             "Remote control",
             "this terminal becomes a second front end of that session; it keeps running there",
@@ -71,6 +75,7 @@ pub(super) fn describe(live: &Live) -> Vec<String> {
         Kind::Terminal => "the terminal interface".to_string(),
         Kind::Managed => "Atelier Manager".to_string(),
         Kind::Repl => "the line REPL".to_string(),
+        Kind::Print if live.requests_only() => "a --print --manager-requests run".to_string(),
         Kind::Print => "a --print --continue run".to_string(),
         Kind::Serve => match client {
             Some(client) => format!("atelier serve, driven by {client}"),
@@ -143,7 +148,10 @@ pub(super) fn ask(live: &Live, gone: &mut dyn FnMut() -> bool) -> Result<Asked> 
     }
     let question = Question {
         question: "What do you want to do?".to_string(),
-        options: choices.iter().map(|c| option(*c)).collect(),
+        options: choices
+            .iter()
+            .map(|c| option(*c, live.requests_only()))
+            .collect(),
         multi_select: false,
         allow_other: false,
     };
@@ -207,6 +215,20 @@ mod tests {
 
         let lines = describe(&live(Kind::Repl, None));
         assert!(lines[1].contains("does not answer"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_program_can_offer_replies_without_promising_remote_control() {
+        let status = json!({"remote":true, "request_only":true});
+        let owner = live(Kind::Print, Some(status));
+        assert!(describe(&owner)[0].contains("--print --manager-requests"));
+        assert_eq!(
+            option(Choice::Attach, owner.requests_only()).label,
+            "Answer requests"
+        );
+        assert!(
+            super::super::in_use_message(&owner).contains("answer questions and approvals only")
+        );
     }
 
     #[test]

@@ -78,6 +78,8 @@ struct Link {
     /// This remote, as events name it (`remote-2`).
     me: String,
     owner: String,
+    /// A program controls the session. Only answer its pending requests.
+    request_only: bool,
     /// A turn is running.
     busy: bool,
     /// A line was sent and the owner has not said what it was yet.
@@ -163,6 +165,9 @@ impl Link {
     /// The status strip: whose session this is, then what the owner's own
     /// strip says of it.
     fn status(&self) -> String {
+        if self.request_only {
+            return format!(" requests only · Ctrl-D to leave · {}", self.owner);
+        }
         let s = &self.session;
         let cwd = s["cwd"].as_str().unwrap_or("?");
         let cwd = cwd.rsplit('/').next().unwrap_or(cwd);
@@ -217,6 +222,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         waiting: BTreeMap::new(),
         me: String::new(),
         owner,
+        request_only: false,
         busy: false,
         sending: false,
         again: None,
@@ -237,6 +243,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         )
         .context("attaching to the running session")?;
     link.me = format!("remote-{}", hello["shared"]["remote"]);
+    link.request_only = hello["shared"]["request_only"] == true;
     link.session = hello["session"].clone();
     link.turn = hello["shared"]["turn"].as_u64().unwrap_or(0);
     Ok(link)
@@ -246,6 +253,10 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
 /// message composed for one turn to the next one.
 pub(super) fn message(live: &Live, turn: Option<u64>, text: &str) -> Result<()> {
     let mut link = open(live, false)?;
+    anyhow::ensure!(
+        !link.request_only,
+        "this session accepts replies to requests only"
+    );
     match turn {
         Some(turn) => link.call("turn/steer", json!({"text": text, "turn": turn}))?,
         None => link.call("turn/start", json!({"text": text}))?,
@@ -263,14 +274,22 @@ pub fn run(live: &Live) -> Result<u8> {
     let guard = RawGuard::enable()?;
     let mut r = Renderer::new();
     r.status = link.status();
-    r.push_line(
-        format!("atelier — remote control of the session of {}", link.owner),
-        true,
-    );
-    r.push_line(
-        "/help for commands · Ctrl-D leaves this remote, and the session goes on".into(),
-        true,
-    );
+    if link.request_only {
+        r.push_line(format!("atelier — requests only · {}", link.owner), true);
+        r.push_line(
+            "Answer questions and approvals here · Ctrl-D to leave".into(),
+            true,
+        );
+    } else {
+        r.push_line(
+            format!("atelier — remote control of the session of {}", link.owner),
+            true,
+        );
+        r.push_line(
+            "/help for commands · Ctrl-D leaves this remote, and the session goes on".into(),
+            true,
+        );
+    }
     show_history(&mut r, &history);
     r.refresh()?;
 
@@ -391,7 +410,7 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
             }
         }
         // What waited for the session to be free, one line at a time.
-        if !link.busy && !link.sending {
+        if !link.request_only && !link.busy && !link.sending {
             if let Some((line, since)) = link.again.take() {
                 match since.elapsed() >= AGAIN {
                     true => run_line(link, &line),
@@ -413,13 +432,13 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
 
 /// A key, with the keyboard this terminal's own.
 fn key(r: &mut Renderer, link: &mut Link, k: Key) -> Result<Next> {
-    if k == Key::Ctrl('t') && r.command.is_some() {
+    if !link.request_only && k == Key::Ctrl('t') && r.command.is_some() {
         r.attach()?;
         return Ok(Next::Stay);
     }
     // Leaving is always possible, a turn or a prompt notwithstanding: what
     // is asked is everybody's to answer, and the session goes on.
-    if k == Key::Ctrl('d') && r.editor.is_empty() {
+    if k == Key::Ctrl('d') && (link.request_only || r.editor.is_empty()) {
         return Ok(Next::Leave(None));
     }
     if r.approval_pending {
@@ -442,6 +461,9 @@ fn key(r: &mut Renderer, link: &mut Link, k: Key) -> Result<Next> {
                 Answer::Declined => json!({ "declined": true }),
             });
         }
+        return Ok(Next::Stay);
+    }
+    if link.request_only {
         return Ok(Next::Stay);
     }
     // Ctrl-C on an empty line drops what is waiting here, or else stops
@@ -598,6 +620,9 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                 link.asked = None;
                 r.approval_pending = false;
                 r.question = None;
+                if link.request_only {
+                    r.editor.clear();
+                }
             }
             let by = params["by"].as_str().unwrap_or_default();
             if by != link.me && params["reason"] == "answered" {
@@ -632,6 +657,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                     "another atelier ({}) took the session over: this remote has ended.",
                     params["by"].as_str().unwrap_or("?")
                 ),
+                _ if link.request_only => format!("The session of {} ended.", link.owner),
                 _ => format!(
                     "the atelier that owned the session ({}) has quit: this remote has ended. \
                      `atelier --continue` picks the saved session up here.",

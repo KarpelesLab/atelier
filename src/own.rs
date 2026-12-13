@@ -1,12 +1,10 @@
 //! Who owns a project's session: one atelier at a time.
 //!
-//! A project has one saved session (`session.json` in its state directory,
-//! [`crate::state`]), and every run
-//! that works on it — the terminal interface, the line REPL, `--print
-//! --continue`, `serve`, `acp` — writes it after each turn. Two of them at
-//! once would write over each other, so the first one *owns* the session
-//! for as long as it lives, and one started later finds out and is given
-//! the choice (see [`start`]): join it as a remote, take it over, or leave.
+//! A project has one active session and can save multiple conversations.
+//! The owner writes the active conversation to `session.json` in the
+//! project's state directory ([`crate::state`]). To prevent concurrent
+//! writes, the first process keeps ownership until it exits. A newcomer
+//! can join as a remote, take over or leave (see [`start`]).
 //!
 //! # Remote control
 //!
@@ -16,6 +14,8 @@
 //! reads no configuration, joins no coordinator, runs no hook — and is
 //! either the terminal interface as a client (`tui::remote`) or, for
 //! `serve`, a pipe between its own client and the owner ([`relay`]).
+//! A program using `--manager-requests` shares its status and pending
+//! requests. It leaves the remote history empty.
 //!
 //! # The claim
 //!
@@ -101,7 +101,7 @@ pub enum Kind {
     /// The line REPL: input that is not a terminal, or a build without the
     /// interface.
     Repl,
-    /// `--print --continue`.
+    /// A `--print` run that claims the project.
     Print,
     /// `atelier serve`: a program drives it.
     Serve,
@@ -167,6 +167,15 @@ impl Record {
 pub struct Live {
     pub record: Record,
     pub status: Option<Value>,
+}
+
+#[cfg(unixlike)]
+impl Live {
+    fn requests_only(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s["request_only"] == true)
+    }
 }
 
 /// What to do about a live session, as chosen on the command line or at
@@ -245,18 +254,22 @@ mod imp {
     pub fn in_use_message(live: &Live) -> String {
         let mut lines = vec!["a session is already running in this directory:".to_string()];
         lines.extend(describe(live).into_iter().map(|l| format!("  {l}")));
-        lines.push(
-            "say what to do about it: --attach (join it from here, as a remote control), \
+        let attach = if live.requests_only() {
+            "answer questions and approvals only"
+        } else {
+            "join it from here, as a remote control"
+        };
+        lines.push(format!(
+            "say what to do about it: --attach ({attach}), \
              --take-over (stop it and what it runs, and continue its session here) or --cancel \
              (leave it and exit)."
-                .to_string(),
-        );
+        ));
         lines.push(format!("nothing was changed (exit status {EXIT_IN_USE})."));
         lines.join("\n")
     }
 
-    /// Whether the owner of `live` takes remotes: it is a terminal
-    /// interface, up, and said so when asked.
+    /// Whether the owner of `live` accepts any attachments, including
+    /// those limited to answering requests.
     pub fn takes_remotes(live: &Live) -> bool {
         live.status.as_ref().is_some_and(|s| s["remote"] == true)
     }
