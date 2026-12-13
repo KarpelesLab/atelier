@@ -1,11 +1,10 @@
-//! User-installed skill bundles. Marketplace refresh reads a local index,
-//! installation copies its selected skills, and only that copy is advertised.
-//! No live links to a checkout, commands, hooks or implicit server launches.
+//! User-installed snapshots from a local marketplace. A successful update
+//! publishes a complete new generation and clears executable consent.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,14 +12,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Action;
-use crate::{commands::config_home, skills};
+use super::bundle::{Bundle, Component};
+use crate::commands::config_home;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Registry {
     markets: BTreeMap<String, Market>,
     // A generation per plugin. Registry rename publishes a whole new
-    // installation at once, after copying and validating all its skills.
-    installed: BTreeMap<String, u64>,
+    // installation at once, after copying and validating all its components.
+    installed: BTreeMap<String, Installation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Installation {
+    // Early registries stored only a generation, with skills in its root.
+    Legacy(u64),
+    Bundle(Bundle),
+}
+
+impl Installation {
+    fn path(&self, dir: &Path, id: &str) -> PathBuf {
+        let generation = match self {
+            Self::Legacy(n) => *n,
+            Self::Bundle(b) => b.generation,
+        };
+        dir.join(format!("{id}-{generation}"))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,7 +47,7 @@ struct Market {
     sources: BTreeMap<String, PathBuf>,
 }
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 80
         && s.bytes()
@@ -61,14 +79,80 @@ fn load(dir: &Path) -> Result<Registry> {
 }
 
 /// Invalid entries in a hand-edited registry must not introduce arbitrary paths.
-pub(crate) fn skill_dirs() -> Vec<PathBuf> {
-    let Ok(dir) = base() else { return vec![] };
-    load(&dir)
-        .unwrap_or_default()
+fn installed(user: &Path) -> impl Iterator<Item = (PathBuf, Installation)> {
+    let dir = user.join("plugins");
+    let registry = if user.is_absolute() {
+        load(&dir).unwrap_or_default()
+    } else {
+        Registry::default()
+    };
+    registry
         .installed
         .into_iter()
-        .filter(|(id, _)| split(id).is_ok())
-        .map(|(id, generation)| dir.join(format!("{id}-{generation}")))
+        .filter_map(move |(id, entry)| {
+            split(&id).ok()?;
+            Some((entry.path(&dir, &id), entry))
+        })
+}
+
+pub(crate) fn skill_dirs() -> Vec<PathBuf> {
+    let Some(dir) = config_home() else {
+        return vec![];
+    };
+    installed(&dir.join("atelier"))
+        .filter_map(|(path, entry)| match entry {
+            Installation::Legacy(_) => Some(path),
+            Installation::Bundle(b) if b.components.contains(&Component::Skills) => {
+                Some(path.join("skills"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn command_dirs(global: &Path) -> Vec<(PathBuf, bool)> {
+    let Some(user) = global.parent() else {
+        return vec![];
+    };
+    installed(user)
+        .filter_map(|(path, entry)| {
+            let Installation::Bundle(b) = entry else {
+                return None;
+            };
+            (b.components.contains(&Component::Commands)
+                || (b.enabled && b.components.contains(&Component::ShellCommands)))
+            .then(|| (path.join("commands"), b.enabled))
+        })
+        .collect()
+}
+
+pub(crate) fn agent_dirs(global: &Path) -> Vec<PathBuf> {
+    let Some(user) = global.parent() else {
+        return vec![];
+    };
+    installed(user)
+        .filter_map(|(path, entry)| {
+            let Installation::Bundle(b) = entry else {
+                return None;
+            };
+            b.components
+                .contains(&Component::Agents)
+                .then(|| path.join("agents"))
+        })
+        .collect()
+}
+
+pub(super) fn enabled_dirs(user: &Path) -> Vec<PathBuf> {
+    installed(user)
+        .filter_map(|(path, entry)| {
+            let Installation::Bundle(b) = entry else {
+                return None;
+            };
+            (b.enabled
+                && (b.components.contains(&Component::Hooks)
+                    || b.components.contains(&Component::Mcp)))
+            .then_some(path)
+        })
         .collect()
 }
 
@@ -82,8 +166,8 @@ fn confined(root: &Path, path: &Path) -> Result<PathBuf> {
     let mut here = root.to_owned();
     for part in path.components() {
         match part {
-            Component::CurDir => continue,
-            Component::Normal(name) => here.push(name),
+            PathComponent::CurDir => continue,
+            PathComponent::Normal(name) => here.push(name),
             _ => bail!("expected a path inside the marketplace"),
         }
         ensure!(
@@ -134,7 +218,7 @@ fn catalog(root: &Path) -> Result<(String, Market)> {
         let path = PathBuf::from(relative);
         ensure!(
             path.components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+                .all(|c| matches!(c, PathComponent::Normal(_) | PathComponent::CurDir)),
             "path outside the marketplace for {key}"
         );
         ensure!(
@@ -146,73 +230,7 @@ fn catalog(root: &Path) -> Result<(String, Market)> {
     Ok((name.to_owned(), Market { root, sources }))
 }
 
-struct Remaining {
-    entries: usize,
-    bytes: u64,
-}
-
-impl Remaining {
-    fn copy(&mut self, from: &Path, to: &Path, depth: u32) -> Result<()> {
-        ensure!(depth <= 12, "plugin exceeds 12 directory levels");
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let dest = to.join(entry.file_name());
-            self.entries = self
-                .entries
-                .checked_sub(1)
-                .context("plugin exceeds 2048 entries")?;
-            if kind.is_dir() {
-                fs::create_dir(&dest)?;
-                self.copy(&entry.path(), &dest, depth + 1)?;
-            } else {
-                ensure!(
-                    kind.is_file(),
-                    "plugin skills must contain only regular files and directories"
-                );
-                let file = File::open(entry.path())?;
-                let mut out = File::create_new(&dest)?;
-                let n = std::io::copy(&mut (&file).take(self.bytes + 1), &mut out)?;
-                self.bytes = self.bytes.checked_sub(n).context("plugin exceeds 16 MiB")?;
-                #[cfg(unixlike)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let exec = file.metadata()?.permissions().mode() & 0o111 != 0;
-                    out.set_permissions(fs::Permissions::from_mode(if exec {
-                        0o700
-                    } else {
-                        0o600
-                    }))?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn stage(market: &Market, name: &str, dest: &Path) -> Result<()> {
-    let path = market
-        .sources
-        .get(name)
-        .context("unknown plugin in this marketplace")?;
-    let source = confined(&market.root, &path.join("skills"))?;
-    let mut remaining = Remaining {
-        entries: 2048,
-        bytes: 16 << 20,
-    };
-    remaining.copy(&source, dest, 0)?;
-    let mut found = skills::Found::default();
-    skills::scan(dest, true, dest, &mut found);
-    ensure!(
-        found.invalid.is_empty(),
-        "invalid plugin skills: {}",
-        found.invalid.join(", ")
-    );
-    ensure!(!found.skills.is_empty(), "no skills found in this plugin");
-    Ok(())
-}
-
-fn show(registry: &Registry, action: Action<'_>, json: bool) {
+fn show(dir: &Path, registry: &Registry, action: Action<'_>, json: bool) {
     if action == Action::Markets {
         let markets: BTreeMap<_, _> = registry
             .markets
@@ -242,15 +260,36 @@ fn show(registry: &Registry, action: Action<'_>, json: bool) {
     }
     let installed: Vec<_> = registry.installed.keys().collect();
     if json {
+        let details: BTreeMap<_, _> = registry
+            .installed
+            .iter()
+            .map(|(id, entry)| {
+                let path = entry.path(dir, id);
+                let data = match entry {
+                    Installation::Legacy(_) => json!({"path":path, "components":["skills"]}),
+                    Installation::Bundle(b) => {
+                        json!({"path": path, "components": b.components, "code_enabled": b.enabled})
+                    }
+                };
+                (id, data)
+            })
+            .collect();
         println!(
             "{}",
-            json!({"installed": installed, "available": available})
+            json!({"installed": installed, "available": available, "details": details})
         );
     } else if installed.is_empty() {
         println!("No Atelier plugins installed");
     } else {
         for name in installed {
-            println!("{name}");
+            match &registry.installed[name] {
+                Installation::Bundle(b) if b.has_code() => {
+                    let state = if b.enabled { "enabled" } else { "disabled" };
+                    let path = registry.installed[name].path(dir, name);
+                    println!("{name}  code {state}  {}", path.display());
+                }
+                _ => println!("{name}"),
+            }
         }
     }
 }
@@ -259,7 +298,7 @@ pub(super) fn run(action: Action<'_>, json: bool) -> Result<u8> {
     use Action::*;
     let dir = base()?;
     if matches!(action, List { .. } | Markets) {
-        show(&load(&dir)?, action, json);
+        show(&dir, &load(&dir)?, action, json);
         return Ok(0);
     }
     fs::create_dir_all(&dir)?;
@@ -306,11 +345,32 @@ pub(super) fn run(action: Action<'_>, json: bool) -> Result<u8> {
                 }
                 "Refreshed marketplace index".to_string()
             }
+            Enable(id) | Disable(id) => {
+                split(id)?;
+                let entry = registry
+                    .installed
+                    .get_mut(id)
+                    .context("unknown installed plugin")?;
+                let path = entry.path(&dir, id);
+                let Installation::Bundle(bundle) = entry else {
+                    bail!("{id} has no executable components")
+                };
+                ensure!(bundle.has_code(), "{id} has no executable components");
+                if action == Enable(id) {
+                    ensure!(path.is_dir(), "missing installed plugin");
+                    super::runtime::read(&path)?;
+                    bundle.enabled = true;
+                    format!("Enabled code in {id} for this installation")
+                } else {
+                    bundle.enabled = false;
+                    format!("Disabled code in {id}")
+                }
+            }
             Install(id) | Update(id) | Remove(id) => {
                 let (name, market) = split(id)?;
                 if let Some(previous) = registry.installed.remove(id) {
                     ensure!(action != Install(id), "{id} is installed, use update");
-                    obsolete = Some(dir.join(format!("{id}-{previous}")));
+                    obsolete = Some(previous.path(&dir, id));
                 } else {
                     ensure!(action == Install(id), "{id} is not installed");
                 }
@@ -324,11 +384,33 @@ pub(super) fn run(action: Action<'_>, json: bool) -> Result<u8> {
                     let generation =
                         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
                     let dest = dir.join(format!("{id}-{generation}"));
-                    fs::create_dir(&dest)?;
+                    let mut builder = fs::DirBuilder::new();
+                    #[cfg(unixlike)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder.create(&dest)?;
                     added = Some(dest.clone());
-                    stage(source, name, &dest).with_context(|| format!("installing {id}"))?;
-                    registry.installed.insert(id.to_owned(), generation);
-                    format!("Installed {id}")
+                    let relative = source
+                        .sources
+                        .get(name)
+                        .context("unknown plugin in this marketplace")?;
+                    let path = confined(&source.root, relative)?;
+                    let bundle = Bundle::stage(&path, &dest, generation)
+                        .with_context(|| format!("installing {id}"))?;
+                    let message = if bundle.has_code() {
+                        format!(
+                            "Installed {id} with code disabled. Review {} before running atelier plugin --backend atelier enable {id}",
+                            dest.display()
+                        )
+                    } else {
+                        format!("Installed {id}")
+                    };
+                    registry
+                        .installed
+                        .insert(id.to_owned(), Installation::Bundle(bundle));
+                    message
                 }
             }
             Markets | List { .. } => unreachable!(),

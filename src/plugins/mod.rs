@@ -2,9 +2,12 @@
 //! backends own their catalogs, installation paths, prompts and credentials.
 //! No plugin command is registered as a tool or delegated to a shell.
 
+mod bundle;
 mod native;
+mod runtime;
 
-pub(super) use native::skill_dirs;
+pub(super) use native::{agent_dirs, command_dirs, skill_dirs};
+pub(super) use runtime::{plugin_hooks, runtime_user};
 
 use std::process::Command;
 
@@ -20,13 +23,16 @@ usage: atelier plugin [--backend codex|claude|atelier] [--json] COMMAND
   install NAME@MARKET          install from a registered marketplace
   update NAME@MARKET           install the current version from that marketplace
   remove NAME@MARKET           uninstall a plugin
+  enable NAME@MARKET           allow the installed native plugin to run code
+  disable NAME@MARKET          revoke that permission for new sessions
   marketplace list             show registered marketplaces
   marketplace add SOURCE       register a directory or a provider-supported Git source
   marketplace update [MARKET]  refresh a marketplace, or all when omitted
   marketplace remove MARKET    unregister a marketplace
 
 The configured main AI selects the backend unless you pass --backend.
-The atelier backend installs skill bundles from local marketplaces.
+The atelier backend installs local bundles. Hooks, servers and shell templates
+need explicit enablement for each installed version. These can run host code.
 Only install plugins you trust. Restart the session to pick up changes.
 Use --json for the selected backend's own output format.";
 
@@ -64,6 +70,8 @@ enum Action<'a> {
     Install(&'a str),
     Update(&'a str),
     Remove(&'a str),
+    Enable(&'a str),
+    Disable(&'a str),
     Markets,
     AddMarket(&'a str),
     UpdateMarket(Option<&'a str>),
@@ -106,6 +114,8 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
         ["install" | "add", id] => Install(id),
         ["update" | "upgrade", id] => Update(id),
         ["remove" | "uninstall", id] => Remove(id),
+        ["enable", id] => Enable(id),
+        ["disable", id] => Disable(id),
         ["marketplace"] | ["marketplace", "list"] => Markets,
         ["marketplace", "add", src] => AddMarket(src),
         ["marketplace", "update" | "upgrade"] => UpdateMarket(None),
@@ -143,6 +153,7 @@ fn provider_args(manager: Manager, action: Action<'_>, json: bool) -> Vec<&str> 
         // Codex add also refreshes an existing plugin from the current catalog.
         Install(id) | Update(id) => args.extend(["add", id]),
         Remove(id) => args.extend(["remove", id]),
+        Enable(_) | Disable(_) => unreachable!("native plugin code permissions"),
         Markets => args.extend(["marketplace", "list"]),
         AddMarket(src) => args.extend(["marketplace", "add", src]),
         UpdateMarket(name) => {
@@ -184,6 +195,10 @@ pub(super) fn run_command(args: &[String]) -> Result<u8> {
         Manager::Claude => "claude",
         Manager::Atelier => return native::run(request.action, request.json),
     };
+    ensure!(
+        !matches!(request.action, Action::Enable(_) | Action::Disable(_)),
+        "enable and disable require --backend atelier"
+    );
     let bin = cli_bin(name);
     let status = Command::new(&bin)
         .args(provider_args(manager, request.action, request.json))

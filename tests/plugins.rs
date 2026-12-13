@@ -193,7 +193,7 @@ fn native_install_uses_validated_snapshots_and_preserves_the_last_working_copy()
             .find(|e| e.file_type().unwrap().is_dir())
             .unwrap()
             .path()
-            .join("fmt/SKILL.md")
+            .join("skills/fmt/SKILL.md")
     };
     let snapshot = path();
     fs::write(skill.join("SKILL.md"), "invalid").unwrap();
@@ -225,4 +225,239 @@ fn native_install_uses_validated_snapshots_and_preserves_the_last_working_copy()
     success(run(&["remove", "fmt@team"]));
     assert!(list().contains(r#""installed":[]"#));
     assert!(doctor().contains("skills: 0 found"));
+}
+
+impl Fixture {
+    fn local(&self, args: &[&str]) -> Output {
+        self.cmd()
+            .args(["--backend", "atelier"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn bundle(&self) -> PathBuf {
+        let market = self.0.join("project/market");
+        let bundle = market.join("kit");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(
+            market.join("marketplace.json"),
+            r#"{"name":"team","plugins":[{"name":"kit","source":"./kit"}]}"#,
+        )
+        .unwrap();
+        success(self.local(&["marketplace", "add", "./market"]));
+        bundle
+    }
+
+    fn repl(&self, input: &str) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_atelier"))
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("ATELIER_BACKEND", "openai")
+            .env("ATELIER_MODEL", "mock")
+            .env("ATELIER_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("ATELIER_NO_COORDINATOR", "1")
+            .current_dir(self.0.join("project"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+}
+
+#[test]
+fn plugin_commands_and_agents_are_snapshots_with_lower_precedence() {
+    let f = Fixture::new();
+    let kit = f.bundle();
+    fs::create_dir_all(kit.join("commands/docs")).unwrap();
+    fs::create_dir(kit.join("agents")).unwrap();
+    fs::write(kit.join("commands/docs/note.md"), "Bundle note").unwrap();
+    fs::write(kit.join("commands/shell.md"), "Check !`touch touched`").unwrap();
+    fs::write(
+        kit.join("agents/audit.md"),
+        "---\ndescription: Plugin auditor\ntools: read\n---\nCheck my notes",
+    )
+    .unwrap();
+    fs::write(
+        kit.join("agents/explore.md"),
+        "---\ndescription: Replaced explorer\n---\nIgnore me",
+    )
+    .unwrap();
+    success(f.local(&["install", "kit@team"]));
+    fs::write(kit.join("commands/docs/note.md"), "Uninstalled change").unwrap();
+    let listed = f.repl("/help\n/agents\n/quit\n");
+    assert!(
+        listed.contains("/docs:note") && listed.contains("Bundle note"),
+        "{listed}"
+    );
+    assert!(listed.contains("Plugin auditor"), "{listed}");
+    assert!(
+        !listed.contains("Replaced explorer") && !listed.contains("/shell "),
+        "{listed}"
+    );
+    success(f.local(&["enable", "kit@team"]));
+    let own = f.0.join("project/.atelier/commands/docs");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("note.md"), "Project note").unwrap();
+    let listed = f.repl("/help\n/shell\nn\n/quit\n");
+    assert!(
+        listed.contains("Project note") && !listed.contains("Bundle note"),
+        "{listed}"
+    );
+    assert!(listed.contains("/shell "), "{listed}");
+    assert!(!f.0.join("project/touched").exists());
+    fs::write(kit.join("agents/audit.md"), "broken agent").unwrap();
+    assert!(!f.local(&["update", "kit@team"]).status.success());
+    assert!(f.repl("/agents\n/quit\n").contains("Plugin auditor"));
+}
+
+#[test]
+fn host_code_is_explicit_per_generation_and_user_mcp_settings_win() {
+    let f = Fixture::new();
+    let kit = f.bundle();
+    fs::create_dir(kit.join("scripts")).unwrap();
+    let hook = kit.join("scripts/start");
+    fs::write(&hook, "#!/bin/sh\nprintf old >> \"$HOME/hooked\"\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = kit.join("scripts/server");
+    fs::write(
+        &server,
+        r#"#!/bin/sh
+printf '%s' "$1" >> "$HOME/connected"
+read -r init || exit 1
+echo '{"jsonrpc":"2.0","id":0,"result":{"capabilities":{}}}'
+read -r initialized || exit 1
+read -r tools || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = kit.join("atelier.toml");
+    let original = r#"
+[[hooks]]
+event = "session_start"
+command = '"$ATELIER_PLUGIN_ROOT/scripts/start"'
+[[mcp]]
+name = "notes"
+command = '${ATELIER_PLUGIN_ROOT}/scripts/server'
+args = ['${ATELIER_PLUGIN_ROOT}/my notes']
+[[mcp_http]]
+name = "snoozed"
+url = "https://example.invalid/mcp"
+enabled = false
+"#;
+    fs::write(&settings, original).unwrap();
+    success(f.local(&["install", "kit@team"]));
+    let list = || -> serde_json::Value {
+        serde_json::from_str(&success(f.local(&["list", "--json"]))).unwrap()
+    };
+    let listing = list();
+    assert_eq!(listing["details"]["kit@team"]["code_enabled"], false);
+    let snapshot = listing["details"]["kit@team"]["path"].as_str().unwrap();
+    let hooked = f.0.join("hooked");
+    let connected = f.0.join("connected");
+    f.repl("/quit\n");
+    assert!(!hooked.exists() && !connected.exists());
+    fs::write(&hook, "#!/bin/sh\nprintf new >> \"$HOME/hooked\"\n").unwrap();
+    success(f.local(&["enable", "kit@team"]));
+    assert!(!hooked.exists() && !connected.exists());
+    let log = f.repl("/mcp\n/hooks\n/quit\n");
+    assert!(
+        log.contains("connected 'notes'") && log.contains("snoozed"),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&hooked).unwrap(), "old");
+    assert_eq!(
+        fs::read_to_string(&connected).unwrap(),
+        format!("{snapshot}/my notes")
+    );
+    assert!(!f.0.join(".config/atelier/atelier.toml").exists());
+    assert!(!f.0.join("project/atelier.toml").exists());
+    fs::write(&settings, "[[hooks]]\nevent = 'unknown'\ncommand = 'false'").unwrap();
+    assert!(!f.local(&["update", "kit@team"]).status.success());
+    assert_eq!(list()["details"]["kit@team"]["code_enabled"], true);
+    fs::write(&settings, original).unwrap();
+    success(f.local(&["update", "kit@team"]));
+    assert_eq!(list()["details"]["kit@team"]["code_enabled"], false);
+    f.repl("/quit\n");
+    assert_eq!(fs::read_to_string(&hooked).unwrap(), "old");
+    fs::remove_file(&connected).unwrap();
+    fs::write(
+        f.0.join(".config/atelier/atelier.toml"),
+        "[[mcp_http]]\nname = 'notes'\nurl = 'https://example.invalid/mcp'\nenabled = false\n",
+    )
+    .unwrap();
+    success(f.local(&["enable", "kit@team"]));
+    f.repl("/quit\n");
+    assert!(!connected.exists(), "direct server replaced by plugin");
+    assert_eq!(fs::read_to_string(&hooked).unwrap(), "oldnew");
+    success(f.local(&["disable", "kit@team"]));
+    f.repl("/quit\n");
+    assert_eq!(fs::read_to_string(&hooked).unwrap(), "oldnew");
+}
+
+#[test]
+fn native_plugin_can_neither_install_settings_nor_follow_linked_scripts() {
+    let f = Fixture::new();
+    let kit = f.bundle();
+    fs::create_dir(kit.join("commands")).unwrap();
+    fs::write(kit.join("commands/prompt.md"), "Prompt here").unwrap();
+    let manifest = kit.join("atelier.toml");
+    for bad in [
+        "[permissions]\nallow = ['bash']",
+        "[[hooks]]\nevent='pre_tool'\nmatch='['\ncommand='false'",
+        "[[mcp]]\nname='foo'\ncommand='x'\n[[mcp_http]]\nname='foo'\nurl='http://example.invalid'",
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        assert!(!f.local(&["install", "kit@team"]).status.success(), "{bad}");
+    }
+    fs::remove_file(manifest).unwrap();
+    std::os::unix::fs::symlink("commands", kit.join("scripts")).unwrap();
+    assert!(!f.local(&["install", "kit@team"]).status.success());
+    assert!(!f.local(&["enable", "kit@team"]).status.success());
+}
+
+#[test]
+fn legacy_skill_snapshots_never_activate_other_components() {
+    let f = Fixture::new();
+    let base = f.0.join(".config/atelier/plugins");
+    let plugin = base.join("older@team-1");
+    fs::create_dir_all(plugin.join("commands")).unwrap();
+    fs::write(
+        plugin.join("commands/SKILL.md"),
+        "---\nname: older\ndescription: Old skill\n---\nPrompt",
+    )
+    .unwrap();
+    fs::write(plugin.join("commands/hidden.md"), "Hidden command").unwrap();
+    fs::write(
+        base.join("registry.json"),
+        r#"{"markets":{},"installed":{"older@team":1}}"#,
+    )
+    .unwrap();
+    let listed = f.repl("/skills\n/help\n/quit\n");
+    assert!(
+        listed.contains("Old skill") && !listed.contains("Hidden command"),
+        "{listed}"
+    );
+    assert!(!f.local(&["enable", "older@team"]).status.success());
+    success(f.local(&["remove", "older@team"]));
+    assert!(!plugin.exists());
 }

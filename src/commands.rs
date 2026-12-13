@@ -8,6 +8,7 @@
 //! 1. `<project>/.atelier/commands/`
 //! 2. `<project>/.claude/commands/` — read-compatible with Claude Code
 //! 3. the user-global directory ([`global_dir`])
+//! 4. installed native plugins, sorted by plugin ID
 //!
 //! `foo.md` is `/foo`; `git/sync.md` is `/git:sync`. Built-in commands are
 //! matched before these are consulted (see `agent::dispatch`), so a file
@@ -81,6 +82,14 @@ pub struct Command {
     pub path: PathBuf,
 }
 
+impl Command {
+    pub(crate) fn runs_shell(&self) -> bool {
+        segments(&self.body)
+            .iter()
+            .any(|part| matches!(part, Segment::Shell(_)))
+    }
+}
+
 /// The user-global commands directory from the environment
 /// (`$XDG_CONFIG_HOME/atelier/commands`, else `~/.config/atelier/commands`),
 /// or `None` when neither variable gives an absolute path.
@@ -105,16 +114,20 @@ pub fn absolute_env(key: &str) -> Option<PathBuf> {
 /// directory (or `None`) in tests, which is why it is passed in.
 pub fn list(root: &Path, global: Option<&Path>) -> Vec<Command> {
     let mut dirs = vec![
-        root.join(".atelier").join("commands"),
-        root.join(".claude").join("commands"),
+        (root.join(".atelier").join("commands"), true),
+        (root.join(".claude").join("commands"), true),
     ];
-    dirs.extend(global.map(Path::to_path_buf));
+    if let Some(dir) = global {
+        dirs.push((dir.to_path_buf(), true));
+        dirs.extend(crate::plugins::command_dirs(dir));
+    }
 
     let mut commands: Vec<Command> = Vec::new();
-    for dir in dirs {
-        let mut found = Vec::new();
-        walk(&dir, "", 0, &mut found);
-        for command in found {
+    for (dir, allow_shell) in dirs {
+        for command in definitions(&dir) {
+            if !allow_shell && command.runs_shell() {
+                continue;
+            }
             // Earlier directories take precedence.
             if !commands.iter().any(|c| c.name == command.name) {
                 commands.push(command);
@@ -123,6 +136,12 @@ pub fn list(root: &Path, global: Option<&Path>) -> Vec<Command> {
     }
     commands.sort_by(|a, b| a.name.cmp(&b.name));
     commands
+}
+
+pub(crate) fn definitions(dir: &Path) -> Vec<Command> {
+    let mut found = Vec::new();
+    walk(dir, "", 0, &mut found);
+    found
 }
 
 /// The command called `name` (no leading slash), if a file defines it.

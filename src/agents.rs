@@ -18,6 +18,7 @@
 //! 3. the user-global directory ([`global_dir`]):
 //!    `$XDG_CONFIG_HOME/atelier/agents`, else `~/.config/atelier/agents`
 //! 4. the built-ins: `explore` (read-only search) and `general`
+//! 5. installed native plugins, sorted by plugin ID
 //!
 //! So a project can replace `explore` with its own by defining an agent of
 //! that name. Nothing is cached: the directories are re-read whenever agents
@@ -227,6 +228,11 @@ pub fn discover(root: &Path, global: Option<&Path>) -> Found {
             found.agents.push(agent);
         }
     }
+    if let Some(dir) = global {
+        for path in crate::plugins::agent_dirs(dir) {
+            scan(&path, Source::Global, false, &mut found);
+        }
+    }
     found.agents.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
@@ -268,7 +274,12 @@ fn builtins() -> Vec<Agent> {
 /// Add the agents defined by the `*.md` files directly in `dir` to `found`,
 /// skipping names an earlier directory already defined. `claude_compat`
 /// marks Claude Code's own directory (see the module docs).
-fn scan(dir: &Path, source: fn(PathBuf) -> Source, claude_compat: bool, found: &mut Found) {
+pub(crate) fn scan(
+    dir: &Path,
+    source: fn(PathBuf) -> Source,
+    claude_compat: bool,
+    found: &mut Found,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

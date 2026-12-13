@@ -131,9 +131,10 @@ impl Event {
 }
 
 /// Which file a hook was configured in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     User,
+    Plugin(PathBuf),
     Project,
 }
 
@@ -203,6 +204,11 @@ impl Hooks {
                 Err(e) => problems.push(format!("{e:#}")),
             }
         }
+        if let Some(user) = user_config.and_then(Path::parent) {
+            for (path, list) in crate::plugins::plugin_hooks(user) {
+                compile(&list, Source::Plugin(path), &mut hooks, &mut problems);
+            }
+        }
         compile(project, Source::Project, &mut hooks, &mut problems);
         Hooks {
             root: root.to_path_buf(),
@@ -263,8 +269,9 @@ impl Hooks {
             State::Changed => "project, NOT trusted (changed)",
         };
         for h in &self.hooks {
-            let source = match h.source {
+            let source = match &h.source {
                 Source::User => "user",
+                Source::Plugin(path) => path.to_str().unwrap_or("plugin"),
                 Source::Project => project,
             };
             let reserved = if h.event.reserved() {
@@ -485,7 +492,7 @@ impl Hooks {
         let project_runs = self.project_runs();
         self.hooks.iter().filter(move |h| {
             h.event == event
-                && (h.source == Source::User || project_runs)
+                && (h.source != Source::Project || project_runs)
                 && match (&h.matcher, tool) {
                     (Some(re), Some(tool)) => re.is_match(tool),
                     _ => true,
@@ -540,8 +547,12 @@ impl Hooks {
             // machine. The project's run what is in the project, which a
             // sandboxed `bash` may have rewritten unasked: with the sandbox
             // on they run where `bash` does, or not at all.
-            let place = match hook.source {
+            let place = match &hook.source {
                 Source::User => &crate::sandbox::State::Off,
+                Source::Plugin(path) => {
+                    env.push(("ATELIER_PLUGIN_ROOT", path.display().to_string()));
+                    &crate::sandbox::State::Off
+                }
                 Source::Project => sandbox.get_or_insert_with(|| crate::sandbox::state(&self.root)),
             };
             let ran = match place {
@@ -628,9 +639,18 @@ fn compile(list: &[HookConfig], source: Source, hooks: &mut Vec<Hook>, problems:
             pattern,
             command: cfg.command.clone(),
             timeout: Duration::from_secs(cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1)),
-            source,
+            source: source.clone(),
         });
     }
+}
+
+/// Reuse the same validators when staging a native plugin, before an
+/// invalid hook can replace an installed version.
+pub(crate) fn validate_plugin(list: &[HookConfig]) -> Result<()> {
+    let mut problems = Vec::new();
+    compile(list, Source::User, &mut Vec::new(), &mut problems);
+    anyhow::ensure!(problems.is_empty(), "{}", problems.join(", "));
+    Ok(())
 }
 
 /// The `[[hooks]]` of the user's own settings file. Only that table is

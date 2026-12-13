@@ -215,7 +215,7 @@ fn examine(root: &Path, opts: &Options) -> Report {
 
     let settings = check_settings(&mut report, root);
     let trust = Trust::load(root, &settings, crate::trust::Store::from_env());
-    let user = Settings::load_user().unwrap_or_default();
+    let user = crate::plugins::runtime_user();
     let Some(cfg) = check_backend(&mut report, &settings, &trust, &user, opts) else {
         return report;
     };

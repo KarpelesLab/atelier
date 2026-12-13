@@ -462,7 +462,7 @@ fn open(
     // `trust`); until then its gated parts are left out here and wherever
     // else they would be acted on.
     let trust = trust::Trust::load(project, &settings, trust::Store::from_env());
-    let user_settings = Settings::load_user().unwrap_or_default();
+    let user_settings = crate::plugins::runtime_user();
     let (mut cfg, _) = Config::startup(
         backend,
         trust.active().then_some(&settings),
