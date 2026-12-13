@@ -707,7 +707,12 @@ impl Endpoint {
         }
     }
 
-    fn send(&self, messages: &[Message], stop: &AtomicBool) -> anyhow::Result<String> {
+    fn send(
+        &self,
+        messages: &[Message],
+        stop: &AtomicBool,
+        budget: &crate::usage::Budget,
+    ) -> anyhow::Result<String> {
         // Given up on: drop the connection at the next chunk.
         let on_event = |_: provider::StreamEvent| match stop.load(Ordering::Relaxed) {
             true => ControlFlow::Break(()),
@@ -720,13 +725,13 @@ impl Endpoint {
                 access_token,
                 model,
                 options,
-            } => provider::responses::stream_responses(
-                base_url,
-                access_token,
+            } => provider::responses::stream_in_session(
+                (base_url, access_token),
                 model,
                 options,
                 messages,
                 &[],
+                budget,
                 on_event,
             )?,
         };
@@ -742,13 +747,21 @@ impl Endpoint {
 /// on the response and has no deadline to hand: when time is up the caller
 /// stops waiting, and the thread is told to stop at the next chunk.
 pub fn request(endpoint: Endpoint, query: &Query) -> Result<Reply, Failure> {
+    request_with_budget(endpoint, query, Arc::default())
+}
+
+pub(crate) fn request_with_budget(
+    endpoint: Endpoint,
+    query: &Query,
+    budget: Arc<crate::usage::Budget>,
+) -> Result<Reply, Failure> {
     let model = endpoint.label();
     let messages = [
         Message::system(query.system.clone()),
         Message::user(query.user.clone()),
     ];
     let limit = query.timeout;
-    match bounded(limit, move |stop| endpoint.send(&messages, stop)) {
+    match bounded(limit, move |stop| endpoint.send(&messages, stop, &budget)) {
         Some(Ok(text)) => Ok(Reply { text, model }),
         Some(Err(e)) => Err(Failure::Failed(format!(
             "the request to {model} failed: {e:#}"

@@ -77,6 +77,28 @@ pub fn stream_responses(
     tools: &[ToolSpec],
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
+    stream_in_session(
+        (base_url, access_token),
+        model,
+        options,
+        messages,
+        tools,
+        &crate::usage::Budget::default(),
+        on_event,
+    )
+}
+
+/// The session's sign-in and budget also apply to summary and review requests.
+pub(crate) fn stream_in_session(
+    (base_url, access_token): (&str, &str),
+    model: &str,
+    options: &Map<String, Value>,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    budget: &crate::usage::Budget,
+    on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
+) -> Result<Completion> {
+    budget.check(USAGE_PROVIDER, model)?;
     let started = Instant::now();
     let completion = responses_stream(
         base_url,
@@ -87,11 +109,12 @@ pub fn stream_responses(
         tools,
         on_event,
     )?;
-    crate::usage::record(
+    crate::usage::record_with_budget(
         USAGE_PROVIDER,
         model,
         completion.usage.as_ref(),
         started.elapsed(),
+        Some(budget),
     );
     Ok(completion)
 }
@@ -517,6 +540,31 @@ struct RespError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_chatgpt_budget_stops_before_contacting_the_endpoint() {
+        let budget = crate::usage::Budget::default();
+        budget.configure(
+            Some(0.0),
+            &[crate::settings::PriceConfig {
+                model: "chatgpt/example".into(),
+                input: 1.0,
+                output: 2.0,
+                cached: None,
+            }],
+        );
+        let error = stream_in_session(
+            ("invalid URL", ""),
+            "example",
+            &Map::new(),
+            &[],
+            &[],
+            &budget,
+            |_| ControlFlow::Continue(()),
+        )
+        .unwrap_err();
+        assert!(error.is::<crate::usage::BudgetError>(), "{error:#}");
+    }
 
     fn tool_call(id: &str, name: &str, args: &str) -> ToolCall {
         ToolCall {

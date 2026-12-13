@@ -628,9 +628,9 @@ session = 5.0
 
 The limit uses the currency of `[[price]]`. Atelier warns once at 80% and
 reports when the limit is reached. It then refuses further priced
-OpenAI-compatible chat requests, CLI turns and AI worker launches.
-`/usage` and
-[`usage/get`](protocol.md#usageget) show spending against the limit.
+OpenAI-compatible chat requests, priced ChatGPT requests, CLI turns and
+AI worker launches. `/usage` and [`usage/get`](protocol.md#usageget) show
+spending against the limit.
 Omit the setting for unlimited use, or set it to zero to block priced
 requests immediately. A new session process starts with a fresh budget.
 
@@ -646,8 +646,8 @@ own model. Actual charges can exceed this limit.
 
 Only configured prices count toward this budget. Unpriced reports and
 missing usage add nothing. CLI estimates in USD are independent of the
-budget currency. ChatGPT sign-in requests through the Responses API
-remain outside this limit.
+budget currency. For [ChatGPT sign-in](chatgpt.md), use `chatgpt/<model>`
+in `[[price]]` to include Responses API requests.
 
 ## `[review]`
 

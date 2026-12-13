@@ -96,7 +96,11 @@ fn call(
     chatgpt: &mut Option<ChatgptBackend>,
     query: &Query,
 ) -> Result<Reply, Failure> {
-    reviewer::request(endpoint(cfg, chatgpt, query.model.as_deref())?, query)
+    reviewer::request_with_budget(
+        endpoint(cfg, chatgpt, query.model.as_deref())?,
+        query,
+        cfg.budget.clone(),
+    )
 }
 
 /// Where a review request goes (see the module docs).

@@ -2586,13 +2586,13 @@ impl Session {
         if let Some(cg) = self.chatgpt.as_mut().filter(|_| !own) {
             let token = auth::access_token(&mut cg.tokens)?;
             let (model, options) = self.cfg.model_and_options(&cg.model);
-            provider::responses::stream_responses(
-                OPENAI_BASE,
-                &token,
+            provider::responses::stream_in_session(
+                (OPENAI_BASE, &token),
                 model,
                 &options,
                 messages,
                 specs,
+                &self.cfg.budget,
                 on_event,
             )
         } else {
