@@ -47,11 +47,19 @@ A successful coding job with changes returns a separate **worker ID** of
 `merge`, or as `from` for another task or test. Jobs that fail, tests and
 workers with no changes produce no new worker ID.
 
-Review each result independently. Once the first result is merged, rebase
-the next result onto the new HEAD with `vm_git rebase`. Review and test the
-rebased ID before requesting a fast-forward. To ensure the merge uses the
-reviewed revisions, pass `expected_head` from the complete `vm_git head`
-response and `expected_tip` from `vm_git tip`.
+Review each result independently. To try two changes together before
+touching the host branch, pass both worker IDs to `vm_git`.
+
+```json
+{"action":"rebase","id":"<second-worker-id>","onto":"<first-worker-id>"}
+```
+
+An offline guest replays the second result onto the first. Both original
+refs remain available, even on conflict. Review and test the combined ID
+before requesting a fast-forward. Omit `onto` to rebase onto the current
+host HEAD. To ensure a merge uses the revisions you reviewed, pass
+`expected_head` from the complete `vm_git head` response and `expected_tip`
+from `vm_git tip`.
 
 ## Limits and lifetime
 

@@ -164,6 +164,7 @@ impl Tool for WorkerTool {
                 json!({
                     "action":{"type":"string","enum":["status","head","list","diff","log","tip","rebase","merge","jobs","wait","cancel"]},
                     "id":{"type":"string","description":"Job id (job-...) for jobs, wait or cancel. Worker id (32 hex digits) for Git results."},
+                    "onto":{"type":"string","description":"For rebase only. Replay id onto this other worker ID instead of host HEAD to review and test their combined result."},
                     "wait_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Time to wait for completion, default 10000 ms"},
                     "expected_tip":{"type":"string","description":"For merge, require this reviewed worker commit hash."},
                     "expected_head":{"type":"string","description":"For merge, require the full vm_git head output including both the reviewed commit hash and symbolic ref."}
@@ -241,6 +242,18 @@ impl WorkerTool {
                 .with_context(|| format!("expected nonempty {key}"))
         };
         let optional = |key: &str| args.get(key).map(|_| text(key)).transpose();
+        let onto = optional("onto")?;
+        if let Some(target) = onto {
+            ensure!(
+                matches!(self.kind, ToolKind::Git) && args["action"] == "rebase",
+                "onto requires vm_git rebase"
+            );
+            ensure!(
+                text("id")? != target,
+                "rebase requires two different worker ids"
+            );
+            git::reference(target)?;
+        }
         if matches!(self.kind, ToolKind::Git)
             && let action @ ("jobs" | "wait" | "cancel") = text("action")?
         {
@@ -293,10 +306,7 @@ impl WorkerTool {
             }
         };
         if let Some(id) = from {
-            ensure!(
-                id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid worker id"
-            );
+            git::reference(id)?;
         }
         let background = match args.get("background") {
             Some(value) => value.as_bool().context("expected boolean background")?,
@@ -313,6 +323,7 @@ impl WorkerTool {
                 kind: job.to_owned(),
                 task,
                 from: from.map(str::to_owned),
+                onto: onto.map(str::to_owned),
             },
             background,
             stop,
@@ -326,15 +337,14 @@ struct LaunchResult {
 }
 
 fn launch(
-    project: &Path,
-    root: &Path,
-    job: &str,
-    task: &str,
-    from: Option<&str>,
+    request: &jobs::Request,
     stop: &mut dyn FnMut() -> bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<LaunchResult> {
     ensure!(!stop(), "worker cancelled");
+    let project = &request.project;
+    let root = request.root.as_path();
+    let job = request.kind.as_str();
     progress("Preparing the Git bundle");
     let bin = nixvm()?;
     let home = home().context("VM workers require an absolute HOME")?;
@@ -348,7 +358,20 @@ fn launch(
     let stage = Stage::new()?;
     let share = stage.dir.join("share");
     fs::create_dir(&share)?;
-    let input = git::Input::create(root, &share, from)?;
+    let input = git::Input::create(
+        root,
+        &share,
+        request.from.as_deref(),
+        request.onto.as_deref(),
+    )?;
+    let task = if matches!(job, "claude" | "codex") {
+        format!(
+            "Work in the local Git copy. Do not fetch, pull, push or add remotes. Commit your changes and report the tests run and any limitations.\n\n{}",
+            request.task
+        )
+    } else {
+        request.task.clone()
+    };
     fs::write(share.join("task"), task)?;
     let mut cmd = Command::new(bin);
     cmd.current_dir(&share)
@@ -392,7 +415,7 @@ fn launch(
         .arg(&home)
         .arg(root)
         .arg(project)
-        .args([&input.head, &input.start, job]);
+        .args([&input.base, &input.start, job]);
     ensure!(!stop(), "worker cancelled");
     progress(&format!("Running in Azusa at {}", input.start));
     let report = run_with_progress(
@@ -420,7 +443,7 @@ fn launch(
         });
     }
     let base = if job == "rebase" {
-        &input.head
+        &input.base
     } else {
         &input.start
     };

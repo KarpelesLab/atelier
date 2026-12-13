@@ -254,7 +254,7 @@ impl Mode {
     pub fn note(self, was_told: bool) -> Option<String> {
         match self {
             Mode::Delegate => Some(
-                "DELEGATE MODE. Keep the host checkout read-only. Inspect with read, grep, glob, symbols, vm_git status and issues. Use vm_test for commands and tests on a disposable offline copy of committed HEAD. Use vm_task for every coding task. Give the worker a complete prompt. For independent tasks or tests set background=true, track job IDs with vm_git jobs, wait or cancel, and collect results before ending the session. Review each worker ID with vm_git diff and log, pass it as from for further work or tests, and use vm_git rebase if HEAD advanced. Merge only after review and authorization. Host bash, file edits and ordinary task calls are unavailable.".into()
+                "DELEGATE MODE. Keep the host checkout read-only. Inspect with read, grep, glob, symbols, vm_git status and issues. Use vm_test for commands and tests on a disposable offline copy of committed HEAD. Use vm_task for every coding task. Give the worker a complete prompt. For independent tasks or tests set background=true, track job IDs with vm_git jobs, wait or cancel, and collect results before ending the session. Review each worker ID with vm_git diff and log, pass it as from for further work or tests, and use vm_git rebase if HEAD advanced or with onto to combine worker results offline. Merge only after review and authorization. Host bash, file edits and ordinary task calls are unavailable.".into()
             ),
             Mode::Plan => Some(
                 "PLAN MODE (read-only) is on. Tools that can change anything — write, edit, \

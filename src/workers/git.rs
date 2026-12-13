@@ -50,7 +50,7 @@ pub(super) fn repo(root: &Path) -> Result<PathBuf> {
     Ok(top)
 }
 
-fn reference(id: &str) -> Result<String> {
+pub(super) fn reference(id: &str) -> Result<String> {
     ensure!(
         id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid worker id"
@@ -137,30 +137,43 @@ pub(super) fn inspect(
 
 /// Pin the input commit even if the user switches branches during the run.
 pub(super) struct Input {
-    pub(super) head: String,
+    /// HEAD, or the other worker when combining two results.
+    pub(super) base: String,
     pub(super) start: String,
 }
 
 impl Input {
-    pub(super) fn create(root: &Path, share: &Path, from: Option<&str>) -> Result<Self> {
-        let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .context("VM workers need an initial commit")?;
+    pub(super) fn create(
+        root: &Path,
+        share: &Path,
+        from: Option<&str>,
+        onto: Option<&str>,
+    ) -> Result<Self> {
+        let target = onto
+            .map(reference)
+            .transpose()?
+            .unwrap_or_else(|| "HEAD".into());
+        let base = git(
+            root,
+            &["rev-parse", "--verify", &format!("{target}^{{commit}}")],
+        )
+        .with_context(|| format!("VM workers need a commit at {target}"))?;
         let path = share.join("input.bundle");
         let mut args = vec![
             "bundle",
             "create",
             path.to_str().context("invalid bundle path")?,
-            "HEAD",
+            &target,
         ];
         let name = from.map(reference).transpose()?;
         let start = if let Some(name) = &name {
             args.push(name);
             git(root, &["rev-parse", "--verify", name])?
         } else {
-            head.clone()
+            base.clone()
         };
         git(root, &args)?;
-        Ok(Self { head, start })
+        Ok(Self { base, start })
     }
 }
 

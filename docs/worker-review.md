@@ -40,12 +40,14 @@ Git result ID is a separate 32-digit hexadecimal value.
 /workers test <id> cargo test --locked
 /workers test HEAD make test
 /workers rebase <id>
+/workers rebase <id> <other-worker-id>
 /workers merge <id>
 ```
 
 Tests start in the background. Open the returned job ID to see progress
 and the final output. If your branch advanced, rebase the result in an
-offline guest. Review and test the new result ID before merging.
+offline guest. Pass a second ID to replay the first worker’s commits onto
+the second worker’s result. Review and test the new ID before merging.
 
 ## Confirming a merge
 

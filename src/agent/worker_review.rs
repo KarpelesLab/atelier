@@ -14,7 +14,7 @@ const HELP: &str = "\
 /workers review <id>                inspect commits and the diff
 /workers log|diff <id>              show just commits or just changes
 /workers test <id|HEAD> <command>   start an offline background test
-/workers rebase <id>                replay onto HEAD in a fresh guest
+/workers rebase <id> [onto-id]      replay onto HEAD or another result
 /workers merge <id>                 review and confirm a fast-forward";
 
 fn split(line: &str) -> (&str, &str) {
@@ -51,6 +51,9 @@ impl Session {
             }
             ("cancel" | "rebase", _, "") if !id.is_empty() => {
                 self.worker_call("vm_git", json!({"action":action,"id":id}), ui)
+            }
+            ("rebase", _, onto) if !onto.contains(char::is_whitespace) => {
+                self.worker_call("vm_git", json!({"action":"rebase","id":id,"onto":onto}), ui)
             }
             ("test", _, _) if !command.is_empty() => {
                 let mut args = json!({"command": command, "background": true});

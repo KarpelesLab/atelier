@@ -558,3 +558,81 @@ fn live_model_edits_tests_and_rebases_in_azusa() {
     assert_eq!(p.git(&["rev-parse", "HEAD"]), new_base);
     assert!(p.git(&["status", "--porcelain"]).is_empty());
 }
+
+#[test]
+fn rebase_only_accepts_another_worker_as_its_target() {
+    let p = Project::new();
+    let id = "0123456789abcdef0123456789abcdef";
+    for onto in [id, "HEAD", "main", "--all", "../other"] {
+        let reply = p.call(
+            false,
+            "vm_git",
+            json!({"action":"rebase","id":id,"onto":onto}),
+            false,
+        );
+        assert!(reply.contains("worker id"), "{reply}");
+    }
+    let reply = p.call(
+        false,
+        "vm_git",
+        json!({"action":"merge","id":id,"onto":id}),
+        false,
+    );
+    assert!(
+        reply.contains("approval") || reply.contains("onto requires"),
+        "{reply}"
+    );
+}
+
+#[test]
+#[ignore = "requires nixvm with Azusa and its Git package"]
+fn real_azusa_combines_independent_results_without_changing_the_host() {
+    let p = Project::new();
+    let main = p.git(&["rev-parse", "HEAD"]);
+    let left = "11111111111111111111111111111111";
+    let right = "22222222222222222222222222222222";
+    let conflict = "33333333333333333333333333333333";
+    let worker = |id: &str, file: &str| {
+        p.git(&["checkout", "-q", "--detach", &main]);
+        fs::write(p.dir().join(file), format!("{id}\n")).unwrap();
+        p.commit(file);
+        p.git(&["update-ref", &format!("refs/atelier/workers/{id}"), "HEAD"]);
+        p.git(&["checkout", "-q", "main"]);
+    };
+    worker(left, "left");
+    worker(right, "right");
+    worker(conflict, "left");
+    let before = p.git(&["for-each-ref", "refs/atelier/workers"]);
+    p.call(
+        true,
+        "vm_git",
+        json!({"action":"rebase","id":conflict,"onto":left}),
+        false,
+    );
+    assert_eq!(p.git(&["for-each-ref", "refs/atelier/workers"]), before);
+    let report = p.call(
+        true,
+        "vm_git",
+        json!({"action":"rebase","id":right,"onto":left}),
+        true,
+    );
+    let results = p.call(true, "vm_git", json!({"action":"list"}), true);
+    let id = results
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|n| ![left, right, conflict].contains(n))
+        .unwrap();
+    assert!(report.contains(id));
+    assert_eq!(
+        p.git(&["rev-parse", &format!("refs/atelier/workers/{id}^")]),
+        p.git(&["rev-parse", &format!("refs/atelier/workers/{left}")])
+    );
+    p.call(
+        true,
+        "vm_test",
+        json!({"from":id, "command":format!("grep -qx {left} left && grep -qx {right} right")}),
+        true,
+    );
+    assert_eq!(p.git(&["rev-parse", "HEAD"]), main);
+    assert_eq!(p.git(&["status", "--short", "--branch"]), "## main");
+}

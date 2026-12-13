@@ -31,6 +31,7 @@ pub(super) struct Request {
     pub kind: String,
     pub task: String,
     pub from: Option<String>,
+    pub onto: Option<String>,
 }
 
 struct Job {
@@ -46,6 +47,7 @@ struct Snapshot {
     id: String,
     kind: String,
     from: Option<String>,
+    onto: Option<String>,
     task: String,
     status: &'static str,
     elapsed: Duration,
@@ -66,6 +68,9 @@ impl Snapshot {
         );
         if let Some(id) = &self.from {
             text.push_str(&format!(" from {id}"));
+        }
+        if let Some(id) = &self.onto {
+            text.push_str(&format!(" onto {id}"));
         }
         if let Some(id) = &self.worker_id {
             text.push_str(&format!(" worker {id}"));
@@ -112,6 +117,7 @@ impl Supervisor {
                 id: id.clone(),
                 kind: request.kind.clone(),
                 from: request.from.clone(),
+                onto: request.onto.clone(),
                 task: request
                     .task
                     .chars()
@@ -214,13 +220,6 @@ impl Job {
     }
 
     fn execute(&self, req: Request, stop: &mut dyn FnMut() -> bool) -> Result<String> {
-        let task = match req.kind.as_str() {
-            "claude" | "codex" => format!(
-                "Work in the local Git copy. Do not fetch, pull, push or add remotes. Commit your changes and report the tests run and any limitations.\n\n{}",
-                req.task
-            ),
-            _ => req.task,
-        };
         let mut cancelled = || {
             if stop() {
                 self.cancel();
@@ -239,15 +238,7 @@ impl Job {
             }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::launch(
-                &req.project,
-                &req.root,
-                &req.kind,
-                &task,
-                req.from.as_deref(),
-                &mut cancelled,
-                &mut progress,
-            )
+            super::launch(&req, &mut cancelled, &mut progress)
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Azusa worker thread panicked")));
         let mut state = lock(&self.state);
@@ -384,6 +375,7 @@ mod tests {
                     kind: "test".into(),
                     task: "sensitive-command".into(),
                     from: None,
+                    onto: None,
                 },
                 true,
                 &mut || false,

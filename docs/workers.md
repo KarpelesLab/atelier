@@ -72,7 +72,7 @@ MCP calls and ordinary `task` calls are refused even with an allow rule.
 | `vm_git` | `{"action":"diff","id":"<id>"}` | Review the worker's diff from the merge base. Use `log` for the commits |
 | `vm_test` | `{"from":"<id>","command":"make test"}` | Test a result without touching the host checkout |
 | `vm_task` | `{"from":"<id>","prompt":"Cover the empty input case too"}` | Continue from that revision in a fresh guest |
-| `vm_git` | `{"action":"rebase","id":"<id>"}` | Replay the worker branch onto current HEAD offline. Review the new ID before merging |
+| `vm_git` | `{"action":"rebase","id":"<id>"}` | Replay onto HEAD offline. Add `"onto":"<other-id>"` to combine two worker results before merging |
 | `vm_git` | `{"action":"merge","id":"<id>"}` | Request a fast-forward into a clean host checkout |
 
 A worker sees the task text and Git history. Give it all the context it
