@@ -28,6 +28,8 @@ pub(crate) struct Checkpoint {
     pub prompt: String,
     pub before: Position,
     pub edits: Vec<Edit>,
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -173,12 +175,17 @@ impl Archive {
         self.0.join(match backend {
             "claude" => "current-claude",
             "codex" => "current-codex",
+            "local" => "current-local",
             _ => "current-native",
         })
     }
 
-    pub fn latest(&self, backend: &str) -> Option<String> {
-        fs::read_to_string(self.current(backend)).ok()
+    pub fn latest(&self, backend: &str) -> Result<Option<String>> {
+        match fs::read_to_string(self.current(backend)) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("reading the current conversation ID"),
+        }
     }
 
     pub fn reset(&self, backend: &str) -> Result<()> {

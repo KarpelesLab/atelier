@@ -58,6 +58,10 @@ impl Archive {
             if let Some(hash) = &edit.before {
                 self.get(hash)?;
             }
+            // Rollback also needs the text we're about to replace.
+            if let Some(hash) = &edit.after {
+                self.get(hash)?;
+            }
         }
         Ok(edits)
     }
@@ -151,5 +155,75 @@ impl Edit {
             path.display()
         );
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chained_edits_and_deletions_restore_and_roll_back() {
+        let root = std::env::temp_dir().join(super::super::id());
+        let archive = Archive(root.join("store"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("notes");
+        let change = |before, after| FileChange {
+            path: path.clone(),
+            before,
+            after,
+        };
+        let checkpoint = |changes| Checkpoint {
+            prompt: "change".into(),
+            before: Default::default(),
+            edits: archive.edits(&root, changes).unwrap(),
+            incomplete: false,
+        };
+        let points = [
+            checkpoint(vec![change(Side::text("old"), Side::text("next"))]),
+            checkpoint(vec![change(Side::text("next"), Side::Absent)]),
+        ];
+        let plan = archive.plan(&root, &points).unwrap();
+        assert_eq!(plan.len(), 1);
+        let undo = archive.restore(&root, &plan).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        archive.restore(&root, &undo).unwrap();
+        assert!(!path.exists());
+
+        let mut interrupted = points;
+        interrupted[1].edits[0].before = Some(archive.put(b"user").unwrap());
+        assert!(archive.plan(&root, &interrupted).is_err());
+        assert!(!path.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_unsafe_paths_and_rechecks_after_preview() {
+        let root = std::env::temp_dir().join(super::super::id());
+        let archive = Archive(root.join("store"));
+        fs::create_dir(&root).unwrap();
+        let hash = archive.put(b"initial").unwrap();
+        let edit = |name: &str| Edit {
+            path: name.into(),
+            before: Some(hash.clone()),
+            after: None,
+        };
+        for path in ["../sibling", ".git/config", "/tmp/file", ""] {
+            assert!(archive.restore(&root, &[edit(path)]).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+            assert!(archive.restore(&root, &[edit("alias/file")]).is_err());
+        }
+        let plan = vec![edit("first"), edit("second")];
+        fs::write(root.join("second"), "late change").unwrap();
+        assert!(archive.restore(&root, &plan).is_err());
+        assert!(!root.join("first").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("second")).unwrap(),
+            "late change"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

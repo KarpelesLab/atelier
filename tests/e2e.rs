@@ -7540,3 +7540,26 @@ fn rewind_previews_and_checks_all_paths_before_any_file_is_changed() {
     assert_eq!(sessions.len(), 2);
     assert!(sessions.iter().any(|s| s["parent"].is_string()));
 }
+
+#[test]
+fn a_damaged_saved_conversation_never_starts_a_context_free_turn() {
+    let mock = Mock::start(Arc::new(|_| text_response("noted")));
+    let dir = unique_dir("damaged-session");
+    assert!(
+        run_print(&mock.base_url(), &dir, "first prompt")
+            .status
+            .success()
+    );
+    let archive = std::fs::read_dir(state_dir(&dir).join("conversations"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = std::fs::read_to_string(archive.join("current-native")).unwrap();
+    std::fs::write(archive.join(format!("{id}.json")), b"{").unwrap();
+    let out = run_atelier(&mock.base_url(), &dir, &["-c", "-p", "follow-up"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("resuming the current conversation"));
+    assert_eq!(mock.requests(), 1);
+}

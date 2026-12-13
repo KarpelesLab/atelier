@@ -7,6 +7,14 @@ use crate::tools::FileState;
 use anyhow::{Context, Result, bail, ensure};
 
 impl Session {
+    pub(super) fn saved_backend(&self) -> &'static str {
+        if self.local.is_some() {
+            "local"
+        } else {
+            self.backend_name()
+        }
+    }
+
     fn position(&self, archive: &Archive) -> Result<Position> {
         Ok(Position {
             native: if self.is_cli() {
@@ -26,8 +34,15 @@ impl Session {
     /// Preserve an existing single-session installation before the first new
     /// turn can replace its legacy file. State directories remain project-local.
     pub(super) fn preserve_legacy(&self, archive: &Archive) -> Result<()> {
-        let backend = self.backend_name();
-        if self.book.is_some() || archive.latest(backend).is_some() {
+        let backend = self.saved_backend();
+        if self.book.is_some() || archive.latest(backend)?.is_some() {
+            return Ok(());
+        }
+        // Earlier releases shared one legacy file across native backends.
+        // Once one of them has a current entry, that mirror belongs to it.
+        if !self.is_cli()
+            && (archive.latest("local")?.is_some() || archive.latest("openai")?.is_some())
+        {
             return Ok(());
         }
         let mut old = Book::new(backend, "Earlier session");
@@ -75,19 +90,21 @@ impl Session {
         {
             return Ok(());
         }
-        let edits = match archive.edits(&self.root, changes) {
-            Ok(edits) => edits,
+        let (edits, incomplete) = match archive.edits(&self.root, changes) {
+            Ok(edits) => (edits, false),
             Err(e) => {
                 ui.notice(&format!("file rewind unavailable for this prompt: {e:#}"));
-                Vec::new()
+                (Vec::new(), true)
             }
         };
-        let backend = self.backend_name();
+        let backend = self.saved_backend();
         let book = self.book.get_or_insert_with(|| Book::new(backend, prompt));
+        book.info.backend = backend.to_owned();
         book.points.push(Checkpoint {
             prompt: clean(prompt),
             before,
             edits,
+            incomplete,
         });
         book.position = position;
         archive.save(book)
@@ -148,7 +165,7 @@ impl Session {
         self.can_switch()?;
         let backend = book.info.backend.as_str();
         ensure!(
-            self.backend_name() == backend
+            self.saved_backend() == backend
                 || (!self.is_cli() && matches!(backend, "openai" | "chatgpt")),
             "session {} uses {backend}. Open it with atelier --resume {}",
             book.info.id,
@@ -192,7 +209,7 @@ impl Session {
         } else {
             notice
         };
-        let description = format!("{label} · {} · {}", book.info.id, clean(&book.info.title));
+        let description = format!("{label} · {}", book.info.id);
         self.book = Some(book);
         Ok(description)
     }
@@ -294,6 +311,10 @@ impl Session {
         let edits = if kind == "chat" {
             vec![]
         } else {
+            ensure!(
+                !points.iter().any(|p| p.incomplete),
+                "file history is incomplete here. Use /rewind {n} chat"
+            );
             archive.plan(&self.root, points)?
         };
         if kind == "files" {
@@ -336,6 +357,7 @@ impl Session {
                 prompt: format!("Restore files before prompt {n}"),
                 before: book.position.clone(),
                 edits: undo.clone(),
+                incomplete: false,
             });
         } else {
             book.position = target;

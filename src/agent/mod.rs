@@ -1860,13 +1860,29 @@ impl Session {
     /// Load a previously-saved conversation for this project (for `--continue`).
     /// Returns a one-line description of what was restored.
     pub fn resume(&mut self) -> String {
-        if let Ok(archive) = crate::session::archive::Archive::at(&self.root)
-            && let Some(id) = archive.latest(self.backend_name())
-        {
-            return self
-                .select_saved(&id, false)
-                .unwrap_or_else(|e| format!("could not resume {id}: {e:#}"));
+        self.try_resume()
+            .unwrap_or_else(|e| format!("could not resume: {e:#}"))
+    }
+
+    /// Stop a program or managed owner before it sends a context-free
+    /// prompt when the conversation it was asked to continue is damaged.
+    pub(crate) fn try_resume(&mut self) -> Result<String> {
+        if let Ok(archive) = crate::session::archive::Archive::at(&self.root) {
+            if let Some(id) = archive.latest(self.saved_backend())? {
+                return self
+                    .select_saved(&id, false)
+                    .context("resuming the current conversation");
+            }
+            if !self.is_cli()
+                && (archive.latest("local")?.is_some() || archive.latest("openai")?.is_some())
+            {
+                return Ok("no current session for this backend, starting fresh".into());
+            }
         }
+        Ok(self.resume_legacy())
+    }
+
+    fn resume_legacy(&mut self) -> String {
         if self.is_codex() {
             self.codex = None;
             self.codex_thread = crate::session::load_codex(&self.root);
@@ -1907,7 +1923,7 @@ impl Session {
             && let Ok(archive) = crate::session::archive::Archive::at(&self.root)
             && self.preserve_legacy(&archive).is_ok()
         {
-            let _ = archive.reset(self.backend_name());
+            let _ = archive.reset(self.saved_backend());
             let _ = crate::session::reset(&self.root, self.backend_name());
         }
         self.reset_view();

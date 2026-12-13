@@ -1397,9 +1397,17 @@ Two methods are answered on any owner's socket, without `initialize`:
 | `session/yield` | Params `{"by": "who asks"}`. The owner stops, saves and exits within two seconds (`{"grace_ms": 2000}`): the first step of a [take-over](sessions.md#one-session-one-owner). The session is free when the owner's claim on the directory has ended, which is when its process has |
 
 `initialize` makes the connection a remote if `owner/status` reports
-`remote: true`. Sessions owned by `serve`, `acp` or `--print` keep their
-existing protocol client in control and answer with `-32011`. Builds
-without the terminal interface also answer with `-32011` for line REPLs.
+`remote: true`. Sessions owned by `serve`, `acp` or `--print` normally answer
+with `-32011`. Builds without the terminal interface also answer with
+`-32011` for line REPLs.
+
+With [`--manager-requests`](manager.md#programs-and-editors),
+`owner/status.request_only` and the `shared.request_only` field from
+`initialize` are true. The remote can read status and answer pending
+`question/request` and `approval/request` calls. The program keeps the
+transcript. Other control methods such as `turn/start`, `command/run`
+and `settings/set` return `-32601`. The optional `conversation_id` in
+`owner/status` and `session/status` identifies the saved conversation.
 
 ```json
 {"protocol":1,"atelier":{"version":"0.1.2"},

@@ -249,7 +249,7 @@ pub fn run(args: &[String]) -> Result<u8> {
             };
             let mut session = with_local(open(backend, mode, None, false)?, local)?;
             if took_over {
-                eprintln!("{}", session.resume());
+                eprintln!("{}", session.try_resume()?);
             }
             #[cfg(unixlike)]
             if cli.manager_requests {
@@ -316,7 +316,7 @@ pub fn run(args: &[String]) -> Result<u8> {
     if let Some((id, fork)) = cli.saved {
         eprintln!("{}", session.select_saved(&id, fork)?);
     } else if resume {
-        eprintln!("{}", session.resume());
+        eprintln!("{}", session.try_resume()?);
     }
     #[cfg(unixlike)]
     if cli.manager_requests {

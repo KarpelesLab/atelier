@@ -280,7 +280,7 @@ fn host(args: &[String]) -> Result<()> {
     if let Some((id, fork)) = selected {
         session.select_saved(id, fork)?;
     } else {
-        session.resume();
+        session.try_resume()?;
     }
     session.start_hooks(false);
     crate::tui::run_session(session, true)
