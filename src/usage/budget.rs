@@ -17,6 +17,7 @@ struct Account {
     limit: f64,
     warned: bool,
     announced_stop: bool,
+    invalid_cli_price: Option<String>,
 }
 
 /// Identifies a local refusal, so the agent can save the finished steps
@@ -46,6 +47,7 @@ impl Budget {
         };
         let account = guard.get_or_insert_default();
         account.prices = prices.to_vec();
+        account.invalid_cli_price = None;
         if !limit.is_finite() || limit < 0.0 {
             account.limit = 0.0;
             return Some(
@@ -64,6 +66,11 @@ impl Budget {
         let Some(account) = guard.as_ref() else {
             return Ok(());
         };
+        if let Some(model) = &account.invalid_cli_price {
+            return Err(BudgetError(format!(
+                "invalid [[price]] for {model}. The session budget requires finite, non-negative prices"
+            )));
+        }
         let Some(price) = price_of(&account.prices, provider, model) else {
             return Ok(());
         };
@@ -86,11 +93,35 @@ impl Budget {
         Ok(())
     }
 
+    /// A CLI can pick a different model or start a subagent mid-turn. Once
+    /// the budget is exhausted, stop the whole next turn, including workers
+    /// whose model is unknown until they finish.
+    pub(crate) fn check_cli(&self, provider: &str, model: &str) -> Result<(), BudgetError> {
+        self.check(provider, model)?;
+        if let Some((spent, limit)) = self.progress()
+            && spent >= limit
+        {
+            return Err(BudgetError(format!(
+                "session budget exhausted ({spent} spent, limit {limit}). No request sent to {provider}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn charge(&self, record: &Record) {
         let mut guard = self.account();
         if let Some(account) = guard.as_mut()
             && let Some(price) = price_of(&account.prices, &record.provider, &record.model)
         {
+            // A CLI can report a model we could not validate before launch.
+            // An invalid price must never lower the account or turn it NaN.
+            if [price.input, price.output, price.cached.unwrap_or_default()]
+                .iter()
+                .any(|r| !r.is_finite() || *r < 0.0)
+            {
+                account.invalid_cli_price = Some(format!("{}/{}", record.provider, record.model));
+                return;
+            }
             // Compensated summation keeps ten charges of 0.1 from leaving
             // the account just below 1.0 and admitting an eleventh.
             let due = cost_of(record, price) - account.roundoff;
@@ -145,6 +176,7 @@ mod tests {
             completion_tokens,
             cached_tokens: 0,
             duration_ms: 0,
+            reported_cost_usd: None,
         }
     }
 
@@ -224,6 +256,8 @@ mod tests {
         }
         assert_eq!(budget.progress(), Some((1.0, 1.0)));
         assert!(budget.check("env", "test").is_err());
+        assert!(budget.check_cli("claude", "unknown").is_err());
+        assert!(budget.check_cli("codex", "unknown").is_err());
     }
 
     #[test]

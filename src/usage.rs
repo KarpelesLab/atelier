@@ -25,9 +25,9 @@
 //! changing a price re-prices history, and a model without a price simply
 //! has no cost.
 //!
-//! The Claude backend makes no requests of its own — `claude` does, and
-//! bills them itself — so it writes nothing here; `/usage` shows the token
-//! counts claude reports.
+//! CLI backends report usage in batches. Each record is a new usage report
+//! for one model. Keep the CLI's own USD estimate separate from configured
+//! prices, which can use any currency.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -43,6 +43,7 @@ use crate::provider::Usage;
 use crate::settings::{PriceConfig, Settings};
 
 mod budget;
+pub(crate) mod cli;
 pub(crate) use budget::{Budget, BudgetError};
 
 /// How far back `atelier stats` looks unless told.
@@ -73,6 +74,9 @@ pub struct Record {
     pub cached_tokens: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Provider-reported USD estimate, independent of configured prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
 }
 
 /// The requests this process has made, for `/usage`.
@@ -83,8 +87,6 @@ pub fn record(provider: &str, model: &str, usage: Option<&Usage>, took: Duration
     record_with_budget(provider, model, usage, took, None);
 }
 
-/// Chat-completions providers share the session's spending limit. Account
-/// for a response before attempting the best-effort write to the log.
 pub(crate) fn record_with_budget(
     provider: &str,
     model: &str,
@@ -104,7 +106,13 @@ pub(crate) fn record_with_budget(
         completion_tokens: u64::from(usage.completion_tokens),
         cached_tokens: u64::from(usage.cached_tokens),
         duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+        reported_cost_usd: None,
     };
+    log_record(record, budget);
+}
+
+/// Account for a response before attempting the best-effort write to the log.
+fn log_record(record: Record, budget: Option<&Budget>) {
     if let Some(budget) = budget {
         budget.charge(&record);
     }
@@ -224,6 +232,7 @@ struct Totals {
     /// are: with `priced < requests` the cost is a lower bound.
     cost: f64,
     priced: u64,
+    reported_cost_usd: Option<f64>,
 }
 
 impl Totals {
@@ -233,6 +242,9 @@ impl Totals {
         self.completion_tokens += record.completion_tokens;
         self.cached_tokens += record.cached_tokens;
         self.duration_ms += record.duration_ms;
+        if let Some(usd) = record.reported_cost_usd {
+            *self.reported_cost_usd.get_or_insert(0.0) += usd;
+        }
         if let Some(price) = price {
             self.cost += cost_of(record, price);
             self.priced += 1;
@@ -248,6 +260,7 @@ impl Totals {
             "cached_tokens": self.cached_tokens,
             "duration_ms": self.duration_ms,
             "cost": (self.priced > 0).then_some(self.cost),
+            "reported_cost_usd": self.reported_cost_usd,
             "priced_requests": self.priced,
         })
     }
@@ -351,10 +364,15 @@ fn table(title: &str, group: &BTreeMap<String, Totals>) -> Vec<String> {
             "{name:<width$}  {requests:>8}  {prompt:>12}  {cached:>12}  {completion:>12}  {cost:>10}"
         )
     };
+    let show_usd = group.values().any(|t| t.reported_cost_usd.is_some());
     let header = ["requests", "prompt", "cached", "completion", "cost"].map(String::from);
-    let mut out = vec![row(title, header)];
+    let mut header = row(title, header);
+    if show_usd {
+        header.push_str("  reported USD");
+    }
+    let mut out = vec![header];
     for (name, t) in group {
-        out.push(row(
+        let mut line = row(
             name,
             [
                 t.requests.to_string(),
@@ -363,41 +381,48 @@ fn table(title: &str, group: &BTreeMap<String, Totals>) -> Vec<String> {
                 t.completion_tokens.to_string(),
                 t.cost_text(),
             ],
-        ));
+        );
+        if show_usd {
+            let usd = t
+                .reported_cost_usd
+                .map_or_else(|| "-".into(), |v| format!("{v:.6}"));
+            line.push_str(&format!("  {usd:>12}"));
+        }
+        out.push(line);
     }
     out
 }
 
 /// `/usage`: this session's requests per model, with cost where a price is
-/// known. With the Claude backend, the counts claude reported (`context` at
-/// its latest request, `output` over the session).
-pub fn session_report(
-    prices: &[PriceConfig],
-    claude: bool,
-    context: u32,
-    output: u64,
-) -> Vec<String> {
-    if claude {
-        return vec![
+/// known. Also show CLI context and output counters when applicable.
+pub fn session_report(prices: &[PriceConfig], cli: bool, context: u32, output: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    if cli {
+        out.extend([
             "Token usage reported by the CLI".to_string(),
             format!("  context at the latest request: {context} tokens"),
             format!("  output this session:           {output} tokens"),
-        ];
+        ]);
     }
     let stats = session_stats(prices);
     if stats.total.requests == 0 {
-        return vec!["no model requests made yet this session".to_string()];
+        if !cli {
+            out.push("no model requests made yet this session".to_string());
+        }
+        return out;
     }
-    let mut out = table("model", &stats.by_model);
+    out.extend(table("model", &stats.by_model));
     if stats.by_model.len() > 1 {
         let total = BTreeMap::from([("total".to_string(), stats.total.clone())]);
         // Its rows only: the header is already there.
         out.extend(table("model", &total).split_off(1));
     }
-    out.push(format!(
-        "time waiting on the model: {:.1}s",
-        stats.total.duration_ms as f64 / 1000.0
-    ));
+    if stats.total.duration_ms != 0 {
+        out.push(format!(
+            "reported model time: {:.1}s",
+            stats.total.duration_ms as f64 / 1000.0
+        ));
+    }
     out
 }
 
@@ -410,13 +435,9 @@ fn session_stats(prices: &[PriceConfig]) -> Stats {
 /// What `/usage` reports ([`session_report`]), as data: the session's
 /// requests per model and in total, with cost where a price is known, next
 /// to the token counts the session keeps (`context` at its latest request,
-/// `output` over the session). With the Claude backend there are only
-/// those: claude makes the requests, and `by_model` is empty.
-pub fn session_data(prices: &[PriceConfig], claude: bool, context: u32, output: u64) -> Value {
-    let stats = match claude {
-        true => Stats::default(),
-        false => session_stats(prices),
-    };
+/// `output` over the session).
+pub fn session_data(prices: &[PriceConfig], _cli: bool, context: u32, output: u64) -> Value {
+    let stats = session_stats(prices);
     let by_model: Vec<Value> = stats
         .by_model
         .iter()
@@ -511,6 +532,7 @@ mod tests {
             completion_tokens: tokens[1],
             cached_tokens: tokens[2],
             duration_ms: 10,
+            reported_cost_usd: None,
         }
     }
 

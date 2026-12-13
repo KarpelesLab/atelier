@@ -739,13 +739,15 @@ This session's model requests, tokens and cost — `/usage`.
 | `context_tokens`, `output_tokens` | As in `session/status`'s `usage` |
 | `by_model[]` | One row per `provider/model` this process sent requests to — subagents', the reviewer's and summaries' included |
 | `requests`, `prompt_tokens`, `completion_tokens` | Summed over the row. `prompt_tokens` includes `cached_tokens`, the part the provider served from its cache |
-| `duration_ms` | Time spent waiting on the model |
+| `duration_ms` | Time spent waiting on the model, zero where the CLI gives no attributable duration |
 | `cost` | From the [`[[price]]`](configuration.md#usage-and-cost-price-atelier-stats-usage) tables; `null` when no request of the row has a price. With `priced_requests` < `requests` it is a lower bound |
+| `reported_cost_usd` | Sum of the USD estimates supplied by the CLI, or `null` if none. Can cover only some rows. Kept separate from configured prices. |
 | `total` | The same sums over all rows |
-| `budget` | Present when the user sets a [session spending limit](configuration.md#session-spending-limit). `spent` and `limit` are numbers in the currency of `[[price]]` for priced chat requests. |
+| `budget` | Present when the user sets a [session spending limit](configuration.md#session-spending-limit). `spent` and `limit` are numbers in the currency of `[[price]]` for priced requests and CLI usage reports. |
 
-With either CLI backend, `by_model` is empty and `total` holds zeros.
-`context_tokens` and `output_tokens` are the counts the CLI reported.
+For CLI backends, `requests` counts distinct usage reports per model. A
+single report can cover several internal model calls. `context_tokens` and
+`output_tokens` are the main conversation's counters.
 
 ### `memory/list`
 
