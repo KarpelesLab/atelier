@@ -1376,13 +1376,6 @@ mod tests {
         let listed = BashOutputTool.call(&mut ctx, json!({})).unwrap();
         assert!(listed.contains(&id), "{listed}");
 
-        // Waiting without an id targets the latest job (tests share the job
-        // registry, so maybe another test's), not the listing.
-        let out = BashOutputTool
-            .call(&mut ctx, json!({"wait_ms": 1}))
-            .unwrap();
-        assert!(out.starts_with("[job-"), "{out}");
-
         assert!(
             BashKillTool
                 .call(&mut ctx, json!({"id": id}))

@@ -3861,6 +3861,39 @@ fn a_background_job_that_ends_mid_turn_is_announced_to_the_model_once() {
     assert_eq!(stdout.matches("<background-job").count(), 0, "{stdout}");
 }
 
+/// Use a process of its own for the implicit job id. In a shared registry
+/// this call could consume the output of a concurrent test's latest job.
+#[cfg(unix)]
+#[test]
+fn waiting_without_an_id_reads_the_latest_background_job() {
+    let dir = unique_dir("latest-job");
+    let mock = Mock::start(Arc::new(|n| match n {
+        0 => tool_calls_response(&[
+            (
+                "first",
+                "bash",
+                serde_json::json!({"command":"echo older","background":true}),
+            ),
+            (
+                "last",
+                "bash",
+                serde_json::json!({"command":"echo latest","background":true}),
+            ),
+        ]),
+        1 => json_tool_call("read", "bash_output", serde_json::json!({"wait_ms":10000})),
+        _ => text_response("seen"),
+    }));
+    let out = run_atelier(&mock.base_url(), &dir, &[], Some("run both\n"));
+    assert!(out.status.success(), "{out:?}");
+    let results = messages_of(&request(&mock.body(2)), "tool");
+    let last = results.last().unwrap();
+    assert!(
+        last.contains("[job-2:") && last.contains("latest"),
+        "{last}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Background jobs that notify 2 — between turns. A job that ends while the
 /// session is idle does not wake the model: nothing is requested until the
 /// user's next prompt, and that prompt carries the notice in front of it.
