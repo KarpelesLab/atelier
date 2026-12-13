@@ -1,11 +1,11 @@
-//! atelier's own tools, offered to claude over MCP.
+//! atelier's own tools, offered to CLI backends over MCP.
 //!
-//! claude reaches extra tools only through MCP servers it launches itself,
-//! but atelier's tools need the live session: the project root they're
+//! The CLI can launch a separate MCP server, but atelier's tools need
+//! the live session: the project root they're
 //! confined to, the read-tracking that guards edits, the approval prompt and
-//! the "always allow" list. So the server claude launches is only a relay:
+//! the "always allow" list. So the server the CLI launches is only a relay:
 //! `atelier mcp-serve <socket>` ([`relay`]) connects back to the atelier
-//! process that started claude, over a Unix socket in a private directory,
+//! process that started it, over a Unix socket in a private directory,
 //! and pipes MCP's stdio JSON-RPC through it. The protocol is answered here,
 //! in the original process: `initialize` and `tools/list` directly, and
 //! `tools/call` by handing the call to the bridge's event loop
@@ -13,7 +13,7 @@
 //! interface — mid-turn or while idle — and sends back the result.
 //!
 //! The relay authenticates with a random token, passed to it through the
-//! environment of the MCP server entry atelier gives claude; connections
+//! environment of the MCP server entry atelier gives the CLI; connections
 //! that don't present it are dropped.
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -80,7 +80,7 @@ impl Host {
         Ok(Self { dir, socket, token })
     }
 
-    /// The `--mcp-config` entry that makes claude launch the relay.
+    /// The stdio server entry that launches the relay.
     pub fn mcp_entry(&self) -> Result<Value> {
         let exe = crate::app::helper_exe().context("locating the atelier executable")?;
         Ok(json!({
@@ -161,7 +161,7 @@ fn handle(
     server::answer(msg, listing, call)
 }
 
-/// `atelier mcp-serve <socket>`: what claude launches. Connects to the
+/// `atelier mcp-serve <socket>`: what the CLI launches. Connects to the
 /// atelier process listening on `socket`, authenticates, and pipes stdio
 /// through until either side closes.
 pub fn relay(socket: &str) -> Result<()> {

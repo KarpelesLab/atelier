@@ -66,11 +66,9 @@
 //! tasks running, or on an explicit `/new force` / repeated quit.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -81,8 +79,11 @@ use crate::permissions;
 use crate::provider::ToolSpec;
 use crate::settings::Settings;
 
+use crate::cli_bridge::Process;
 #[cfg(unixlike)]
-mod host;
+use crate::cli_bridge::host;
+pub(crate) use crate::cli_bridge::new_uuid;
+pub use crate::cli_bridge::{Incoming, ToolHost};
 #[cfg(unixlike)]
 pub use host::relay;
 
@@ -158,9 +159,6 @@ continue the interrupted work or start anything new. Background agents and \
 tasks are still running; leave them alone. Reply with one short line saying \
 where you stopped.";
 
-/// Keep this much of the child's stderr for error messages.
-const STDERR_TAIL: usize = 4096;
-
 /// The `result` subtype claude ends a turn with when `--max-turns` ran out
 /// (such a result carries no text, so the subtype is what gets reported).
 const MAX_TURNS_RESULT: &str = "error_max_turns";
@@ -205,17 +203,11 @@ pub struct Launch<'a> {
 
 /// A running `claude` child speaking stream-json.
 pub struct Bridge {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    /// Everything the event loop acts on: the child's output lines (read
-    /// continuously by a thread) and calls to atelier's tools (from the MCP
-    /// host).
-    incoming: Receiver<Incoming>,
     /// Serves atelier's tools to claude; `None` when there are none to offer
     /// (or no Unix sockets).
     #[cfg(unixlike)]
     _host: Option<host::Host>,
-    stderr: Arc<Mutex<String>>,
+    process: Process,
     /// Claude's session id, from the `init` event (stable across turns).
     session_id: Option<String>,
     /// Model actually serving the session, from the `init` event.
@@ -287,34 +279,6 @@ pub struct ModelChoice {
     pub description: String,
 }
 
-/// What the bridge's event loop receives.
-pub enum Incoming {
-    /// One line of the child's stdout.
-    Line(String),
-    /// The child's stdout closed: it exited.
-    Closed,
-    /// claude called one of atelier's tools.
-    #[cfg(unixlike)]
-    Call(host::ToolRequest),
-}
-
-/// Runs atelier's tools for claude: the session's tool registry and approval
-/// policy, driven with the interface of whichever loop receives the call.
-pub trait ToolHost {
-    /// Whether a call claude wants to make with one of its own tools may
-    /// run, under the session's permission rules and mode — asking the user
-    /// when they say to. `Err` is the reason given to claude.
-    fn permit(&mut self, req: permissions::Request, ui: &mut dyn Ui) -> Result<(), String>;
-    /// Run tool `name` (asking approval if its policy says so), returning
-    /// its output and whether it succeeded.
-    fn call(
-        &mut self,
-        name: &str,
-        arguments: Value,
-        ui: &mut dyn Ui,
-    ) -> (crate::tools::ToolOutput, bool);
-}
-
 /// How atelier's tools appear in claude: `mcp__atelier__<tool>`.
 #[cfg(unixlike)]
 const TOOL_PREFIX: &str = "mcp__atelier__";
@@ -384,57 +348,17 @@ impl Bridge {
         if let Some(cfg) = mcp {
             cmd.args(["--mcp-config", &cfg.to_string()]);
         }
-        let mut child = cmd
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| {
+        let process =
+            Process::spawn(cmd.current_dir(root), "claude", tx, incoming).with_context(|| {
                 format!(
                     "launching '{}' (is Claude Code installed? set ATELIER_CLAUDE_BIN to its path)",
                     launch.bin
                 )
             })?;
-        let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().context("claude stdout")?);
-        std::thread::spawn(move || {
-            for line in stdout.lines() {
-                let Ok(line) = line else { break };
-                if tx.send(Incoming::Line(line)).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(Incoming::Closed);
-        });
-        // Drain stderr in the background so the child can't block on a full
-        // pipe; keep the tail for error reports.
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut pipe) = child.stderr.take() {
-            let sink = Arc::clone(&stderr);
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = pipe.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if s.len() > STDERR_TAIL {
-                        let cut = s.len() - STDERR_TAIL;
-                        let cut = (cut..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(0);
-                        s.drain(..cut);
-                    }
-                }
-            });
-        }
         Ok(Self {
-            child,
-            stdin,
-            incoming,
+            process,
             #[cfg(unixlike)]
             _host: host,
-            stderr,
             session_id: launch.resume.map(str::to_owned),
             model: None,
             tool_names: HashMap::new(),
@@ -485,7 +409,7 @@ impl Bridge {
 
     /// Whether the child is still running.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.process.child.try_wait(), Ok(None))
     }
 
     /// Send one user turn (`content`: a string or an array of content blocks)
@@ -506,7 +430,7 @@ impl Bridge {
         };
         self.send_user(content, &st.awaiting[0])?;
         while !st.done {
-            match self.incoming.recv_timeout(POLL) {
+            match self.process.incoming.recv_timeout(POLL) {
                 Ok(inc) => self.receive(inc, ui, host, Some(&mut st))?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the bridge holds no sender"),
@@ -535,7 +459,7 @@ impl Bridge {
     pub fn pump(&mut self, ui: &mut dyn Ui, host: &mut dyn ToolHost) -> Result<bool> {
         let mut any = false;
         loop {
-            match self.incoming.try_recv() {
+            match self.process.incoming.try_recv() {
                 Ok(inc) => {
                     any = true;
                     self.receive(inc, ui, host, None)?;
@@ -557,7 +481,7 @@ impl Bridge {
         let quiet = Duration::from_millis(1500);
         loop {
             let wait = if self.background > 0 { POLL } else { quiet };
-            match self.incoming.recv_timeout(wait) {
+            match self.process.incoming.recv_timeout(wait) {
                 Ok(inc) => self.receive(inc, ui, host, None)?,
                 Err(RecvTimeoutError::Timeout) if self.background == 0 => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -571,7 +495,7 @@ impl Bridge {
     /// meanwhile is rendered as [`pump`](Self::pump) would.
     pub fn models(&mut self, ui: &mut dyn Ui, host: &mut dyn ToolHost) -> Result<Vec<ModelChoice>> {
         if self.models.is_none() {
-            self.write(&json!({
+            self.process.write(&json!({
                 "type": "control_request",
                 "request_id": new_uuid(),
                 "request": { "subtype": "initialize" },
@@ -582,7 +506,7 @@ impl Bridge {
                 if left.is_zero() {
                     bail!("claude did not list its models");
                 }
-                match self.incoming.recv_timeout(left.min(POLL)) {
+                match self.process.incoming.recv_timeout(left.min(POLL)) {
                     Ok(inc) => self.receive(inc, ui, host, None)?,
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
@@ -609,7 +533,7 @@ impl Bridge {
                 }
                 Ok(())
             }
-            Incoming::Closed => bail!("claude exited{}", self.stderr_note()),
+            Incoming::Closed => bail!("claude exited{}", self.process.stderr_note()),
             #[cfg(unixlike)]
             Incoming::Call(req) => {
                 // The call already shows as claude's tool use; this just runs it.
@@ -682,7 +606,7 @@ impl Bridge {
             Event::Background(n) => self.background = n,
             Event::Permission(req) => {
                 let answer = answer_permission(&req, ui, host);
-                self.write(&answer)?;
+                self.process.write(&answer)?;
             }
             Event::Lifecycle { uuid, state } => {
                 if let Some(st) = turn
@@ -782,7 +706,7 @@ impl Bridge {
     fn stop(&mut self, st: &mut TurnState, ui: &mut dyn Ui) -> Result<()> {
         let id = new_uuid();
         self.send_user(Value::from(STOP_MESSAGE), &id)?;
-        self.write(&json!({
+        self.process.write(&json!({
             "type": "control_request",
             "request_id": new_uuid(),
             "request": { "subtype": "interrupt", "send_now": true, "message_uuid": id },
@@ -884,41 +808,13 @@ impl Bridge {
     }
 
     fn send_user(&mut self, content: Value, uuid: &str) -> Result<()> {
-        self.write(&json!({
+        self.process.write(&json!({
             "type": "user",
             "uuid": uuid,
             "message": { "role": "user", "content": content },
             "parent_tool_use_id": null,
             "session_id": self.session_id.clone().unwrap_or_default(),
         }))
-    }
-
-    fn write(&mut self, v: &Value) -> Result<()> {
-        let stdin = self.stdin.as_mut().context("claude stdin closed")?;
-        writeln!(stdin, "{v}")
-            .and_then(|_| stdin.flush())
-            .with_context(|| format!("writing to claude{}", self.stderr_note()))
-    }
-
-    fn stderr_note(&self) -> String {
-        let s = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
-        let s = s.trim();
-        if s.is_empty() {
-            String::new()
-        } else {
-            format!(": {s}")
-        }
-    }
-}
-
-impl Drop for Bridge {
-    /// Ends the child and everything running in it, background agents
-    /// included. Callers only drop a bridge with no background work, or on
-    /// the user's explicit request (see the module docs).
-    fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -975,37 +871,6 @@ pub fn model_listing(
         "/model <name> switches: claude restarts with --model, resuming this conversation".into(),
     );
     out
-}
-
-/// A random (v4-format) uuid, without pulling in a crate: std's per-instance
-/// random hasher keys, mixed with a counter and the clock.
-pub(crate) fn new_uuid() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let word = || {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        h.write_u128(nanos);
-        h.finish()
-    };
-    let n = (u128::from(word()) << 64) | u128::from(word());
-    // Version 4, RFC 4122 variant.
-    let n = (n & !(0xf << 76) | (0x4 << 76)) & !(0x3 << 62) | (0x2 << 62);
-    let h = format!("{n:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    )
 }
 
 /// Build the `--mcp-config` JSON for atelier's configured servers, or `None`
