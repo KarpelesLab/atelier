@@ -131,13 +131,13 @@ pub(super) fn ask(live: &Live, gone: &mut dyn FnMut() -> bool) -> Result<Asked> 
     intro.extend(describe(live).into_iter().map(|l| format!("  {l}")));
     if !choices.contains(&Choice::Attach) {
         let why = match live.record.kind {
-            Kind::Terminal | Kind::Managed if cfg!(tui) => {
+            Kind::Terminal | Kind::Repl | Kind::Managed if cfg!(tui) => {
                 "it does not answer as one that takes remotes"
             }
-            Kind::Terminal | Kind::Managed => {
+            Kind::Terminal | Kind::Repl | Kind::Managed => {
                 "this build has no terminal interface to be a remote with"
             }
-            _ => "only terminal and managed sessions take remotes",
+            _ => "only terminal, REPL and managed sessions take remotes",
         };
         intro.push(format!("  (remote control is not offered: {why})"));
     }

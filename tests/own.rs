@@ -1534,7 +1534,7 @@ fn serve_puts_the_choice_to_its_client() {
     assert_eq!(data["owner"]["pid"], owner.pid());
     assert_eq!(data["owner"]["kind"], "repl");
     assert_eq!(data["owner"]["busy"], false);
-    assert_eq!(data["choices"], json!(["take_over", "cancel"]));
+    assert_eq!(data["choices"], json!(["attach", "take_over", "cancel"]));
     let refused = client.call("turn/start", json!({"text": "hi"}));
     assert_eq!(refused["error"]["code"], SESSION_IN_USE, "{refused}");
     client.result("shutdown", json!({}));
@@ -2607,18 +2607,13 @@ fn remotes_learn_that_the_owner_is_gone() {
     remote.closed();
     assert_eq!(owner.exit(), 0);
     wait_owner(&dir, next.pid());
-    // The line REPL that took it takes no remote, and says so.
-    let mut refused = Remote::connect(&dir);
-    let no = refused.call("initialize", json!({}));
-    assert_eq!(no["error"]["code"], -32011, "{no}");
-    assert!(
-        no["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("the line REPL"),
-        "{no}"
-    );
+    // The new line REPL is a fresh owner with a fresh set of remotes.
+    next.wait_for("type a message");
+    let mut attached = Remote::attach(&dir, false);
+    attached.result("turn/start", json!({"text":"say reattached"}));
+    assert_eq!(attached.turn().0, "re: reattached");
     assert_eq!(next.finish(), 0);
+    assert_eq!(attached.notification("session/closed")["reason"], "ended");
 
     let mut owner = Term::owner(&mock, &dir, &[]);
     let remote = Remote::attach(&dir, false);
@@ -3012,13 +3007,17 @@ fn a_remote_terminal_outlives_nothing_and_ends_nothing() {
 fn attach_needs_an_owner_that_takes_remotes() {
     let mock = echo();
     let dir = project("no-remote");
-    let mut owner = Piped::repl(&mock, &dir, &[]);
+    let mut owner = Client::spawn(&mock, &dir, &[]);
+    owner.result("initialize", json!({}));
     let mut remote = Term::start(&mock, &dir, &["--attach"]);
     assert_eq!(remote.exit(), EXIT_IN_USE);
     // The PTY reader may still be draining the child's last output.
-    remote.wait_for("it takes no remote. Attach to a terminal or managed session");
+    remote.wait_for("it takes no remote. Attach to a terminal, REPL or managed session");
     let said = remote.text();
-    assert!(said.contains(&format!("pid {}", owner.pid())), "{said}");
+    assert!(
+        said.contains(&format!("pid {}", owner.piped.pid())),
+        "{said}"
+    );
     // The question does not offer it either, and says why.
     let mut asking = Term::start(&mock, &dir, &[]);
     asking.wait_for("(answer with a number)");
@@ -3030,7 +3029,7 @@ fn attach_needs_an_owner_that_takes_remotes() {
     );
     assert!(
         asked.contains(
-            "(remote control is not offered: only terminal and managed sessions take remotes)"
+            "(remote control is not offered: only terminal, REPL and managed sessions take remotes)"
         ),
         "{asked}"
     );
@@ -3043,7 +3042,8 @@ fn attach_needs_an_owner_that_takes_remotes() {
         out.is_empty() && err.contains("it takes no remote"),
         "{err}"
     );
-    assert_eq!(owner.finish(), 0);
+    owner.result("shutdown", json!({}));
+    assert_eq!(owner.piped.exit(), 0);
 
     let mut alone = Term::start(&mock, &dir, &["--attach"]);
     alone.wait_for("/help for commands");
@@ -3221,6 +3221,7 @@ fn manager_observes_each_owner_once_without_registering_or_attaching() {
     let mut cmd = atelier(&mock.base_url(), &other, &[]);
     cmd.env("ATELIER_COORDINATOR_DIR", coord_dir(&dir));
     let mut repl = Piped::spawn(cmd);
+    repl.wait_for("type a message");
     wait_until("two sessions", || {
         board(&mock, &dir)["sessions"].as_array().unwrap().len() == 2
     });
@@ -3233,13 +3234,88 @@ fn manager_observes_each_owner_once_without_registering_or_attaching() {
     assert_eq!(a["remote"], true);
     assert_eq!(a["model"], "mock");
     assert_eq!(b["kind"], "repl");
-    assert_eq!(b["remote"], false);
+    assert_eq!(b["remote"], true);
     assert!(!owner.text().contains("attached"));
     assert_eq!(mock.requests(), 0);
     repl.line("/quit");
     assert_eq!(repl.exit(), 0);
     owner.line("/quit");
     assert_eq!(owner.exit(), 0);
+}
+
+#[test]
+fn remote_work_cannot_consume_a_repl_line_as_approval() {
+    let mock = Mock::scripted(|_, body| {
+        if last_user(body).ends_with("another turn") {
+            return answer("piped prompt");
+        }
+        if after_tool(body) {
+            return answer("handled");
+        }
+        tool_calls(&[("cmd", "bash", json!({"command":"echo ran > unexpected"}))])
+    });
+    let dir = project("repl-approval");
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env_remove("ATELIER_APPROVE");
+    let mut owner = Piped::spawn(cmd);
+    owner.wait_for("type a message");
+    let mut remote = Remote::attach(&dir, false);
+    remote.result("turn/start", json!({"text":"run"}));
+    let ask = remote.request("approval/request");
+    owner.line("another turn"); // 'a' would approve for all future calls too
+    owner.wait_for("Reply from Atelier Manager");
+    remote.answer(&ask, json!({"decision":"deny"}));
+    assert_eq!(remote.turn().0, "handled");
+    assert_eq!(remote.turn().0, "piped prompt");
+    assert_eq!(owner.finish(), 0);
+    assert!(!dir.join("unexpected").exists());
+}
+
+#[test]
+fn manager_answers_repl_and_leaves_piped_prompts_in_order() {
+    let mock = Mock::scripted(|_, body| {
+        let prompt = last_user(body);
+        if !prompt.ends_with("pick") {
+            let text = prompt.lines().last().unwrap_or_default();
+            return answer(&format!("received {text}"));
+        }
+        if after_tool(body) {
+            return answer("answer recorded");
+        }
+        tool_calls(&[(
+            "q",
+            "ask",
+            json!({"question":"Which one?", "options":["first", "second"]}),
+        )])
+    });
+    let dir = project("manager-repl");
+    let mut owner = Piped::repl(&mock, &dir, &[]);
+    owner.line("pick");
+    owner.wait_for("? Which one?");
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("1 waiting");
+    manager.keys(b"\r");
+    manager.wait_for("? Which one?");
+    manager.line("2");
+    owner.wait_for("answered at remote");
+    manager.wait_for("answer recorded");
+    manager.line("remote work");
+    owner.wait_for("received remote work");
+    manager.keys(b"\x04");
+    manager.wait_for("Back in Manager");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    owner.line("local one");
+    owner.line("local two");
+    owner.line("/config");
+    assert_eq!(owner.finish(), 0);
+    let output = owner.stdout();
+    assert!(output.contains("received local one"), "{output}");
+    assert!(output.contains("received local two"), "{output}");
+    assert!(output.contains("settings:"), "{output}");
+    assert!(!output.contains("\x1b[?25"), "{output}");
+    assert_eq!(mock.requests(), 5);
+    assert!(mock.body(1).contains("second"));
 }
 
 #[test]

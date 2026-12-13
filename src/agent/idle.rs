@@ -258,7 +258,7 @@ impl Session {
 static LINES: OnceLock<Mutex<Receiver<String>>> = OnceLock::new();
 
 /// What became of waiting for a line.
-pub(super) enum Line {
+pub(crate) enum Line {
     Typed(String),
     /// Nothing yet.
     Pending,
@@ -282,7 +282,7 @@ fn lines() -> &'static Mutex<Receiver<String>> {
 }
 
 /// The next line of standard input, waiting at most `wait` for it.
-pub(super) fn wait_line(wait: Duration) -> Line {
+pub(crate) fn wait_line(wait: Duration) -> Line {
     let rx = lines().lock().unwrap_or_else(|p| p.into_inner());
     match rx.recv_timeout(wait) {
         Ok(line) => Line::Typed(line),

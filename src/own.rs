@@ -728,7 +728,7 @@ mod imp {
                     let unable = if !matches!(kind, Kind::Terminal | Kind::Serve) {
                         Some("--attach needs a terminal (or serve, for a program) to attach from")
                     } else if !takes_remotes(&live) {
-                        Some("it takes no remote. Attach to a terminal or managed session")
+                        Some("it takes no remote. Attach to a terminal, REPL or managed session")
                     } else {
                         None
                     };

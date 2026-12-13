@@ -116,7 +116,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::agent::{self, Session, Ui};
+use crate::agent::{self, Session, Ui, idle};
 use crate::events;
 use crate::own::remote;
 use crate::permissions::Mode;
@@ -159,35 +159,42 @@ const TYPING_POLL: Duration = Duration::from_millis(5);
 const IDLE_POLL: Duration = Duration::from_millis(200);
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// Drive a session through the inline terminal interface.
-pub fn run(session: Session) -> Result<()> {
-    // The inline UI needs a real terminal (raw mode, key events). When stdin or
-    // stdout is redirected — piped input, captured output, a test harness — fall
-    // back to the plain line REPL, which reads stdin to EOF.
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return agent::repl(session);
-    }
+/// The session host has one event pump. Only the local input and display
+/// differ. A managed session has no local input or display.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Front {
+    Terminal,
+    Repl,
+    Managed,
+}
 
+/// Drive a session with a terminal, or a plain line REPL on pipes.
+pub fn run(session: Session) -> Result<()> {
     run_session(session, false)
 }
 
-/// Managed sessions use the same event pump and approval flows. They
-/// receive input only from remotes, with no physical terminal of their own.
 pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
-    // Raw mode from here; the guard restores the terminal on every exit path,
-    // including `?` early-returns and panics (its `Drop` runs while unwinding).
-    let guard = (!managed).then(RawGuard::enable).transpose()?;
-    // And on the one exit that unwinds nothing: the session taken over
-    // while a turn would not let go (see `own`).
-    crate::own::on_forced_exit(|| {
-        let mut out = io::stdout();
-        let _ = write!(out, "{}{}\r\n", term::RESET, term::SHOW_CURSOR);
-        let _ = out.flush();
-        term::restore();
-    });
-
+    let front = if managed {
+        Front::Managed
+    } else if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Front::Terminal
+    } else {
+        Front::Repl
+    };
+    let guard = if front == Front::Terminal {
+        let guard = RawGuard::enable()?;
+        crate::own::on_forced_exit(|| {
+            let mut out = io::stdout();
+            let _ = write!(out, "{}{}\r\n", term::RESET, term::SHOW_CURSOR);
+            let _ = out.flush();
+            term::restore();
+        });
+        Some(guard)
+    } else {
+        None
+    };
     let mut r = Renderer::new();
-    r.managed = managed;
+    r.front = front;
     let mut turn: u32 = 0;
     r.status = build_status(&session, turn);
     // A session this process owns is shared with the remotes that attach
@@ -199,9 +206,13 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
         let _ = writeln!(io::stdout(), "{}", serde_json::json!({"ready":true}));
         let _ = io::stdout().flush();
     }
-    r.push_line("atelier — /help for commands, /quit to exit".into(), true);
-    for line in session.connect_configured_mcp() {
-        r.push_line(line, true);
+    if front == Front::Repl {
+        agent::start_repl(&mut session);
+    } else {
+        r.push_line("atelier — /help for commands, /quit to exit".into(), true);
+        for line in session.connect_configured_mcp() {
+            r.push_line(line, true);
+        }
     }
     r.refresh()?;
     // (Again: the servers' tools are the session's now.)
@@ -214,6 +225,7 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
             taken = Some(by);
             break;
         }
+        r.reserve_lines = false;
         // Whatever was queued during the last turn is served first, in order,
         // exactly as if it had just been typed (echoed, then dispatched).
         // A prompt the session starts by itself (see `agent::idle`) is
@@ -236,6 +248,11 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
                 Idle::Yield | Idle::Queued => continue,
                 // Ctrl-D: exits, unless that would stop claude's background
                 // work and this is the first attempt.
+                Idle::Exit if front == Front::Repl => {
+                    // A pipe reaching EOF cannot confirm another quit.
+                    session.wait_background(&mut TuiUi { r: &mut r })?;
+                    break;
+                }
                 Idle::Exit => {
                     if session.confirm_quit(&mut TuiUi { r: &mut r }) {
                         break;
@@ -247,6 +264,9 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
         };
         r.refresh()?;
 
+        // A script feeding the owner cannot know that a remote submitted
+        // work. Its next prompt must never double as approval for that work.
+        r.reserve_lines = front == Front::Repl && matches!(from, From::Remote(_));
         let trimmed = input.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -282,7 +302,11 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
         // `r` is free again in the match arms.
         let outcome = if as_is {
             agent::Dispatch::Expanded(trimmed.clone().into())
-        } else if matches!(from, From::Typed) && trimmed == "/workers" && r.editor.is_empty() {
+        } else if front == Front::Terminal
+            && matches!(from, From::Typed)
+            && trimmed == "/workers"
+            && r.editor.is_empty()
+        {
             // The alternate screen belongs to this terminal. Attached
             // clients get the same information in the command transcript.
             if let Err(e) = workers::run(&mut session, &mut r) {
@@ -323,6 +347,15 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
             // The settings screen is this terminal's.
             agent::Dispatch::Config => match &asked {
                 Some(asked) => answer(asked, false, "config"),
+                None if front == Front::Repl => {
+                    let mut ui = TuiUi { r: &mut r };
+                    for line in agent::config_summary(&session) {
+                        ui.info(&line);
+                    }
+                    ui.info(
+                        "(edit atelier.toml or use /model, /review; the TUI has a full editor)",
+                    );
+                }
                 None => {
                     config::run(&mut session)?;
                     r.status = build_status(&session, turn);
@@ -369,6 +402,11 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
                 let result = run_turn(&mut session, &mut r, prompt, started);
                 session.leave_turn_model(entered);
                 result?;
+                if front == Front::Repl
+                    && let Some(summary) = session.usage_summary()
+                {
+                    eprintln!("{}[{summary}]{}", term::DIM, term::RESET);
+                }
                 // Usage counters moved; recompute the strip now that we can
                 // borrow the session again.
                 r.status = build_status(&session, turn);
@@ -466,8 +504,12 @@ enum Idle {
 /// output the session produces on its own (claude reporting on background
 /// work) is rendered above the prompt.
 fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle> {
+    if r.front == Front::Repl {
+        print!("{PROMPT}");
+        io::stdout().flush()?;
+    }
     loop {
-        if r.managed && remote::closing() {
+        if r.front == Front::Managed && remote::closing() {
             return Ok(Idle::Exit);
         }
         if crate::own::yielding().is_some() {
@@ -486,9 +528,16 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             0 => IDLE_POLL,
             _ => KEY_POLL,
         };
-        let Some(event) = r.poll(wait)? else {
+        // On a pipe complete lines may always be waiting. Service peers and
+        // background jobs before reading another one so they cannot starve.
+        let event = if r.front == Front::Repl {
+            None
+        } else {
+            r.poll(wait)?
+        };
+        let Some(event) = event else {
             if session.poll_background(&mut TuiUi { r: &mut *r }) {
-                if r.managed {
+                if r.front != Front::Terminal {
                     host::publish(session);
                 }
                 r.status = build_status(session, turn);
@@ -501,13 +550,24 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
                 r.refresh()?;
             }
             if let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice) {
-                r.push_line(format!("! {notice}"), true);
-                r.refresh()?;
+                if r.front == Front::Repl {
+                    eprintln!("{notice}");
+                } else {
+                    r.push_line(format!("! {notice}"), true);
+                    r.refresh()?;
+                }
             }
             // Never under the user's fingers: not while a line is being typed.
             let typing = !r.editor.is_empty();
             if let Some(prompt) = session.idle_tick(typing, &mut TuiUi { r: &mut *r }) {
                 return Ok(Idle::Start(prompt));
+            }
+            if r.front == Front::Repl {
+                match idle::wait_line(wait) {
+                    idle::Line::Typed(line) => return Ok(Idle::Line(line)),
+                    idle::Line::Closed => return Ok(Idle::Exit),
+                    idle::Line::Pending => {}
+                }
             }
             continue;
         };
@@ -650,6 +710,7 @@ fn run_turn(
     r.refresh()?;
 
     // Lent to the worker for the length of the turn.
+    let console = r.front != Front::Repl;
     let lent = &mut *session;
     let result = std::thread::scope(|s| {
         s.spawn(move || {
@@ -660,6 +721,7 @@ fn run_turn(
                 queue,
                 keys,
                 stop,
+                console,
                 cwd,
             };
             let outcome = lent.send(input, &mut ui).map_err(|e| format!("{e:#}"));
@@ -776,7 +838,11 @@ fn pump(
             match events.try_recv() {
                 Ok(UiEvent::Finished(outcome)) => {
                     if let Err(e) = outcome {
-                        r.push_line(format!("error: {e}"), false);
+                        if r.front == Front::Repl {
+                            eprintln!("error: {e}");
+                        } else {
+                            r.push_line(format!("error: {e}"), false);
+                        }
                         r.turn_error = Some(e);
                     }
                     return Ok(());
@@ -878,6 +944,7 @@ fn apply_event(r: &mut Renderer, ev: UiEvent) {
         }
         UiEvent::Info(t) => r.emit_block(&t, false),
         UiEvent::Activity(t) => r.emit_block(&t, true),
+        UiEvent::Notice(t) if r.front == Front::Repl => eprintln!("{t}"),
         UiEvent::Notice(t) => r.emit_block(&format!("! {t}"), false),
         UiEvent::Subconscious(t) => r.emit_block(&format!("💭 {t}"), true),
         UiEvent::Delivered(t) => {
@@ -888,7 +955,14 @@ fn apply_event(r: &mut Renderer, ev: UiEvent) {
         UiEvent::AskApproval { tool, arguments } => {
             let args = truncate_tail_head(&arguments, 200);
             r.emit_block(&format!("⚠ allow tool '{tool}'?  {args}"), false);
-            r.emit_block("   [y] once   [a] always   [n] deny", false);
+            r.emit_block(
+                if r.reserve_lines {
+                    "   Reply from Atelier Manager or an attached terminal."
+                } else {
+                    "   [y] once   [a] always   [n] deny"
+                },
+                false,
+            );
             r.approval_pending = true;
         }
         UiEvent::AskUser(question) => r.ask(question),
@@ -912,6 +986,7 @@ struct ChanUi {
     queue: Queue,
     keys: Keys,
     stop: Arc<AtomicBool>,
+    console: bool,
     /// The project root, for the paths of the file changes remotes are
     /// told of.
     cwd: std::path::PathBuf,
@@ -1061,7 +1136,7 @@ impl Ui for ChanUi {
     }
     /// Somebody is at the keyboard, and it can be handed over.
     fn command_console(&mut self) -> bool {
-        true
+        self.console
     }
     fn command_event(&mut self, event: CommandEvent) {
         // The remotes that show a command's terminal are its screen too.
@@ -1131,7 +1206,9 @@ struct ScrollLine {
 
 /// Owns the live region and the append-only commit queue.
 struct Renderer {
-    managed: bool,
+    front: Front,
+    /// The REPL's next local line belongs to a later prompt.
+    reserve_lines: bool,
     editor: LineEditor,
     /// The status strip contents (recomputed per turn).
     status: String,
@@ -1177,7 +1254,8 @@ struct Renderer {
 impl Renderer {
     fn new() -> Self {
         Self {
-            managed: false,
+            front: Front::Terminal,
+            reserve_lines: false,
             editor: LineEditor::new(),
             status: String::new(),
             scroll: Vec::new(),
@@ -1197,13 +1275,36 @@ impl Renderer {
         }
     }
 
-    fn poll(&self, wait: Duration) -> io::Result<Option<Event>> {
-        if self.managed {
-            std::thread::sleep(wait);
-            Ok(None)
-        } else {
-            term::poll(wait)
+    fn poll(&mut self, wait: Duration) -> io::Result<Option<Event>> {
+        match self.front {
+            Front::Terminal => return term::poll(wait),
+            Front::Managed => {}
+            Front::Repl if self.reserve_lines => {}
+            // Consume a piped line during a turn only when asked for input.
+            // Otherwise the next prompt must wait until this turn ends.
+            Front::Repl
+                if self.working.is_none() || self.approval_pending || self.question.is_some() =>
+            {
+                let key = match idle::wait_line(wait) {
+                    idle::Line::Pending => return Ok(None),
+                    idle::Line::Closed => Key::Ctrl('c'),
+                    idle::Line::Typed(line) if self.question.is_some() => {
+                        for c in line.chars() {
+                            self.editor.insert(c);
+                        }
+                        Key::Enter
+                    }
+                    idle::Line::Typed(line) => match line.trim().chars().next() {
+                        Some(c @ ('y' | 'Y' | 'a' | 'A')) => Key::Char(c),
+                        _ => Key::Char('n'),
+                    },
+                };
+                return Ok(Some(Event::Key(key)));
+            }
+            Front::Repl => {}
         }
+        std::thread::sleep(wait);
+        Ok(None)
     }
 
     /// Whether the running command has the keyboard.
@@ -1294,7 +1395,7 @@ impl Renderer {
                 // The model said the user will have to type. The keyboard
                 // is handed over at once only if nothing is being typed:
                 // a half-written message must not end up in a program.
-                if interactive && !self.managed && self.editor.is_empty() {
+                if interactive && self.front == Front::Terminal && self.editor.is_empty() {
                     let _ = self.attach();
                 } else if interactive {
                     self.push_line(
@@ -1367,6 +1468,12 @@ impl Renderer {
         for line in question.lines() {
             self.push_line(line, false);
         }
+        if self.reserve_lines {
+            self.push_line(
+                "   Reply from Atelier Manager or an attached terminal.".into(),
+                false,
+            );
+        }
         self.question = Some(question);
     }
 
@@ -1375,7 +1482,9 @@ impl Renderer {
     /// the hint are printed and the question stays pending (`None`).
     fn answer(&mut self, line: &str) -> Option<Answer> {
         let question = self.question.take()?;
-        self.push_line(format!("{PROMPT}{line}"), false);
+        if self.front != Front::Repl {
+            self.push_line(format!("{PROMPT}{line}"), false);
+        }
         match question.parse(line) {
             Ok(answer) => Some(answer),
             Err(why) => {
@@ -1438,6 +1547,14 @@ impl Renderer {
 
     /// Queue a whole line for the scrollback.
     fn push_line(&mut self, text: String, dim: bool) {
+        if self.front == Front::Repl {
+            if dim {
+                println!("{}{text}{}", term::DIM, term::RESET);
+            } else {
+                println!("{text}");
+            }
+            return;
+        }
         self.scroll.push(ScrollLine { text, dim });
     }
 
@@ -1458,6 +1575,14 @@ impl Renderer {
     /// Feed streamed text, splitting on newlines. Complete lines are committed
     /// to scrollback; the trailing fragment stays `pending` and is shown live.
     fn emit(&mut self, text: &str, dim: bool) {
+        if self.front == Front::Repl {
+            if dim {
+                print!("{}{text}{}", term::DIM, term::RESET);
+            } else {
+                print!("{text}");
+            }
+            return;
+        }
         // A style change mid-stream forces the current fragment to commit so a
         // single scrollback line never mixes reasoning and answer styling.
         if dim != self.pending_dim && !self.pending.is_empty() {
@@ -1476,6 +1601,10 @@ impl Renderer {
     /// Emit text that should be committed in full immediately (tool activity,
     /// notices) rather than left dangling as a live fragment.
     fn emit_block(&mut self, text: &str, dim: bool) {
+        if self.front == Front::Repl {
+            self.push_line(text.to_owned(), dim);
+            return;
+        }
         self.emit(text, dim);
         self.commit_pending_if_any();
     }
@@ -1484,7 +1613,10 @@ impl Renderer {
     /// scrollback above it. This is the sole routine that upholds the
     /// append-only invariant; see the module docs.
     fn refresh(&mut self) -> io::Result<()> {
-        if self.managed {
+        if self.front == Front::Repl {
+            return io::stdout().flush();
+        }
+        if self.front == Front::Managed {
             self.scroll.clear();
             self.pending.clear();
             return Ok(());
@@ -1622,7 +1754,11 @@ impl Ui for TuiUi<'_> {
     }
     fn notice(&mut self, text: &str) {
         remote::event("notice", || events::text(text));
-        self.r.emit_block(&format!("! {text}"), false);
+        if self.r.front == Front::Repl {
+            eprintln!("{text}");
+        } else {
+            self.r.emit_block(&format!("! {text}"), false);
+        }
         let _ = self.r.refresh();
     }
     fn subconscious(&mut self, text: &str) {

@@ -118,11 +118,11 @@ or, to join the session rather than take it:
 
   | Field | Meaning |
   |-------|---------|
-  | `owner.pid`, `kind`, `tty`, `since` | The process that has the session, what kind of run it is (`terminal`, `repl`, `print`, `serve`, `acp`), the terminal it is on, and when it started (Unix seconds) |
+  | `owner.pid`, `kind`, `tty`, `since` | The process that has the session, what kind of run it is (`terminal`, `managed`, `repl`, `print`, `serve`, `acp`), the terminal it is on, and when it started (Unix seconds) |
   | `owner.answers` | It answered when asked what it is doing. `false`: the four fields below are `null` |
   | `owner.busy`, `jobs`, `agents` | A turn is in progress; background `bash` jobs running; background subagents running |
   | `owner.client` | For a `serve` owner, the client driving it (`name version`), which a take-over cuts off |
-  | `owner.remote` | It takes remotes: it is a terminal interface |
+  | `owner.remote` | Whether this owner accepts remote controls |
   | `choices` | What can be done from here: `attach` is `session/attach` (only when `owner.remote`), `take_over` is `session/take_over`, `cancel` is `shutdown` |
 
 - **`session/attach`** (no params) makes this process a pipe to the owner
@@ -1120,7 +1120,7 @@ codes are stable:
 | `-32004` | background running | Unforced `shutdown` with background tasks running. `data: {"background": n}` |
 | `-32005` | already initialized | A second `initialize` |
 | `-32006` | no command | [`command/input`](#commandinput) with no command running on a terminal |
-| `-32011` | no remote | [A shared session](#a-session-shared-with-its-terminal): `initialize` on the socket of an owner that takes no remote (anything but a terminal interface), or one that is being taken over |
+| `-32011` | no remote | [A shared session](#a-session-shared-with-its-terminal): `initialize` on the socket of an owner that takes no remote or is being taken over |
 | `-32010` | session in use | Another atelier owns this directory's session: any method before a choice is made. `data: {"owner", "choices"}`; see [A session that is in use](#a-session-that-is-in-use) |
 | `-32020` | unauthorized | [`--listen`](#listening-on-a-socket) on TCP: the connection's first line was not the token. `"id": null`; the connection is closed |
 | `-32021` | too many sessions | [`--listen`](#listening-on-a-socket): `--max-sessions` connections are being served already. `"id": null`; the connection is closed |
@@ -1347,10 +1347,14 @@ WebSocket upgrade, or not version 13 — this port serves no pages), `400`.
 
 ## A session shared with its terminal
 
-The terminal interface does not keep its session to itself. While it runs,
-other front ends can attach to it and be **remotes** of the same live
-session: they are shown what happens in it, whoever caused it, and what
-they send is served as if it had been typed at the terminal that owns it.
+Terminal, managed and line REPL sessions accept **remotes** in builds with
+the terminal interface. A remote sees what happens in the session and can
+send work or answer a pending question or approval. The owner keeps its
+local interface. A REPL still reads one line at a time, reserves following
+lines for subsequent prompts unless asked for input, and exits on EOF.
+When a remote sends work to a REPL, answer requests for that turn in
+Manager or another remote. Piped input stays queued for the next local
+prompt and is never handed to a command's terminal.
 This is how a second `atelier` in the same directory becomes a remote
 control of the first (see [One session, one
 owner](sessions.md#one-session-one-owner)), and a program can do the same.
@@ -1383,9 +1387,10 @@ Two methods are answered on any owner's socket, without `initialize`:
 | `owner/status` | `{"pid", "kind", "since", "tty", "version", "busy", "jobs", "agents", "client", "remote", "remotes"}`: who the owner is and what it has going, as [`-32010`'s `owner`](#a-session-that-is-in-use) reports it; `remote` says whether it takes remotes, `remotes` how many are attached |
 | `session/yield` | Params `{"by": "who asks"}`. The owner stops, saves and exits within two seconds (`{"grace_ms": 2000}`): the first step of a [take-over](sessions.md#one-session-one-owner). The session is free when the owner's claim on the directory has ended, which is when its process has |
 
-`initialize` makes the connection a remote. Only a **terminal interface**
-takes remotes: an owner that is the line REPL, `serve`, `acp` or a `--print`
-run answers it with `-32011`.
+`initialize` makes the connection a remote if `owner/status` reports
+`remote: true`. Sessions owned by `serve`, `acp` or `--print` keep their
+existing protocol client in control and answer with `-32011`. Builds
+without the terminal interface also answer with `-32011` for line REPLs.
 
 ```json
 {"protocol":1,"atelier":{"version":"0.1.2"},
