@@ -18,6 +18,7 @@ next session that needs you.
 | Enter | Open the selected session as a [remote](sessions.md#one-session-one-owner) |
 | m | Send a literal prompt, or steer the turn currently in progress |
 | n | Start a managed session in a project directory |
+| h | Browse saved conversations for a directory, then press Enter to resume or f to fork |
 | x then y | Close the selected managed session if idle |
 | r | Refresh now |
 | q or Esc | Leave the dashboard and keep the sessions running |
@@ -34,16 +35,43 @@ request, and the first answer settles it. Opening the dashboard alone never
 answers a request or attaches a client. In a remote, use slash commands or
 type a follow-up as usual. **Ctrl-D** on an empty prompt returns to Manager.
 
-Terminal and managed sessions accept remotes. Entries marked **view only**
-include sessions controlled by an editor, a program or a line REPL, as well
-as coordinator peers without a remote interface. A disconnected owner can
-also be temporarily unavailable. Manager never takes over a project.
+Terminal, managed and line REPL sessions accept remotes in terminal
+builds. With a piped REPL, requests for work sent from Manager are
+answered remotely. Local input stays queued for the owner. Closing
+the input pipe ends the REPL. A disconnected owner can be temporarily
+unavailable. Manager never takes over a project.
+
+## Programs and editors
+
+By default, a program or editor handles its own requests and Manager
+shows the session as **view only**. To answer questions and approvals
+in Manager, start the program with `--manager-requests`.
+
+```sh
+atelier --print --manager-requests --approval-timeout 120 "Investigate the failing test"
+atelier serve --manager-requests
+atelier acp --manager-requests
+```
+
+In this mode the program still provides prompts and receives results.
+Manager receives requests for human decisions. Use **w** then **Enter**
+to answer. An attached client can only inspect status and answer requests.
+It receives no program transcript. It cannot send work, steer, interrupt
+or change settings. The first valid
+answer settles the request. A disconnect from Manager leaves the request
+pending. Use `--approval-timeout SECONDS` to bound the wait. Without a
+timeout a request can wait indefinitely. A timeout declines the request.
+This option needs a Unix coordinator and applies to stdio sessions.
+A print run using the option claims the project while it runs.
 
 ## Managed sessions
 
 A managed session runs in its own local process. It uses the project's
 normal [backend selection](configuration.md), trust and permissions. It
-resumes the saved conversation if one exists. Use `/new` in a remote to
+resumes the current conversation if one exists. For a particular saved
+conversation use **h**, enter its directory, select a row with the arrow
+keys, then press **Enter** or **f**. In an open session use
+[`/resume`, `/fork` or `/rewind`](sessions.md). Use `/new` in a remote to
 start a fresh conversation. If a process already owns the project, select
 that session instead.
 
@@ -56,8 +84,12 @@ Sessions do not restart automatically after the host reboots.
 Claude and Codex keep their own transcripts. For these backends a managed
 session keeps up to 64 KiB of the latest reply in memory for clients
 joining after the turn. This excerpt is replaced when the next turn begins.
-Detached replies have been tested with a scripted Codex server. The
-end-to-end check with signed-in Claude and Codex CLIs is still pending.
+Detached replies, dashboard reopening and remote transcripts have been
+verified with signed-in Codex and Claude Code. To repeat with local mock
+model servers, run `cargo test --test own manager_installed_clis_detached_replies -- --ignored`.
+The live check spends model quota. Run it with
+`ATELIER_LIVE_MANAGER=codex cargo test --test own manager_live_cli_detached_reply -- --ignored`
+or set `ATELIER_LIVE_MANAGER=claude`.
 
 ## Snapshots
 
@@ -68,7 +100,8 @@ atelier manager --json
 
 Piping `atelier manager` also gives a text snapshot. JSON contains
 `connected` and a `sessions` array. Each row has the process ID, project,
-state, whether remote control is available, running job counts and any
+state, saved `conversation_id` when available, `remote` and `request_only`
+flags, running job counts and any
 available previews. Treat snapshots as private. They can contain prompts,
 replies, questions, errors and local paths.
 

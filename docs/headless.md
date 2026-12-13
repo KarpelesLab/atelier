@@ -19,6 +19,11 @@ atelier --continue -p "keep going"                    # resume the saved session
 atelier -p -- "--verbose is ignored, why?"            # after --, nothing is an option
 ```
 
+On Unix, add [`--manager-requests`](manager.md#programs-and-editors)
+to handle tool approvals and questions in Atelier Manager. The original
+client controls prompts and receives the results. The optional
+`--approval-timeout SECONDS` bounds the wait for an answer.
+
 ## Flags
 
 | Flag | Meaning |

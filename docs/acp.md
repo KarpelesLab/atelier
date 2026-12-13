@@ -14,6 +14,11 @@ atelier acp [--mode MODE] [--max-turns N]
 Each session uses normal [main AI selection](configuration.md#main-ai).
 Omit `--max-turns` when using [Codex](codex.md).
 
+On Unix, add [`--manager-requests`](manager.md#programs-and-editors)
+to handle tool approvals and questions in Atelier Manager. The original
+client controls prompts and receives the results. The optional
+`--approval-timeout SECONDS` bounds the wait for an answer.
+
 | Flag | Meaning |
 |------|---------|
 | `--mode MODE` | The [permission mode](permissions.md) sessions start in: `plan`, [`delegate`](workers.md) (default in Git projects), `ask-edits`, `auto-edit` (default elsewhere), `yolo`. The editor can switch it |
@@ -283,7 +288,7 @@ the capability, a paragraph in the answer.
 
 | | |
 |---|---|
-| `session/load`, `session/resume`, `session/list`, `session/close`, `session/delete` | Not advertised. atelier keeps one saved conversation per directory (`--continue`), with no id a client could ask for, and cannot replay it as updates |
+| `session/load`, `session/resume`, `session/list`, `session/close`, `session/delete` | The editor starts a live session with `session/new`. Saved [Atelier conversations](sessions.md) are selected outside the ACP session lifecycle |
 | `terminal/*` | Never used |
 | Typing to a running command | No mechanism in ACP: commands are not interactive (`atelier serve` has [one](protocol.md#typing-to-a-command)) |
 | `authenticate`, `logout` | No authentication methods |

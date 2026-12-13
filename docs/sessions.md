@@ -1,12 +1,73 @@
-# Sessions: persistence, `--continue`, and compaction
+# Saved conversations, checkpoints and compaction
 
-The conversation — the rolling summary of older turns plus the recent message
-history — lives in `agent::Session` in memory and is mirrored to disk so a run
-can be resumed later.
+## Choosing a conversation
+
+Each project can hold multiple saved conversations. List them in the
+project directory, then substitute one of the printed IDs for `ID`.
+
+```sh
+atelier sessions
+atelier sessions --json
+atelier --resume ID
+atelier --fork ID -p "Try the other approach"
+atelier serve --resume ID
+```
+
+`--continue` opens the current conversation for the selected backend.
+`--resume ID` opens a particular conversation and selects its backend.
+`--fork ID` creates a separate conversation from the same point. Both
+commands make the selected conversation current. A fork shares the
+working directory and project memory with its source. Use
+[Azusa workers](workers.md) for isolated code changes.
+
+From a terminal or a Manager remote, `/sessions` and `/resume` list the
+IDs, backend, turn count and title. An asterisk marks the current entry.
+Use `/rename Parser cleanup`, `/resume ID`, `/fork ID` or just `/fork`
+to branch the current conversation. To change backends, open the saved
+ID from the command line. Switching clears the active goal, loops,
+staged images and file read tracking. Finish background agents first.
+In [Manager](manager.md), press **h** to open a saved conversation.
+
+## Restoring a checkpoint
+
+Run `/rewind` or `/undo` to list prompts. The number selects the state
+**before** that prompt. Preview with `/rewind 3 both`. After checking
+the paths, use `/rewind 3 both --confirm` to restore on a new branch.
+The original conversation stays in `/sessions`.
+
+| Choice | What gets restored |
+|---|---|
+| `chat` | Conversation context only |
+| `files` | Tracked file contents only, keeping the conversation |
+| `both` (default) | Conversation context and tracked file contents |
+
+File restore covers text changes of up to 1 MiB per side reported by
+Atelier file tools, including calls through the CLI relay. A shell command,
+a CLI's native editor, an external program and a worker merge can change
+files outside this record. Use Git for those changes. File restore
+checks every affected file against the recorded content before writing.
+It refuses later edits, symlinks, Git metadata, denied paths and writes
+in `plan` or `delegate` mode. Restoring a file restores text only. Empty
+directories, permissions of deleted files and other metadata are outside
+the checkpoint.
+
+Codex and Claude keep their own conversations. A fork or chat rewind
+uses the provider's fork operation at the next prompt. Leave the original
+provider transcript in place. A rewind into a CLI transcript requires the
+provider's corresponding turn or message ID. Earlier versions may lack
+that information.
 
 ## On-disk format
 
-Saved to `session.json` in the project's [state
+The `conversations/` directory holds a manifest for each saved ID,
+the current ID per backend and a shared store of messages and tracked
+file contents keyed by SHA-256. It also holds prompt excerpts and CLI
+session and turn identifiers. Treat this directory as private. It can
+contain earlier versions of deleted data. Saved conversations and
+checkpoints remain on disk until removed.
+
+Atelier also mirrors the current native conversation to `session.json`
+in the project's [state
 directory](#where-atelier-keeps-a-projects-state) (`session::SESSION_FILE`)
 — not in the project — written after **every completed turn**
 (`Session::persist`, called once a model response arrives with no further
@@ -37,7 +98,8 @@ project's path:
 
 ```
 $XDG_STATE_HOME/atelier/projects/<project>/     (else ~/.local/state/atelier/projects/<project>/)
-├─ session.json      the conversation, for --continue
+├─ conversations/    saved IDs, checkpoints, messages and file contents
+├─ session.json      current native conversation
 ├─ claude-session    the Claude backend's session id
 ├─ codex-thread      the Codex backend's thread id
 ├─ todos.json        the todo tool's list
@@ -78,11 +140,10 @@ atelier --continue          # or -c
 atelier --continue --print "keep going"   # resume, then run one prompt headlessly
 ```
 
-`main` checks for `--continue`/`-c` anywhere in `argv` and, if present, calls
-`Session::resume()` before handing off to the TUI/REPL/`--print`. This loads
-the saved `session.json` into `summary`/`history` and prints `resumed session
-(N message(s))` to stderr. Without the flag, every run starts with empty
-history (even if a session file exists — it is only loaded on request).
+Atelier loads the indexed conversation, falling back to the older
+`session.json`, `claude-session` or `codex-thread` if needed. Without a
+selection, a run starts with empty history and saves a new conversation
+after a prompt.
 
 A program driving the session (`atelier serve --continue`) has seen none of
 the resumed conversation's events; it asks for it with
@@ -93,7 +154,7 @@ the resumed conversation's events; it asks for it with
 Run [`atelier manager`](manager.md) from any directory to see running
 sessions, answer pending requests or open a project in the background.
 
-A project has one saved session, so one atelier at a time works on it. The
+One process at a time owns a project’s active conversation. The
 first to start **owns** it for as long as it runs; one started in the same
 directory while it does is told so, and chooses. (Which atelier that is,
 the [coordinator](coordinator.md) knows; nothing is written in the project
@@ -175,10 +236,12 @@ Fixed the off-by-one in `parser::nested`.
 Several remotes may be attached at once; each is numbered, and they see
 one another's lines as they see the owner's.
 
-A **terminal interface** or **managed session** accepts remote control. A
-session an editor or a program drives (`serve`, `acp`), a `--print` run and
-the line REPL take no remote: the question then offers the other two
-choices and says why. The remote is the same user on the same machine —
+Terminal, managed and line REPL sessions accept remotes in a build
+with the terminal interface. On a piped REPL, prompts started by a remote
+receive answers through remotes. EOF on the owning pipe ends the REPL.
+Programs can route approvals and questions through
+[Manager](manager.md#programs-and-editors) with `--manager-requests`.
+The remote is the same user on the same machine —
 the owner's socket is the only gate (see [How it is
 recorded](#how-it-is-recorded)) — so it may do what the owner's terminal
 may.
@@ -269,10 +332,10 @@ Those that work on the project's saved session:
 | Run | Owns the session |
 |-----|------------------|
 | `atelier` (the terminal interface, or the line REPL when input is not a terminal) | yes |
-| `atelier --print --continue` | yes, for as long as it runs |
+| `atelier --print` with `--continue`, `--resume`, `--fork` or `--manager-requests` | yes, for as long as it runs |
 | `atelier serve`, and a connection of `serve --listen --continue` | yes |
 | `atelier acp` | yes, from each of the editor's `session/new`, in the directory it names — one in another directory than the first is run, and owned, by an `atelier acp` of its own ([acp](acp.md#sessions-and-directories)) |
-| `atelier --print` without `--continue` | no |
+| Other `atelier --print` runs | no |
 | A connection of `serve --listen` without `--continue` | no: the listener gives every connection a conversation of its own, several at once |
 | `atelier review`, `debug prompt`, `doctor`, `mcp`, `stats`, `trust`, … and atelier's own helper processes (subagents, the coordinator) | no |
 
@@ -355,10 +418,10 @@ its peers, has no name and receives no message.
 
 ## Starting over: `/new`
 
-The `/new` command (or a fresh run without `--continue`) discards the
-in-memory conversation: history, the rolling summary, any images staged with
-`/image` but not yet sent, and the per-turn context-dedup cache — and deletes
-the saved `session.json` (`Session::new_conversation`).
+`/new` clears the current conversation from the interface and resets its
+`--continue` selection. Earlier prompts and checkpoints remain available in
+`/sessions`. A fresh run without a session flag also starts with empty
+history.
 
 ## The shape of a request
 

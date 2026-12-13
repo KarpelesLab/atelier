@@ -47,7 +47,9 @@ project layout) — from a deliberately small terminal interface.
   worktrees — lives in a per-user directory named after the project's path
   (`~/.local/state/atelier/projects/-home-me-proj/`).
 - **Sessions persist and compact themselves.** Conversations are saved
-  there and resumable with `--continue`; once a
+  there. Use `atelier sessions` to find earlier conversations, `--resume ID`
+  to switch, `--fork ID` to branch, and `/rewind` to preview and restore
+  a checkpoint. Once a
   conversation grows past a token threshold, old tool output is pruned and,
   if needed, older turns become a structured hand-off summary (`/compact` on
   demand, `/context` to see where the window goes). One atelier at a time
@@ -129,11 +131,12 @@ first conversation, the REPL/TUI fallback).
 | [Embedding protocol](docs/protocol.md) | `atelier serve`: the session as JSON-RPC 2.0 over stdio, for editors and other front ends — start, steer and interrupt turns, answer approvals and questions, run commands; events, error codes, how ACP maps onto it; `--listen`: the same on a Unix socket or on loopback (lines or WebSocket, behind a token), a session per connection |
 | [Editors (ACP)](docs/acp.md) | `atelier acp`: atelier as an [Agent Client Protocol](https://agentclientprotocol.com) agent for Zed and other ACP editors — setup, tool calls and diffs, permission requests, modes, slash commands, files through the editor; what is and isn't supported |
 | [Atelier Manager](docs/manager.md) | Live dashboard, pending questions and approvals, follow-ups, managed project sessions and JSON snapshots |
-| [Sessions](docs/sessions.md) | Persistence, `--continue`/`/new`, one owner per project (remote control, take over, `--attach`/`--take-over`/`--cancel`), automatic compaction |
+| [Sessions](docs/sessions.md) | Saved conversations, forks, checkpoint restore, one owner per project (remote control, take over, `--attach`/`--take-over`/`--cancel`), automatic compaction |
 | [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log, [session budgets](docs/configuration.md#session-spending-limit) and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |
 | [Tools](docs/tools.md) | Every built-in tool's parameters and behavior |
 | [Memory](docs/memory.md) | What the agent remembers between sessions: the `memory` tool, where notes are kept, `/memory` |
 | [Custom commands](docs/commands.md) | Your own slash commands as Markdown files: `.atelier/commands/`, `$ARGUMENTS`/`$1`, `` !`command` `` output |
+| [Plugins](docs/plugins.md) | Manage Codex and Claude Code marketplaces or install native skill bundles |
 | [Skills](docs/skills.md) | `SKILL.md` directories the agent loads on demand: `.atelier/skills/` (also `.claude/skills/`, `.agents/skills/`), the `skill` tool, `/skills` |
 | [Loops](docs/loops.md) | `/loop <interval> <prompt>`: re-send a prompt every 30s, 5m, 1h… while the session is idle; how loops stop; cron + `--print` for real schedules |
 | [Goals](docs/goals.md) | `/goal <condition>` and `--goal`: keep the agent working until a condition holds, checked by a judge at each turn's end; `[goals]` bounds |

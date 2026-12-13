@@ -36,9 +36,10 @@ which executable Atelier found. A Codex session can launch
 - Atelier sends project context and instructions inside an
   `<atelier-context>` block when they change. Codex also loads its own
   instructions. `/image` attaches images to the next message.
-- `--continue` resumes the thread whose ID is in `codex-thread` in the
+- `--continue` resumes the current thread from the
   [project state directory](sessions.md#where-atelier-keeps-a-projects-state).
-  `/new` starts fresh. Codex stores and compacts the transcript.
+  `/new` starts fresh and preserves earlier [sessions](sessions.md).
+  Codex stores and compacts the transcript.
 - During tool calls, atelier can send queued messages to the active turn.
   Ctrl-C requests an interrupt. Closing the session ends the app-server
   process, including any work it still has running.

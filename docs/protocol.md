@@ -18,6 +18,12 @@ other half of the conversation: the same events, plus what a one-way stream
 cannot do — answer approval prompts, steer or interrupt a running turn, run
 slash commands.
 
+On Unix, add [`--manager-requests`](manager.md#programs-and-editors)
+to handle tool approvals and questions in Atelier Manager. The original
+client controls prompts and receives the results. The optional
+`--approval-timeout SECONDS` bounds the wait for an answer.
+This option applies to stdio sessions only.
+
 | Flag | Meaning |
 |------|---------|
 | `-c`, `--continue` | Resume this directory's saved session first (see [Sessions](sessions.md)) |
