@@ -2,13 +2,14 @@
 //! directory is mounted at /work. The checkout lives at its real path in
 //! the guest root. No fallback to host execution.
 
+mod environment;
 mod git;
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -314,6 +315,7 @@ impl WorkerTool {
                 }
             }
         }
+        let _environment = environment::prepare(&root, &share, job, &mut cmd)?;
         cmd.args(["--", "sh", "-ec", GUEST, "atelier-worker"])
             .arg(&home)
             .arg(&root)
@@ -442,8 +444,11 @@ struct Stage {
 
 impl Stage {
     fn new() -> Result<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let id = format!("{:08x}{now:024x}", std::process::id());
+        // Parallel jobs in the same process can start on the same clock tick.
+        use purecrypto::rng::{OsRng, RngCore};
+        let mut bytes = [0; 16];
+        OsRng.fill_bytes(&mut bytes);
+        let id = crate::update::hex(&bytes);
         let dir = std::env::temp_dir().join(format!("atelier-worker-{id}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unixlike)]

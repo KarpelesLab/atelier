@@ -39,6 +39,11 @@ the regression test on the result and show me the diff before merging.”
   [trust](trust.md) to switch back to host editing when delegation would
   otherwise be the default.
 
+The guest selects [development tools](worker-environments.md) from tracked
+manifests, including Rust, Go, Node.js, Python and C/C++ build tools. Test
+the available versions with `vm_test`. Package downloads for language
+dependencies remain offline.
+
 ## Working with a result
 
 The following tools are available in `delegate` mode. Normal permission
@@ -100,11 +105,14 @@ CLI binary and a copy of just these files when present.
 | Codex | `auth.json`, `config.toml` from `CODEX_HOME` or `~/.codex` | `api.openai.com`, `chatgpt.com`, `auth.openai.com` |
 | Claude | `.credentials.json`, `settings.json` from `CLAUDE_CONFIG_DIR` or `~/.claude` | `api.anthropic.com`, `platform.claude.com`, `console.anthropic.com` |
 
-The guest gets the same `HOME` path. Changes to its copy, including
-memories and token refreshes, are discarded. Host keychains, SSH agents,
+The guest gets the same `HOME` path. Profile changes and refreshed tokens
+are discarded. [Worker environments](worker-environments.md) keep build
+caches and agent memory directories on separate per-project disks for
+Codex, Claude and offline tests. Start Atelier with `ATELIER_WORKER_CACHE=0`
+for a fresh environment on every run. Host keychains, SSH agents,
 ambient API keys and other agents' state are unavailable. Use a dedicated
 CLI profile for sensitive accounts. **Code in a coding guest can read the
-copied credentials.** Review the profile and the project before approving
+copied credentials and save them to its disk.** Review the profile and the project before approving
 a worker. Tests run via `vm_test` and rebases use `--no-network` and
 receive no agent configuration. Projects that need external dependency
 downloads may need an offline build setup.

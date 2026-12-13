@@ -19,6 +19,7 @@ git config protocol.allow never
 git bundle unbundle /work/input.bundle >/dev/null
 git checkout -q -B worker "$start"
 base=$start
+[ "$job" = rebase ] || . /work/environment.sh
 case "$job" in
     test)
         cd "$project"
@@ -33,10 +34,12 @@ case "$job" in
         if [ "$job" = codex ]; then
             export CODEX_HOME="$HOME/.codex"
             cp -R /work/config "$CODEX_HOME"
+            worker_memory "$CODEX_HOME"
             /work/codex exec --ephemeral --dangerously-bypass-approvals-and-sandbox - </work/task
         else
             export CLAUDE_CONFIG_DIR="$HOME/.claude"
             cp -R /work/config "$CLAUDE_CONFIG_DIR"
+            worker_memory "$CLAUDE_CONFIG_DIR"
             export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
             # Azusa runs as guest root. Tell Claude it is inside the sandbox.
             IS_SANDBOX=1 /work/claude -p --no-session-persistence \
