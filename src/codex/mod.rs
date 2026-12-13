@@ -340,6 +340,24 @@ impl Bridge {
         ui: &mut dyn Ui,
         host: &mut dyn ToolHost,
     ) -> Result<()> {
+        let mut limit = None;
+        let result = self.drive(turn, ui, host, &mut limit);
+        // Preserve the reason for stopping even if the server rejects the
+        // interrupt, closes the pipe, or races it with a late completion.
+        if let Some(reason) = limit {
+            ui.turn_end();
+            return Err(reason);
+        }
+        result
+    }
+
+    fn drive(
+        &mut self,
+        turn: &mut events::Turn,
+        ui: &mut dyn Ui,
+        host: &mut dyn ToolHost,
+        limit: &mut Option<anyhow::Error>,
+    ) -> Result<()> {
         #[cfg(unixlike)]
         let relay = self.relay.is_some();
         #[cfg(not(unixlike))]
@@ -350,18 +368,33 @@ impl Bridge {
             .context("codex: missing turn id")?;
         turn.id = Some(id.to_owned());
         let mut interrupt = None;
+        let mut grace = None;
         loop {
+            // A final usage update normally precedes turn/completed. Give
+            // it one poll to arrive without permitting any further work.
+            let mut boundary = if interrupt.is_none() && limit.is_none() {
+                turn.limit_error()
+            } else {
+                None
+            };
+            if boundary.is_some()
+                && (turn.over_limit()
+                    || turn.working()
+                    || Instant::now() >= *grace.get_or_insert_with(|| Instant::now() + POLL))
+            {
+                *limit = boundary.take();
+            }
             if let Some((_, deadline)) = interrupt {
                 if Instant::now() > deadline {
                     bail!("codex did not stop after turn/interrupt");
                 }
-            } else if ui.interrupted() {
+            } else if limit.is_some() || ui.interrupted() {
                 let request = self.send(
                     "turn/interrupt",
                     json!({"threadId":turn.thread,"turnId":id}),
                 )?;
                 interrupt = Some((request, Instant::now() + Duration::from_secs(10)));
-            } else if self.pending.is_empty() && turn.working() {
+            } else if boundary.is_none() && self.pending.is_empty() && turn.working() {
                 let queued = ui.take_queued();
                 if !queued.is_empty() {
                     let params = json!({"threadId":turn.thread, "expectedTurnId":id, "input":input(&queued.join("\n\n"), &[])});
@@ -390,7 +423,10 @@ impl Bridge {
                 #[cfg(unixlike)]
                 Event::Tool(req) => {
                     if interrupt.is_none() {
-                        let _ = req.reply.send(host.call(&req.name, req.arguments, ui));
+                        *limit = turn.limit_error().or_else(|| turn.begin_tool(false).err());
+                        if limit.is_none() {
+                            let _ = req.reply.send(host.call(&req.name, req.arguments, ui));
+                        }
                     }
                     continue;
                 }
@@ -407,10 +443,18 @@ impl Bridge {
             let p = &msg["params"];
             let current =
                 p["threadId"] == turn.thread && p["turnId"].as_str().is_none_or(|t| t == id);
+            if current && interrupt.is_none() {
+                if starts_tool(method, p) || method == "item/tool/requestUserInput" {
+                    *limit = turn.limit_error().or_else(|| turn.begin_tool(false).err());
+                } else if !msg["id"].is_null() {
+                    *limit = turn.limit_error().or_else(|| turn.begin_tool(true).err());
+                }
+            }
             if !msg["id"].is_null() {
                 // A server request can have the same id as one of ours.
                 if current
                     && interrupt.is_none()
+                    && limit.is_none()
                     && let Some(result) = turn.respond(method, p, relay, host, ui)
                 {
                     self.process
@@ -420,13 +464,33 @@ impl Bridge {
                 }
             } else if current {
                 if method == "turn/completed" && p["turn"]["id"] == id {
-                    ui.turn_end();
+                    if limit.is_none() {
+                        ui.turn_end();
+                    }
                     return turn.finish(&p["turn"], interrupt.is_some());
                 }
-                turn.event(method, p, ui);
+                if limit.is_none() || method == "thread/tokenUsage/updated" {
+                    turn.event(method, p, ui);
+                }
             }
         }
     }
+}
+
+fn starts_tool(method: &str, params: &Value) -> bool {
+    method == "item/started"
+        && matches!(
+            params["item"]["type"].as_str(),
+            Some(
+                "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "collabAgentToolCall"
+                    | "imageView"
+                    | "sleep"
+            )
+        )
 }
 
 pub(crate) use events::Turn;

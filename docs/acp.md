@@ -12,7 +12,8 @@ atelier acp [--mode MODE] [--max-turns N]
 ```
 
 Each session uses normal [main AI selection](configuration.md#main-ai).
-Omit `--max-turns` when using [Codex](codex.md).
+With [Codex](codex.md#step-limits), Atelier enforces `--max-turns`
+on the event stream for each prompt.
 
 On Unix, add [`--manager-requests`](manager.md#programs-and-editors)
 to handle tool approvals and questions in Atelier Manager. The original

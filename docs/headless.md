@@ -149,6 +149,8 @@ is one request; every round of tool calls adds one. When the model still
 wants to go on after N, the turn ends there: the conversation is saved in a
 consistent state (so `atelier --continue -p "go on"` picks it up), the
 result's `subtype` is `max_turns`, and the exit status is 3.
+The [Codex backend](codex.md#step-limits) enforces this limit on its
+event stream.
 
 ```sh
 atelier -p --max-turns 20 "fix the failing test" || echo "stopped: $?"
@@ -311,7 +313,7 @@ atelier review --output-format json --fail-on P1   # for CI
 | `--commit SHA` | What one commit changed, with its message (a merge: what it brought into its first parent) |
 | `--output-format text\|json` | Default `text`; see below |
 | `--fail-on P0\|P1\|P2\|P3` | Exit with status 5 when a finding is at least that severe |
-| `--max-turns N` | Stop after N model requests (status 3). Codex cannot enforce this option and rejects it |
+| `--max-turns N` | Stop after N model steps (status 3). See [Codex step limits](codex.md#step-limits) |
 
 **What the reviewer gets.** The diff, taken by atelier itself (`git diff`,
 with paths relative to the current directory and limited to it); the
@@ -413,13 +415,13 @@ atelier -p --output-format json "refactor foo" | jq '{num_steps, usage}'
 
 With [Codex selected](configuration.md#main-ai), use `atelier -p "…"` with
 the usual JSON formats. The [Codex backend](codex.md) keeps the same
-thread for successive
-`--input-format stream-json` prompts. It rejects `--max-turns` because
-Codex controls the number of model requests.
+thread for successive `--input-format stream-json` prompts. Each prompt
+gets a fresh [step limit](codex.md#step-limits) with `--max-turns`.
 
 The initial model label is `ATELIER_MODEL` or `codex`. The result's
-`num_steps` counts distinct Codex usage reports, with a minimum of one
-per started turn. Output token counts cover the prompt. Atelier checks
+`num_steps` counts distinct Codex usage reports, with visible tool
+rounds as a fallback on capped turns and a minimum of one per started
+turn. Output token counts cover the prompt. Atelier checks
 `--output-schema` itself and asks Codex to judge `--goal` in the thread.
 
 ## With the Claude backend

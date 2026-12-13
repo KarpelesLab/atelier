@@ -91,9 +91,29 @@ The output uses atelier's event format. For scripts that want the raw Codex
 event stream directly, Codex also offers
 [`codex exec --json`](https://developers.openai.com/codex/noninteractive/).
 
-Codex app-server has no equivalent of atelier's per-prompt request cap.
-A prompt with `--max-turns` or `max_turns` fails before the turn starts.
 `atelier debug prompt` requires atelier's own loop.
+
+## Step limits
+
+Use `--max-turns N` for print, review and ACP, or `max_turns` on
+[`turn/start`](protocol.md#turnstart). The limit starts over for each
+prompt. Follow-ups requested by a turn-end hook share the original limit.
+
+Atelier counts distinct Codex usage reports. A final answer on the last
+step can succeed. When a tool would require another model response, Atelier
+interrupts the turn at the start of that tool on the last step. For example,
+`--max-turns 1` allows a direct answer and stops a tool loop. With missing
+or delayed usage, Atelier counts separate tool rounds conservatively.
+Overlapping calls share a round. Serial calls can exhaust the limit early.
+The result is `max_turns` (exit 3), or `max_turn_requests` in ACP.
+
+Each usage report also counts immediately toward the
+[session budget](configuration.md#session-spending-limit). Once a limit
+is reached, Atelier stops relaying calls and approvals and sends
+[`turn/interrupt`](https://learn.chatgpt.com/docs/app-server) if the turn
+is still running. Codex controls its own requests and native tools.
+Work already started can finish before cancellation arrives. Internal
+requests that produce no visible tools or usage can escape the count.
 
 ## Read-only review
 

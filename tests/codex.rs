@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -145,6 +145,8 @@ done
         .args([
             "--codex",
             "-p",
+            "--max-turns",
+            "1",
             "--input-format",
             "stream-json",
             "--output-format",
@@ -260,7 +262,7 @@ echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","st
 }
 
 #[test]
-fn incompatible_flags_and_unsupported_limits_never_start_a_turn() {
+fn incompatible_flags_and_invalid_limits_never_start_a_turn() {
     let project = Project::new("exit 1");
     for other in ["--claude", "--local"] {
         let out = project
@@ -272,12 +274,130 @@ fn incompatible_flags_and_unsupported_limits_never_start_a_turn() {
     }
     let out = project
         .command()
-        .args(["--codex", "--max-turns", "1", "-p", "hi"])
+        .args(["--codex", "--max-turns", "0", "-p", "hi"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-turns"));
     assert!(!project.0.join("requests").exists());
+}
+
+#[test]
+fn final_step_interrupts_another_tool_and_preserves_the_reason_on_late_completion() {
+    let project = Project::new(
+        r#"
+echo '{"id":2,"result":{"thread":{"id":"abc"}}}'
+receive
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/started","params":{"threadId":"abc","turnId":"t","item":{"id":"first","type":"commandExecution","command":"pwd"}}}'
+echo '{"method":"item/completed","params":{"threadId":"abc","turnId":"t","item":{"id":"first","type":"commandExecution","status":"completed"}}}'
+for repeat in 1 2; do
+    echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"abc","turnId":"t","tokenUsage":{"last":{"inputTokens":5,"outputTokens":7},"total":{"totalTokens":12}}}}'
+done
+echo '{"method":"item/started","params":{"threadId":"abc","turnId":"t","item":{"id":"second","type":"mcpToolCall","server":"atelier","tool":"read"}}}'
+echo '{"id":"late","method":"mcpServer/elicitation/request","params":{"threadId":"abc","turnId":"t","serverName":"atelier","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call"},"requestedSchema":{"properties":{}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"completed"}}}'
+receive || exit 0
+receive || exit 0
+"#,
+    );
+    let out = project
+        .command()
+        .args([
+            "--codex",
+            "--max-turns",
+            "2",
+            "-p",
+            "go",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let result = &lines(&out.stdout)[0];
+    assert_eq!(result["subtype"], "max_turns");
+    assert_eq!(result["num_steps"], 2);
+    assert_eq!(result["usage"]["output_tokens"], 7);
+    let req = project.requests();
+    assert_eq!(req[4]["method"], "turn/interrupt");
+    assert_eq!(req[4]["params"], json!({"threadId":"abc","turnId":"t"}));
+    assert_eq!(req[5]["id"], "late");
+    assert_eq!(req[5]["error"]["code"], -32601);
+}
+
+#[test]
+fn serve_max_turns_stops_an_early_tool_even_without_usage_telemetry() {
+    let project = Project::new(
+        r#"
+echo '{"id":2,"result":{"thread":{"id":"abc"}}}'
+receive
+echo '{"method":"item/started","params":{"threadId":"abc","turnId":"t","item":{"id":"early","type":"commandExecution","command":"pwd"}}}'
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"interrupted"}}}'
+receive || exit 0
+"#,
+    );
+    let mut child = project
+        .command()
+        .args(["serve", "--codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"turn/start","params":{"text":"go","max_turns":1}}),
+    ] {
+        writeln!(input, "{req}").unwrap();
+    }
+    let ended = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .find(|event| event["method"] == "turn/ended" || event["error"].is_object())
+        .unwrap();
+    drop(input);
+    child.wait().unwrap();
+    assert_eq!(ended["params"]["status"], "max_turns", "{ended}");
+    assert_eq!(ended["params"]["steps"], 1);
+    assert_eq!(project.requests()[4]["method"], "turn/interrupt");
+}
+
+#[test]
+fn a_live_budget_limit_stops_codex_without_waiting_for_the_end_of_the_prompt() {
+    let project = Project::new(
+        r#"
+echo '{"id":2,"result":{"thread":{"id":"abc"},"model":"chosen"}}'
+receive
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"abc","turnId":"t","tokenUsage":{"last":{"inputTokens":9,"outputTokens":10},"total":{"totalTokens":19}}}}'
+echo '{"method":"item/started","params":{"threadId":"abc","turnId":"t","item":{"id":"blocked","type":"commandExecution","command":"pwd"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"interrupted"}}}'
+receive || exit 0
+"#,
+    );
+    let cfg = project.0.join(".config/atelier");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(cfg.join("atelier.toml"),
+        "[budget]\nsession = 1.0\n[[price]]\nmodel = 'codex/chosen'\ninput = 0.0\noutput = 100000.0\n",
+    ).unwrap();
+    let out = project
+        .command()
+        .args(["--codex", "-p", "go", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let result = &lines(&out.stdout)[0];
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("session budget exhausted"),
+        "{result}"
+    );
+    assert_eq!(result["num_steps"], 1);
+    assert_eq!(project.requests()[4]["method"], "turn/interrupt");
 }
 
 #[test]

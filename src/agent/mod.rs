@@ -1735,7 +1735,7 @@ impl Session {
     /// Model requests the latest prompt took (a tool loop is one per batch
     /// of tool calls, plus the final answer). With the Claude backend, the
     /// assistant messages claude reported. With Codex, the number of distinct
-    /// usage reports, or one per turn when no usage was reported.
+    /// usage reports, with visible tool rounds as a fallback for capped turns.
     pub fn steps(&self) -> u32 {
         self.steps
     }
@@ -1743,7 +1743,8 @@ impl Session {
     /// Cap the model requests a single prompt may make (`--max-turns`). A
     /// prompt that would need more ends with a [`StepLimit`] error, its
     /// history intact. With the Claude backend the cap is claude's own
-    /// `--max-turns`, applied when it is launched. (A subagent's cap comes
+    /// `--max-turns`, applied when it is launched. Codex limits are enforced
+    /// on the event stream. (A subagent's cap comes
     /// from its definition and ends differently: see `run_turn`.)
     pub fn set_max_steps(&mut self, max: Option<u32>) {
         self.max_steps = max;
@@ -2735,12 +2736,11 @@ impl Session {
     }
 
     fn send_codex(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
-        self.cfg.budget.check_cli("codex", &self.cfg.model)?;
-        if self.max_steps.is_some() {
-            anyhow::bail!(
-                "Codex app-server cannot enforce --max-turns. Remove the limit or use atelier's own loop."
-            );
+        let remaining = self.max_steps.map(|n| n.saturating_sub(self.steps));
+        if remaining == Some(0) {
+            return Err(StepLimit.into());
         }
+        self.cfg.budget.check_cli("codex", &self.cfg.model)?;
         let Backend::Codex { bin, model } = &self.cfg.backend else {
             unreachable!()
         };
@@ -2786,12 +2786,11 @@ impl Session {
         if let Some(effort) = &self.cfg.cli_effort {
             bridge.set_effort(&mut turn, &self.root, &self.cfg.model, effort)?;
         }
+        turn.max_steps = remaining;
+        turn.set_budget(self.cfg.budget.clone(), self.cfg.model.clone());
         self.pending_images.clear();
         let result = bridge.turn(&mut turn, ui, &mut self.runner());
-        for report in turn.reports {
-            report.record("codex", &self.cfg.model, &self.cfg.budget);
-        }
-        self.steps += turn.steps.max(1);
+        self.steps = self.steps.saturating_add(turn.steps());
         if turn.context > 0 {
             self.usage_ctx = turn.context;
         }

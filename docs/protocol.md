@@ -226,7 +226,7 @@ and closes with [`turn/ended`](#turnended).
 |-------|-|-|
 | `text` | required | The prompt |
 | `images` | optional | Images to attach: file paths or `data:` URLs |
-| `max_turns` | optional | Stop the turn after this many model requests (status `max_turns`). With the Claude backend the cap is claude's own and applies from when claude is launched. Omit this field with Codex, which cannot enforce it |
+| `max_turns` | optional | Stop the turn after this many model steps (status `max_turns`). Claude applies its own limit from launch. With [Codex](codex.md#step-limits), Atelier enforces the limit on the event stream for this prompt |
 
 Result: `{"turn": 1}`. Turn ids count up from 1.
 

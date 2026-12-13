@@ -59,7 +59,7 @@ Review a change, read-only, and report the defects found in it.
       --output-format FMT    text (default) or json
       --fail-on SEVERITY     exit 5 when a finding is at least this severe
                              (P0, P1, P2 or P3; P0 is the worst)
-      --max-turns N          stop after N model requests (unsupported by Codex)
+      --max-turns N          stop after N model steps
 
 exit status: 0 the review ran (with or without findings), 1 error, 2 usage,
              3 --max-turns reached, 4 the findings were not valid JSON,

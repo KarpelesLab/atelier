@@ -1,13 +1,15 @@
 //! Translate events for the active Codex turn into atelier's UI callbacks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::agent::Ui;
+use crate::agent::{StepLimit, Ui};
 use crate::cli_bridge::ToolHost;
 use crate::permissions::{Mode, Request};
+use crate::usage::{Budget, BudgetError};
 use crate::{Answer, Question};
 
 #[derive(Default)]
@@ -18,8 +20,10 @@ pub(crate) struct Turn {
     pub answer: String,
     pub context: u32,
     pub output: u64,
-    pub steps: u32,
-    pub reports: Vec<crate::usage::cli::Report>,
+    pub max_steps: Option<u32>,
+    budget: Option<(Arc<Budget>, String)>,
+    reports: u32,
+    tool_rounds: u32,
     last_total: Option<u64>,
     error: Option<String>,
     // Deltas precede a complete copy of the message. Some models send
@@ -59,6 +63,54 @@ impl Turn {
 
     pub(super) fn working(&self) -> bool {
         !self.tools.is_empty()
+    }
+
+    pub fn set_budget(&mut self, budget: Arc<Budget>, model: String) {
+        self.budget = Some((budget, model));
+    }
+
+    pub(super) fn budget_error(&self) -> Option<BudgetError> {
+        let (budget, model) = self.budget.as_ref()?;
+        budget.check_running_cli("codex", model).err()
+    }
+
+    pub fn steps(&self) -> u32 {
+        let answer = u32::from(!self.answer.is_empty());
+        self.reports
+            .max(self.tool_rounds.saturating_add(answer))
+            .max(1)
+    }
+
+    /// Codex starts tools before reporting the generating request's usage.
+    /// An answer after a tool would require another model request. Refuse
+    /// that tool on the last available step, even with no usage telemetry.
+    /// Overlapping tool calls share a round.
+    pub(super) fn begin_tool(&mut self, approval_only: bool) -> Result<()> {
+        if let Some(max) = self.max_steps
+            && !self.working()
+        {
+            let round = self.tool_rounds.max(self.reports).saturating_add(1);
+            // A server can ask first, then announce the same tool starting.
+            if !approval_only || round >= max {
+                self.tool_rounds = round;
+            }
+            if round >= max {
+                return Err(StepLimit.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn limit_error(&self) -> Option<anyhow::Error> {
+        if self.max_steps.is_some_and(|n| self.reports >= n) {
+            Some(StepLimit.into())
+        } else {
+            self.budget_error().map(Into::into)
+        }
+    }
+
+    pub(super) fn over_limit(&self) -> bool {
+        self.max_steps.is_some_and(|n| self.reports > n)
     }
 
     pub(super) fn finish(&self, turn: &Value, stopping: bool) -> Result<()> {
@@ -108,12 +160,14 @@ impl Turn {
                 if total.is_some() && total == self.last_total {
                     return;
                 }
-                self.last_total = total;
                 if let Some(report) = crate::usage::cli::Report::codex(&usage["last"]) {
+                    self.last_total = total;
                     self.context = report.input.min(u32::MAX as u64) as u32;
                     self.output = self.output.saturating_add(report.output);
-                    self.reports.push(report);
-                    self.steps += 1;
+                    self.reports = self.reports.saturating_add(1);
+                    if let Some((budget, model)) = &self.budget {
+                        report.record("codex", model, budget);
+                    }
                 }
             }
             "error" => {
