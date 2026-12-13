@@ -251,6 +251,10 @@ pub fn run(args: &[String]) -> Result<u8> {
             if took_over {
                 eprintln!("{}", session.resume());
             }
+            #[cfg(unixlike)]
+            if cli.manager_requests {
+                manager::requests::enable(&session, cli.manager_timeout)?;
+            }
             Ok(session)
         };
         // The agent again, for a session in another directory.
@@ -270,7 +274,7 @@ pub fn run(args: &[String]) -> Result<u8> {
     };
     let owning = match (&sub, &cli.print, &cli.serve) {
         (Some(_), ..) => None,
-        (None, Some(_), _) => cli.resume.then_some(own::Kind::Print),
+        (None, Some(_), _) => (cli.resume || cli.manager_requests).then_some(own::Kind::Print),
         (None, None, Some(_)) if cli.connection && !cli.resume => None,
         (None, None, Some(_)) => Some(own::Kind::Serve),
         (None, None, None) if cfg!(tui) && at_terminal => Some(own::Kind::Terminal),
@@ -313,6 +317,10 @@ pub fn run(args: &[String]) -> Result<u8> {
         eprintln!("{}", session.select_saved(&id, fork)?);
     } else if resume {
         eprintln!("{}", session.resume());
+    }
+    #[cfg(unixlike)]
+    if cli.manager_requests {
+        manager::requests::enable(&session, cli.manager_timeout)?;
     }
     // Say which of the project's settings are waiting to be trusted (a
     // headless run can't ask, so it skips them), then run the

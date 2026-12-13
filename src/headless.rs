@@ -680,6 +680,10 @@ impl Ui for HeadlessUi {
     /// reached when a tool genuinely wants a human in the loop and none is
     /// available.
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return crate::manager::requests::approval(tool, arguments, || false);
+        }
         if self.streaming() {
             emit(&json!({
                 "type": "approval",
@@ -694,7 +698,14 @@ impl Ui for HeadlessUi {
     /// Always: which is what sends a call that would ask to the approval
     /// reviewer, when one is configured, instead of straight to a refusal.
     fn unattended(&mut self) -> bool {
-        true
+        #[cfg(unixlike)]
+        {
+            !crate::manager::requests::enabled()
+        }
+        #[cfg(not(unixlike))]
+        {
+            true
+        }
     }
 
     fn approval_reviewed(&mut self, review: &crate::permissions::reviewer::Record) {
@@ -711,6 +722,10 @@ impl Ui for HeadlessUi {
     /// an answer that doesn't fit is reported and the wait goes on. Input
     /// ending before an answer leaves no one to ask.
     fn ask_user(&mut self, question: &Question) -> Option<Answer> {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return Some(crate::manager::requests::question(question, || false));
+        }
         if !self.asks {
             return None;
         }

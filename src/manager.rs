@@ -2,6 +2,8 @@
 //! Looking at the board neither claims a project nor attaches a remote.
 //! Only the project owner knows what its UI is waiting for.
 
+pub(crate) mod requests;
+
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -41,6 +43,7 @@ pub(crate) struct Entry {
     pub backend: String,
     pub mode: String,
     pub remote: bool,
+    pub request_only: bool,
     pub turn: Option<u64>,
     pub workers: u64,
     pub jobs: u64,
@@ -105,6 +108,7 @@ impl Entry {
             backend: s["backend"].as_str().unwrap_or_default().into(),
             mode: s["mode"].as_str().unwrap_or_default().into(),
             remote: s["remote"] == true,
+            request_only: s["request_only"] == true,
             turn: s["turn"].as_u64(),
             workers: s["workers"].as_u64().unwrap_or(0),
             jobs: s["jobs"].as_u64().unwrap_or(0),
@@ -198,7 +202,13 @@ impl Board {
             println!("No running Atelier sessions.");
         }
         for entry in &self.sessions {
-            let access = if entry.remote { "" } else { " · view only" };
+            let access = if entry.request_only {
+                " · requests only"
+            } else if entry.remote {
+                ""
+            } else {
+                " · view only"
+            };
             println!(
                 "{}",
                 clean(&format!(

@@ -1137,6 +1137,12 @@ impl Ui for ServeUi<'_> {
     /// `approval/request`. Anything but a clear yes is a no: an answer that
     /// can't be read, an error, a timeout, an interrupt.
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return crate::manager::requests::approval(tool, arguments, || {
+                self.shared.wire.closed() || self.interrupted()
+            });
+        }
         let mut params = json!({
             "tool": tool,
             "arguments": events::arguments(arguments),
@@ -1183,6 +1189,12 @@ impl Ui for ServeUi<'_> {
     /// itself; an interrupt or an answer that doesn't fit the question
     /// counts as the user declining to answer.
     fn ask_user(&mut self, question: &Question) -> Option<Answer> {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return Some(crate::manager::requests::question(question, || {
+                self.shared.wire.closed() || self.interrupted()
+            }));
+        }
         match self.request("question/request", events::question(question)) {
             Reply::Result(answer) if answer["declined"] == true => Some(Answer::Declined),
             Reply::Result(answer) => match events::answer(&answer, question) {

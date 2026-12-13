@@ -55,6 +55,8 @@ selected backend and available workers in a Git project.
       --fork ID              branch a saved conversation without changing its original
   -p, --print                run one prompt non-interactively and exit
                              (the prompt is read from stdin when not given)
+      --manager-requests     send approvals and questions to atelier manager
+                             for --print, serve or acp (optional --approval-timeout)
       --local                start a model on this machine
       --mode MODE            how much runs without asking: plan (read-only),
                              delegate (default in Git projects), ask-edits, auto-edit, or yolo
@@ -111,6 +113,8 @@ pub struct Cli {
     /// `--continue`/`-c`: resume the saved session first.
     pub resume: bool,
     pub saved: Option<(String, bool)>,
+    pub manager_requests: bool,
+    pub manager_timeout: Option<Duration>,
     /// `--help`/`-h`.
     pub help: bool,
     /// `--attach`, `--take-over`, `--cancel`: what to do when another
@@ -144,6 +148,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut local = false;
     let mut resume = false;
     let mut saved = None;
+    let mut manager_requests = false;
     let mut help = false;
     let mut live = None;
     let mut mode = None;
@@ -210,6 +215,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--codex" => codex = true,
             "--local" => local = true,
             "--continue" | "-c" => resume = true,
+            "--manager-requests" => manager_requests = true,
             "--print" | "-p" => print = true,
             "--help" | "-h" => help = true,
             // Not in the usage: the listener's word to the sessions it
@@ -253,7 +259,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if !print && let Some((flag, _)) = headless_only.iter().find(|(_, set)| *set) {
         return Err(format!("{flag} only applies with --print"));
     }
-    if !serve && approval_timeout.is_some() {
+    if manager_requests
+        && (!cfg!(unixlike)
+            || !(serve || acp || print)
+            || listen.is_some()
+            || live == Some(crate::own::Choice::Attach))
+    {
+        return Err(
+            "--manager-requests requires --print, serve on stdio or acp with a Unix coordinator"
+                .into(),
+        );
+    }
+    if !serve && !manager_requests && approval_timeout.is_some() {
         return Err("--approval-timeout only applies with serve".to_string());
     }
     if !serve && listen.is_some() {
@@ -275,6 +292,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     // own this directory's: a one-shot `--print` never does.
     if let Some(choice) = live
         && print
+        && !manager_requests
         && !resume
     {
         return Err(format!(
@@ -330,6 +348,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         local,
         resume,
         saved,
+        manager_requests,
+        manager_timeout: approval_timeout.map(|secs| Duration::from_secs(secs.into())),
         help,
         live,
         mode,

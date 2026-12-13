@@ -3788,3 +3788,140 @@ fn manager_history_picker_can_fork_a_saved_session_without_changing_the_source()
     term.keys(b"q");
     assert_eq!(term.exit(), 0);
 }
+
+fn manager_question_mock() -> Mock {
+    Mock::scripted(|_, body| {
+        if after_tool(body) {
+            answer("got selection")
+        } else {
+            tool_calls(&[(
+                "q",
+                "ask",
+                json!({"question":"Which fruit?", "options":["Apple","Orange"]}),
+            )])
+        }
+    })
+}
+
+#[test]
+fn manager_answers_headless_requests_without_consuming_the_print_stream() {
+    let mock = manager_question_mock();
+    let dir = project("print-manager");
+    let mut run = Piped::spawn(atelier(
+        &mock.base_url(),
+        &dir,
+        &[
+            "--manager-requests",
+            "-p",
+            "pick",
+            "--output-format",
+            "json",
+            "--approval-timeout",
+            "30",
+        ],
+    ));
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Which fruit?");
+    let snapshot = board(&mock, &dir);
+    let row = &snapshot["sessions"][0];
+    assert_eq!(row["request_only"], true, "{snapshot}");
+    manager.keys(b"\r");
+    manager.wait_for("Orange");
+    manager.line("2");
+    assert_eq!(run.exit(), 0);
+    let output: Value = serde_json::from_str(&run.stdout()).unwrap();
+    assert_eq!(output["result"], "got selection");
+    assert!(mock.body(1).contains("Orange"));
+    manager.wait_for("Back in Manager");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+}
+
+#[test]
+fn serve_keeps_the_prompt_stream_and_can_cancel_an_outstanding_manager_request() {
+    let mock = Mock::scripted(|_, body| {
+        if after_tool(body) {
+            answer("tool returned")
+        } else {
+            tool_calls(&[("cmd", "bash", json!({"command":"echo managed > result"}))])
+        }
+    });
+    let dir = project("serve-manager");
+    let mut client = Client::spawn(
+        &mock,
+        &dir,
+        &["--manager-requests", "--approval-timeout", "30"],
+    );
+    client.result("initialize", json!({}));
+    let mut remote = Remote::attach(&dir, false);
+    for method in [
+        "command/run",
+        "turn/start",
+        "turn/steer",
+        "turn/interrupt",
+        "settings/set",
+    ] {
+        let m = remote.call(method, json!({"text":"hello","line":"/new"}));
+        assert!(m["error"].is_object(), "{method}: {m}");
+    }
+    client.result("turn/start", json!({"text":"try a tool"}));
+    let req = remote.request("approval/request");
+    assert_eq!(req["params"]["tool"], "bash");
+    remote.answer(&req, json!({"decision":"deny"}));
+    assert_eq!(client.notification("turn/ended")["status"], "completed");
+    assert!(!dir.join("result").exists());
+    client.result("turn/start", json!({"text":"try again"}));
+    let _req = remote.request("approval/request");
+    client.result("turn/interrupt", json!({}));
+    assert_eq!(client.notification("turn/ended")["status"], "interrupted");
+    assert!(!dir.join("result").exists());
+    assert!(!client.piped.stdout().contains("approval/request"));
+    assert_eq!(client.piped.finish(), 0);
+}
+
+#[test]
+fn manager_can_answer_an_acp_question_for_an_editor_without_forms() {
+    let mock = manager_question_mock();
+    let dir = project("acp-manager");
+    let mut client = Client {
+        piped: Piped::spawn(atelier(
+            &mock.base_url(),
+            &dir,
+            &["acp", "--manager-requests", "--approval-timeout", "30"],
+        )),
+        seen: 0,
+        next_id: 0,
+    };
+    client.result("initialize", json!({"protocolVersion":1}));
+    let s = client.result("session/new", json!({"cwd":&*dir,"mcpServers":[]}));
+    let mut remote = Remote::attach(&dir, false);
+    client.send(json!({"jsonrpc":"2.0","id":52,"method":"session/prompt","params":{"sessionId":s["sessionId"],"prompt":[{"type":"text","text":"choose"}]}}));
+    let req = remote.request("question/request");
+    remote.answer(&req, json!({"labels":["Orange"]}));
+    let answer = client.next("prompt response", |v| v["id"] == 52);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(mock.body(1).contains("Orange"));
+    assert_eq!(client.piped.finish(), 0);
+}
+
+#[test]
+fn manager_timeout_refuses_an_unanswered_headless_approval() {
+    let mock = Mock::scripted(|_, body| {
+        if after_tool(body) {
+            answer("returned")
+        } else {
+            tool_calls(&[("cmd", "bash", json!({"command":"echo managed > result"}))])
+        }
+    });
+    let dir = project("refuse-manager");
+    let mut cmd = atelier(
+        &mock.base_url(),
+        &dir,
+        &["--manager-requests", "-p", "try", "--approval-timeout", "1"],
+    );
+    cmd.env_remove("ATELIER_APPROVE");
+    let mut run = Piped::spawn(cmd);
+    assert_eq!(run.exit(), 0);
+    assert!(mock.body(1).contains("denied"), "{}", mock.body(1));
+    assert!(!dir.join("result").exists());
+}

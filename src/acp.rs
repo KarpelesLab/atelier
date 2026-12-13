@@ -1175,6 +1175,12 @@ impl Ui for AcpUi<'_> {
     /// `pending`. Anything but a clear yes is a no: an option that was not
     /// offered, an error, a cancelled turn.
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return crate::manager::requests::approval(tool, arguments, || {
+                self.shared.wire.closed() || self.interrupted()
+            });
+        }
         // What a command printed so far is what the user needs to have
         // read before being asked.
         self.flush_command();
@@ -1234,6 +1240,12 @@ impl Ui for AcpUi<'_> {
     /// that. Where it doesn't there is no one to ask, and the model is told
     /// to decide for itself, as in a headless run.
     fn ask_user(&mut self, question: &Question) -> Option<Answer> {
+        #[cfg(unixlike)]
+        if crate::manager::requests::enabled() {
+            return Some(crate::manager::requests::question(question, || {
+                self.shared.wire.closed() || self.interrupted()
+            }));
+        }
         if !self.client.form {
             return None;
         }
