@@ -6,6 +6,8 @@
 //! default `fs` is confined to the project root and there is no network, so a
 //! plain call can't escape the project and is auto-approved; asking for the
 //! network or for paths outside the project makes the call need approval.
+//! When the sandbox is enabled, both script modes keep its protected
+//! project paths read-only.
 //!
 //! # Outside the project
 //!
@@ -136,11 +138,7 @@ impl Grants {
 
     /// The `fs` scope of a script run with these grants in `root`.
     fn scope(self, root: &Path) -> fs::Scope {
-        fs::Scope {
-            root: root.to_path_buf(),
-            read: self.read,
-            write: self.write,
-        }
+        fs::Scope::new(root, self)
     }
 }
 
@@ -281,6 +279,8 @@ impl Tool for NodeTool {
                 is a Uint8Array or a plain array of byte numbers. Paths \
                 are relative to the project root and cannot escape it, except paths the \
                 call lists in `allow_read`/`allow_write` (which makes it require approval). \
+                With the sandbox enabled, fs keeps protected project paths such as \
+                atelier.toml, Git hooks and Git configuration read-only. \
                 `path` (always \
                 available, no filesystem access of its own): path.join(...parts), \
                 path.dirname(p), path.basename(p[, ext]), path.extname(p), path.normalize(p), \
@@ -460,7 +460,7 @@ mod tests {
     use super::NodeTool;
 
     /// A unique, freshly created temp directory for a test (no external crate).
-    fn tmpdir() -> PathBuf {
+    pub(super) fn tmpdir() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -524,6 +524,109 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_respects_sandbox_protections_across_all_mutations() {
+        use crate::sandbox::{Setup, State, testing};
+        let root = tmpdir();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".git/modules/sub")).unwrap();
+        std::fs::write(root.join(".git/modules/sub/HEAD"), "main").unwrap();
+        // The same tool may write these files when the sandbox is off.
+        run(
+            &root,
+            r#"
+            fs.writeFile("atelier.toml", "project");
+            fs.writeFile(".git/config", "config");
+        "#,
+        );
+        let _sandbox = testing::set(State::Ready(Setup {
+            rootfs: root.clone(),
+            image: false,
+            memory_mb: 256,
+            interp: false,
+            network: Vec::new(),
+            helper: None,
+            notes: Vec::new(),
+        }));
+        let out = run(
+            &root,
+            r#"
+            fs.mkdir(".git");
+            fs.copyFile(".git/config", ".git/config.backup");
+            fs.writeFile("src/out", "ordinary");
+            function attempt(fn) {
+                try { fn(); console.log("allowed"); }
+                catch (e) { console.log(e.message); }
+            }
+            attempt(() => fs.writeFile("src/../atelier.toml", "new"));
+            attempt(() => fs.appendFile(".git/config", "!"));
+            attempt(() => fs.writeFileBytes(".git/hooks/bin/new", [1]));
+            attempt(() => fs.copyFile("src/out", ".git/modules/sub/config"));
+            attempt(() => fs.mkdir(".GIT/HOOKS/new"));
+            attempt(() => fs.rm("atelier.toml"));
+            attempt(() => fs.rmdir(".git/hooks"));
+            attempt(() => fs.rename(".git", "moved"));
+            attempt(() => fs.rename("src/out", ".git/config"));
+            console.log(fs.readFile(".git/config.backup"), fs.readFile("src/out"));
+        "#,
+        );
+        assert_eq!(out.matches("read-only in the sandbox").count(), 9, "{out}");
+        assert!(out.ends_with("config ordinary\n"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("atelier.toml")).unwrap(),
+            "project"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/config")).unwrap(),
+            "config"
+        );
+        assert!(!root.join(".git/hooks/bin").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unixlike)]
+    #[test]
+    fn fs_write_grants_and_symlinks_keep_sandbox_protections() {
+        use crate::sandbox::{State, testing};
+        use std::os::unix::fs::symlink;
+
+        let root = tmpdir();
+        let outside = tmpdir();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), "config").unwrap();
+        symlink(".git/config", root.join("cfg")).unwrap();
+        symlink(outside.join("out"), root.join(".git/hooks/link")).unwrap();
+        symlink(".git/hooks", root.join("alias")).unwrap();
+        symlink("atelier.toml", root.join("dangling")).unwrap();
+        symlink(&root, outside.join("project")).unwrap();
+        let _sandbox = testing::set(State::Unavailable("no guest".into()));
+        let args = json!({
+            "allow_write": [&outside],
+            "code": format!(r#"
+                fs.writeFile({0} + "/out", "allowed");
+                try {{ fs.writeFile("alias/new/file", "no"); }} catch (e) {{ console.log(e.message); }}
+                try {{ fs.rm("alias/link"); }} catch (e) {{ console.log(e.message); }}
+                try {{ fs.writeFile("cfg", "no"); }} catch (e) {{ console.log(e.message); }}
+                try {{ fs.writeFile("dangling", "no"); }} catch (e) {{ console.log(e.message); }}
+                try {{ fs.writeFile({0} + "/project/atelier.toml", "no"); }} catch (e) {{ console.log(e.message); }}
+                fs.rm("dangling");
+            "#, json!(outside))
+        });
+        let out = call(&root, args, true).unwrap();
+        assert_eq!(out.matches("sandbox").count(), 5, "{out}");
+        assert!(outside.join("out").is_file());
+        assert!(root.join(".git/hooks/link").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/config")).unwrap(),
+            "config"
+        );
+        assert!(!root.join("dangling").is_symlink());
+        assert!(!root.join("atelier.toml").exists());
+        assert!(!root.join(".git/hooks/new").exists());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]

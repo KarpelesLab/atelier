@@ -333,6 +333,24 @@ mod tests {
     }
 
     #[test]
+    fn code_mode_keeps_sandbox_protections_for_fs() {
+        use crate::sandbox::{State, testing};
+        let root = crate::js::tests::tmpdir();
+        let _sandbox = testing::set(State::Unavailable("no guest".into()));
+        let args = json!({
+            "tools": true,
+            "code": r#"
+                try { await fs.promises.writeFile(".git", "pointer"); }
+                catch (e) { console.log(e.message); }
+            "#
+        });
+        let out = run(&root, &args, catalog(), &mut Fake::default()).unwrap();
+        assert!(out.contains("read-only in the sandbox"), "{out}");
+        assert!(!root.join(".git").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_script_calls_tools_and_computes_on_the_results() {
         let mut host = Fake::default();
         let out = script(

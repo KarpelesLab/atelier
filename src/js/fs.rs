@@ -2,15 +2,17 @@
 //!
 //! Each method is registered as a mangled global (`__atelier_fs_*`) that
 //! captures the call's [`Scope`]. Every path argument is resolved with
-//! [`Scope::resolve`]: a path inside the project (checked by
-//! [`crate::tools::confine`]) is always allowed, a path outside it only when
+//! [`Scope::resolve`]. Paths inside the project are in scope (checked by
+//! [`crate::tools::confine`]), paths outside it only when
 //! the call declared it in `allow_read`/`allow_write` (which makes the call
 //! need approval — see [`super::Grants`]), and anything else throws a
-//! catchable JS error. The methods are **synchronous** (plain [`std::fs`]);
+//! catchable JS error. When the sandbox is enabled, its protected paths
+//! stay read-only even with a write grant.
+//! The methods are **synchronous** (plain [`std::fs`]);
 //! `fs.promises` is a promise-shaped layer over them, built in the bootstrap
 //! (see [`super::runtime::BOOTSTRAP`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use globset::Glob;
@@ -28,6 +30,9 @@ const GLOB_MAX_RESULTS: usize = 500;
 pub enum Access {
     Read,
     Write,
+    /// Rename and remove affect the entry, even if the entry is a symlink.
+    Entry,
+    Mkdir,
 }
 
 /// Where a script's `fs` may go: the project, plus the outside paths the
@@ -41,14 +46,72 @@ pub struct Scope {
     pub read: Vec<PathBuf>,
     /// Outside paths that may be read and written.
     pub write: Vec<PathBuf>,
+    /// The sandbox's read-only project paths at the start of the call.
+    protected: Vec<PathBuf>,
 }
 
 impl Scope {
-    /// Resolve `path` for `access`: inside the project it is resolved as the
-    /// file tools resolve it; outside, it must fall under a grant that allows
-    /// `access`. Lexical, like [`crate::tools::confine`]: symlinks are not
-    /// followed.
+    pub(super) fn new(root: &Path, grants: super::Grants) -> Self {
+        let mut protected = Vec::new();
+        // Capture the policy before starting either kind of script thread.
+        // Keep the restriction if the sandbox was requested but unavailable.
+        if !matches!(crate::sandbox::state(root), crate::sandbox::State::Off) {
+            for rel in crate::sandbox::protected_paths(root) {
+                let path = root.join(rel);
+                protected.push(fold(&path));
+                if let Ok(real) = physical_entry(&path)
+                    && real != path
+                {
+                    protected.push(fold(&real));
+                }
+                if path.is_symlink()
+                    && let Ok(target) = path.canonicalize()
+                {
+                    protected.push(fold(&target));
+                }
+            }
+        }
+        Self {
+            root: root.to_path_buf(),
+            read: grants.read,
+            write: grants.write,
+            protected,
+        }
+    }
+
     pub fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        let abs = self.granted(path, access)?;
+        if access != Access::Read && !self.protected.is_empty() {
+            // Protect the name as well as its target. A rename or removal
+            // of a parent would also move a protected name. mkdir is safe
+            // on ancestors and is often called on an existing directory.
+            let check =
+                |p: &Path| {
+                    let p = fold(p);
+                    if self.protected.iter().any(|ro| {
+                        p.starts_with(ro) || (access != Access::Mkdir && ro.starts_with(&p))
+                    }) {
+                        return Err(format!("path {path:?} is read-only in the sandbox"));
+                    }
+                    Ok(())
+                };
+            check(&abs)?;
+            let unresolved = |e| format!("sandbox cannot resolve write path {path:?}: {e}");
+            let entry = physical_entry(&abs).map_err(unresolved)?;
+            if entry != abs {
+                check(&entry)?;
+            }
+            // Content writes follow a final link. Reject dangling links
+            // because their new target may itself be a protected name.
+            if access == Access::Write && entry.is_symlink() {
+                check(&entry.canonicalize().map_err(unresolved)?)?;
+            }
+        }
+        Ok(abs)
+    }
+
+    /// Project confinement and per-call grants are lexical, like the file tools.
+    fn granted(&self, path: &str, access: Access) -> Result<PathBuf, String> {
         let escape = match crate::tools::confine(&self.root, path) {
             Ok(p) => return Ok(p),
             Err(e) => e,
@@ -58,7 +121,7 @@ impl Scope {
         if under(&self.write) || (access == Access::Read && under(&self.read)) {
             return Ok(abs);
         }
-        if access == Access::Write && under(&self.read) {
+        if access != Access::Read && under(&self.read) {
             return Err(format!(
                 "path {path:?} is outside the project and granted for reading only \
                  (allow_write grants writing)"
@@ -69,6 +132,28 @@ impl Scope {
              allow_read/allow_write)"
         ))
     }
+}
+
+/// Match the guest's case-insensitive, whole-component comparisons.
+fn fold(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// Resolve the parent up to its last existing component, since writes can
+/// create entire directory trees. Keep the final entry's own name.
+fn physical_entry(path: &Path) -> std::io::Result<PathBuf> {
+    for prefix in path.parent().unwrap_or(path).ancestors() {
+        match prefix.symlink_metadata() {
+            Ok(_) => {
+                let mut real = prefix.canonicalize()?;
+                real.extend(path.strip_prefix(prefix).unwrap().components());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
 }
 
 /// Read the first argument as a string path.
@@ -137,7 +222,7 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_mkdir", 1, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
-        let path = resolve(cx, &r, &p, Access::Write)?;
+        let path = resolve(cx, &r, &p, Access::Mkdir)?;
         std::fs::create_dir_all(&path).map_err(|e| cx.error(&format!("mkdir: {e}")))?;
         Ok(cx.undefined())
     });
@@ -194,7 +279,7 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_rm", 1, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
-        let path = resolve(cx, &r, &p, Access::Write)?;
+        let path = resolve(cx, &r, &p, Access::Entry)?;
         if path.is_dir() {
             return Err(cx.error("rm: path is a directory (use rmdir)"));
         }
@@ -207,7 +292,7 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_rmdir", 1, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
-        let path = resolve(cx, &r, &p, Access::Write)?;
+        let path = resolve(cx, &r, &p, Access::Entry)?;
         std::fs::remove_dir(&path).map_err(|e| cx.error(&format!("rmdir: {e}")))?;
         Ok(cx.undefined())
     });
@@ -217,8 +302,8 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     interp.register_global_fn("__atelier_fs_rename", 2, move |cx, _this, args| {
         let from = arg_path(cx, args)?;
         let to = arg_str(cx, args, 1)?;
-        let from_path = resolve(cx, &r, &from, Access::Write)?;
-        let to_path = resolve(cx, &r, &to, Access::Write)?;
+        let from_path = resolve(cx, &r, &from, Access::Entry)?;
+        let to_path = resolve(cx, &r, &to, Access::Entry)?;
         std::fs::rename(&from_path, &to_path).map_err(|e| cx.error(&format!("rename: {e}")))?;
         Ok(cx.undefined())
     });
@@ -244,7 +329,6 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     interp.register_global_fn("__atelier_fs_writeFileBytes", 2, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
         let data = args.get(1).copied().unwrap_or_else(|| cx.undefined());
-        let path = resolve(cx, &r, &p, Access::Write)?;
 
         let len_nb = cx.get(data, "length")?;
         let len = cx.to_number(len_nb)?;
@@ -260,6 +344,8 @@ pub fn install(interp: &mut Interp, scope: Scope) {
             bytes.push((n as i64).rem_euclid(256) as u8);
         }
 
+        // Finish all JS conversions before resolving the write path.
+        let path = resolve(cx, &r, &p, Access::Write)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| cx.error(&format!("writeFileBytes (mkdir): {e}")))?;
@@ -335,6 +421,7 @@ mod tests {
             root: PathBuf::from("/work/proj"),
             read: vec![PathBuf::from("/data/ref")],
             write: vec![PathBuf::from("/tmp/out")],
+            protected: Vec::new(),
         }
     }
 

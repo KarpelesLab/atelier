@@ -71,6 +71,13 @@ under the root throws a catchable JS error instead of touching the
 filesystem — unless the call [granted](#outside-the-project-allow_read-and-allow_write)
 that path.
 
+With the [sandbox](sandbox.md#what-the-guest-sees) enabled, `fs` keeps the
+same project paths read-only as a guest command, including `atelier.toml`,
+Git hooks and Git configuration. A script can still read those files. It
+cannot create, overwrite, remove or rename them, or rename an enclosing
+directory. This applies in both script modes, even with `allow_write` or
+when the requested sandbox is unavailable. The checks run on the host.
+
 | Method | Signature | Behavior |
 |--------|-----------|----------|
 | `fs.readFile` | `(path) -> string` | Reads a UTF-8 text file |
@@ -150,8 +157,9 @@ project root, and covers itself and everything under it.
   other.
 - A call that was not approved — the tool called directly, without the
   session's approval — is refused outright rather than run with the paths.
-- Like the project check, it's lexical: symlinks are not followed, so a
-  link inside a granted directory reaches where it points.
+- Project and grant checks are lexical, so a link inside a granted directory
+  reaches where it points. The sandbox's additional read-only check resolves
+  symlinks before writing, and refuses a write through a dangling link.
 
 ## `console`
 
