@@ -98,6 +98,7 @@ mod client;
 mod config;
 mod host;
 mod input;
+pub(crate) mod manager;
 mod term;
 mod workers;
 

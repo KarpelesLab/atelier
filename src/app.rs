@@ -92,6 +92,13 @@ pub fn run(args: &[String]) -> Result<u8> {
     if args.first().map(String::as_str) == Some("update") {
         return update::run_command().map(|()| 0);
     }
+    // The manager observes existing owners without opening a session here.
+    if args.first().map(String::as_str) == Some("manager") {
+        #[cfg(unixlike)]
+        return manager::run(&args[1..]);
+        #[cfg(not(unixlike))]
+        anyhow::bail!("Atelier Manager needs the Unix coordinator");
+    }
     // `atelier coordinator [status|stop]`: the daemon that connects atelier
     // instances (they launch it themselves), or a word with it (see `coord`).
     if args.first().map(String::as_str) == Some("coordinator") {

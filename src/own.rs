@@ -147,6 +147,17 @@ pub struct Record {
     pub version: String,
 }
 
+#[cfg(unixlike)]
+impl Record {
+    /// A dashboard entry may have outlived its process. Older owners
+    /// report only the wall-clock start time.
+    pub(crate) fn matches(&self, status: &Value) -> bool {
+        status["pid"] == self.pid
+            && status["since"] == self.since
+            && status.get("started").is_none_or(|s| s == &self.started)
+    }
+}
+
 /// A session found live in the project: its owner's record, and what the
 /// owner said it is doing when asked (`None` when it did not answer).
 #[derive(Debug, Clone)]
@@ -245,6 +256,16 @@ mod imp {
     /// interface, up, and said so when asked.
     pub fn takes_remotes(live: &Live) -> bool {
         live.status.as_ref().is_some_and(|s| s["remote"] == true)
+    }
+
+    /// A lightweight probe without attaching or receiving history.
+    pub(crate) fn inspect(record: &Record) -> Option<Value> {
+        let path = socket_of(record)?;
+        if path.file_name()?.to_str()? != format!("session-{}.sock", record.pid) {
+            return None;
+        }
+        let status = hub::ask(record, "owner/status", Value::Null).ok()?;
+        record.matches(&status).then_some(status)
     }
 
     /// A connection to the socket of the owner `record` describes.

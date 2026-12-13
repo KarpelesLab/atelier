@@ -754,7 +754,13 @@ impl Daemon {
                         v
                     })
                     .collect();
-                return Reply::Now(Ok(json!({ "instances": instances })));
+                let mut result = json!({ "instances": instances });
+                // Manager needs both views from the same moment. A session
+                // can be claimed before its owner joins as an instance.
+                if p["claims"] == true {
+                    result["claims"] = st.claim_table(None);
+                }
+                return Reply::Now(Ok(result));
             }
             "shutdown" => return Reply::ThenStop(Ok(json!({})), "requested".into()),
             "hello" => return hello(st, conn, p),

@@ -39,6 +39,8 @@ pub mod js;
 pub mod listen;
 pub mod local;
 pub mod lsp;
+#[cfg(unixlike)]
+mod manager;
 pub mod mcp;
 pub mod memory;
 pub mod oauth;

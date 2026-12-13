@@ -271,6 +271,7 @@ impl Replay {
 
 /// A request the remotes have been sent and nobody has answered yet.
 struct Pending {
+    summary: Value,
     line: String,
     answers: Sender<(u64, Answered)>,
 }
@@ -312,6 +313,8 @@ struct State {
     attached: u64,
     running: Option<Running>,
     turns: u64,
+    /// Bounded preview for the session list, including CLI-backed sessions.
+    last_prompt: String,
     snapshot: Snapshot,
     inbox: VecDeque<Inbound>,
     pending: BTreeMap<u64, Pending>,
@@ -560,6 +563,9 @@ impl Hub {
                     let why = "no turn is running: start one with turn/start";
                     return Err(Failure::new(code::NO_TURN, why));
                 };
+                if params.get("turn").is_some_and(|expected| *expected != turn) {
+                    return Err(Failure::new(code::NO_TURN, "that turn has ended"));
+                }
                 state.queued += 1;
                 state.inbox.push_back(Inbound::Steer { remote: from, text });
                 Ok(Accepted::Reply(
@@ -785,9 +791,19 @@ impl Hub {
     /// Who this owner is and what it has going.
     fn status(&self) -> Value {
         let jobs = crate::tools::bash::job_list();
+        let workers = std::env::current_dir().map_or(0, |dir| crate::workers::jobs::active(&dir));
         let state = lock(&self.state);
+        let session = &state.snapshot.describe;
         json!({
             "pid": self.record.pid,
+            "started": self.record.started,
+            "backend": session["backend"],
+            "model": session["model"],
+            "mode": session["mode"],
+            "turn": match state.running { Some(Running::Turn(turn)) => Some(turn), _ => None },
+            "pending": state.pending.values().next().map(|p| &p.summary),
+            "prompt": state.last_prompt,
+            "workers": workers,
             "kind": self.record.kind.name(),
             "since": self.record.since,
             "tty": self.record.tty,
@@ -980,6 +996,7 @@ impl Hub {
         let (turn, started, targets) = {
             let mut state = lock(&self.state);
             state.turns += 1;
+            state.last_prompt = text.chars().take(240).collect();
             let turn = state.turns;
             state.running = Some(Running::Turn(turn));
             state.queued = 0;
@@ -1071,7 +1088,19 @@ impl Hub {
             }
             let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
             let line = line.to_string();
+            let (kind, title) = if method == "question/request" {
+                ("question", &params["question"])
+            } else {
+                ("approval", &params["tool"])
+            };
+            let title: String = title
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(240)
+                .collect();
             let pending = Pending {
+                summary: json!({"id": id, "kind": kind, "title": title}),
                 line: line.clone(),
                 answers: tx,
             };

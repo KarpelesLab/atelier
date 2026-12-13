@@ -1,0 +1,336 @@
+//! Live terminal dashboard. A single reader refreshes the board in the
+//! background. The keyboard always acts on the owner the user selected.
+
+use std::io::{self, Write};
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use super::config::ScreenGuard;
+use super::input::LineEditor;
+use super::term::{self, Event, Key};
+use super::{RawGuard, client, pad_to, truncate_tail_head};
+use crate::manager::{Board, Entry, clean};
+use crate::own::Live;
+
+const REFRESH: Duration = Duration::from_millis(900);
+const ACCENT: &str = "\x1b[1;36m";
+const ATTENTION: &str = "\x1b[1;33m";
+const SELECTED: &str = "\x1b[1;7m";
+
+struct Draft {
+    label: String,
+    target: Live,
+    turn: Option<u64>,
+    input: LineEditor,
+}
+
+#[derive(Default)]
+struct Panel {
+    board: Board,
+    selected: usize,
+    note: String,
+    draft: Option<Draft>,
+}
+
+impl Panel {
+    fn current(&self) -> Option<&Entry> {
+        self.board.sessions.get(self.selected)
+    }
+
+    fn update(&mut self, board: Board) {
+        self.selected = self
+            .current()
+            .and_then(|old| {
+                board.sessions.iter().position(|e| {
+                    (e.pid, e.since, &e.project) == (old.pid, old.since, &old.project)
+                })
+            })
+            .unwrap_or_else(|| self.selected.min(board.sessions.len().saturating_sub(1)));
+        self.board = board;
+    }
+
+    fn select(&mut self, forward: bool, waiting: bool) {
+        let n = self.board.sessions.len();
+        for i in 1..=n {
+            let j = (self.selected + if forward { i } else { n - i }) % n;
+            if !waiting || self.board.sessions[j].waiting() {
+                self.selected = j;
+                self.note.clear();
+                return;
+            }
+        }
+        if waiting {
+            self.note = "No unanswered questions or approvals".into();
+        }
+    }
+
+    fn compose(&mut self) {
+        let Some(e) = self.current() else { return };
+        let Some(live) = e.live.as_ref().filter(|_| e.remote) else {
+            self.note = "View only · this session has its own controller".into();
+            return;
+        };
+        if e.waiting() {
+            self.note = "Press Enter to answer the pending request first".into();
+            return;
+        }
+        let verb = if e.turn.is_some() { "Steer" } else { "Prompt" };
+        self.draft = Some(Draft {
+            label: format!("{verb} {} · pid {}", e.name, e.pid),
+            target: live.clone(),
+            turn: e.turn,
+            input: LineEditor::new(),
+        });
+        self.note.clear();
+    }
+
+    fn edit(&mut self, key: Key) {
+        let Some(draft) = &mut self.draft else { return };
+        match key {
+            Key::Esc | Key::Ctrl('c' | 'd') => self.draft = None,
+            Key::Char(c) if !c.is_control() => draft.input.insert(c),
+            Key::Backspace => draft.input.backspace(),
+            Key::Delete => draft.input.delete(),
+            Key::Left => draft.input.left(),
+            Key::Right => draft.input.right(),
+            Key::Home | Key::Ctrl('a') => draft.input.home(),
+            Key::End | Key::Ctrl('e') => draft.input.end(),
+            Key::Ctrl('u') => draft.input.clear(),
+            Key::Enter if !draft.input.text().trim().is_empty() => {
+                let draft = self.draft.take().unwrap();
+                self.note =
+                    match client::message(&draft.target, draft.turn, draft.input.text().trim()) {
+                        Ok(()) => format!("Sent to pid {}", draft.target.record.pid),
+                        Err(e) => format!("Could not confirm delivery · {e:#}"),
+                    };
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&self, cols: u16, rows: u16) -> String {
+        use std::fmt::Write;
+        let mut buf = String::from(term::HIDE_CURSOR);
+        let width = usize::from(cols.saturating_sub(1));
+        let mut line = |y: u16, style: &str, text: &str| {
+            if y < rows {
+                let text = truncate_tail_head(&clean(text), width);
+                let _ = write!(
+                    buf,
+                    "{}{}{style}{text}{}",
+                    term::move_to(0, y),
+                    term::CLEAR_LINE,
+                    term::RESET
+                );
+            }
+        };
+        let sessions = &self.board.sessions;
+        let waiting = sessions.iter().filter(|e| e.waiting()).count();
+        let running = sessions.iter().filter(|e| e.state == "working").count();
+        let summary = format!(
+            " Atelier Manager    {} sessions  ·  {waiting} waiting  ·  {running} working",
+            sessions.len()
+        );
+        line(0, ACCENT, &summary);
+        let bottom = rows.saturating_sub(1);
+        let detail = if rows >= 14 {
+            rows - 8
+        } else {
+            bottom.saturating_sub(2)
+        };
+        let capacity = usize::from(detail.saturating_sub(3)).max(1);
+        let offset = self.selected.saturating_add(1).saturating_sub(capacity);
+        let name_width = (width / 4).clamp(12, 30);
+        let columns = |name: &str, state: &str, model: &str, project: &str| {
+            let name = pad_to(&truncate_tail_head(name, name_width), name_width);
+            if width < 66 {
+                format!(" {name}  {state:<12}  {project}")
+            } else {
+                let model = pad_to(&truncate_tail_head(model, 17), 17);
+                format!(" {name}  {state:<12}  {model}  {project}")
+            }
+        };
+        line(
+            1,
+            term::DIM,
+            &columns("SESSION", "STATE", "MODEL", "DIRECTORY"),
+        );
+        for (i, entry) in sessions.iter().enumerate().skip(offset).take(capacity) {
+            let selected = self.selected == i;
+            let style = if selected {
+                SELECTED
+            } else if entry.waiting() {
+                ATTENTION
+            } else if entry.remote {
+                ""
+            } else {
+                term::DIM
+            };
+            let title = format!("{} {}", if selected { "›" } else { " " }, entry.name);
+            let row = columns(&title, &entry.state, &entry.model, &entry.project);
+            line(2 + (i - offset) as u16, style, &row);
+        }
+        if let Some(entry) = self.current() {
+            if rows >= 14 {
+                let access = if entry.remote {
+                    "Enter to open"
+                } else {
+                    "view only"
+                };
+                let info = [&entry.kind, &entry.backend, &entry.mode]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                line(
+                    detail,
+                    ACCENT,
+                    &format!(
+                        " {}   ·   {}/{}   ·   {access}",
+                        entry.name,
+                        self.selected + 1,
+                        sessions.len()
+                    ),
+                );
+                line(
+                    detail + 1,
+                    "",
+                    &format!(" {}  ·  pid {}  ·  {info}", entry.project, entry.pid),
+                );
+                line(
+                    detail + 2,
+                    term::DIM,
+                    &format!(
+                        " {} VM workers   {} shell jobs   {} subagents",
+                        entry.workers, entry.jobs, entry.agents
+                    ),
+                );
+                let label = match entry.state.as_str() {
+                    "question" => "Question",
+                    "approval" => "Approval",
+                    _ => "Last prompt",
+                };
+                if !entry.preview.is_empty() {
+                    line(
+                        detail + 3,
+                        if entry.waiting() { ATTENTION } else { "" },
+                        &format!(" {label}   {}", entry.preview),
+                    );
+                }
+            }
+        } else {
+            let why = if self.board.connected {
+                "No running sessions"
+            } else {
+                "Waiting for the coordinator"
+            };
+            line(3, "", &format!(" {why}"));
+        }
+        line(
+            bottom.saturating_sub(1),
+            ATTENTION,
+            &format!(" {}", self.note),
+        );
+        if let Some(draft) = &self.draft {
+            line(
+                bottom.saturating_sub(2),
+                ACCENT,
+                &format!(" {} · Enter send · Esc cancel", draft.label),
+            );
+            let (text, cursor) = draft.input.view(width, 3);
+            line(bottom, "", &format!(" › {text}"));
+            let _ = write!(
+                buf,
+                "{}{}",
+                term::move_to(cursor.min(width) as u16, bottom),
+                term::SHOW_CURSOR
+            );
+        } else {
+            line(
+                bottom,
+                term::REVERSE,
+                &pad_to(
+                    " ↑↓ move   w waiting   Enter open   m message   r refresh   q quit",
+                    width,
+                ),
+            );
+        }
+        buf
+    }
+}
+
+pub(crate) fn run() -> Result<()> {
+    let mut panel = Panel::default();
+    let (send, updates) = mpsc::sync_channel(1);
+    let (refresh, wake) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while send.send(Board::read()).is_ok() {
+            if matches!(
+                wake.recv_timeout(REFRESH),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) {
+                break;
+            }
+        }
+    });
+    loop {
+        let raw = RawGuard::enable()?;
+        let screen = ScreenGuard::enter()?;
+        let mut previous = String::new();
+        let live = loop {
+            match updates.try_recv() {
+                Ok(Ok(board)) => panel.update(board),
+                Ok(Err(e)) => panel.note = format!("{e:#}"),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => bail!("session reader stopped"),
+            }
+            let (cols, rows) = term::size().unwrap_or((80, 24));
+            let frame = panel.draw(cols, rows);
+            if previous != frame {
+                let mut out = io::stdout().lock();
+                write!(out, "{}{frame}", term::CLEAR_SCREEN)?;
+                out.flush()?;
+                previous = frame;
+            }
+            let Some(Event::Key(key)) = term::poll(Duration::from_millis(100))? else {
+                continue;
+            };
+            if panel.draft.is_some() {
+                panel.edit(key);
+            } else {
+                match key {
+                    Key::Char('q') | Key::Esc | Key::Ctrl('c' | 'd') => return Ok(()),
+                    Key::Up | Key::Char('k') => panel.select(false, false),
+                    Key::Down | Key::Char('j') => panel.select(true, false),
+                    Key::Char('w') => panel.select(true, true),
+                    Key::Char('r') => {
+                        panel.note.clear();
+                        let _ = refresh.try_send(());
+                    }
+                    Key::Char('m') => panel.compose(),
+                    Key::Enter => {
+                        if let Some(live) = panel
+                            .current()
+                            .filter(|e| e.remote)
+                            .and_then(|e| e.live.clone())
+                        {
+                            break live;
+                        }
+                        panel.note = "This session is view only".into();
+                    }
+                    _ => {}
+                }
+            }
+        };
+        drop(screen);
+        drop(raw);
+        panel.note = match client::run(&live) {
+            Ok(_) => "Back in Manager".into(),
+            Err(e) => format!("Cannot open session · {e:#}"),
+        };
+        let _ = refresh.try_send(());
+    }
+}

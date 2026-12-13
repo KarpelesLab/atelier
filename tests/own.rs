@@ -3201,3 +3201,114 @@ fn the_claim_adds_little_to_a_start() {
     assert!(warm < unclaimed + Duration::from_millis(500));
     assert!(cold < unclaimed + Duration::from_secs(2));
 }
+
+fn board(mock: &Mock, dir: &Path) -> Value {
+    let out = atelier(&mock.base_url(), dir, &["manager", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn manager_observes_each_owner_once_without_registering_or_attaching() {
+    let mock = echo();
+    let dir = project("board");
+    assert_eq!(board(&mock, &dir), json!({"connected":false,"sessions":[]}));
+    assert!(coordinator_pid(&dir).is_none());
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    let other = project("second");
+    let mut cmd = atelier(&mock.base_url(), &other, &[]);
+    cmd.env("ATELIER_COORDINATOR_DIR", coord_dir(&dir));
+    let mut repl = Piped::spawn(cmd);
+    wait_until("two sessions", || {
+        board(&mock, &dir)["sessions"].as_array().unwrap().len() == 2
+    });
+    let view = board(&mock, &dir);
+    let entries = view["sessions"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let a = entries.iter().find(|e| e["pid"] == owner.pid()).unwrap();
+    let b = entries.iter().find(|e| e["pid"] == repl.pid()).unwrap();
+    assert_eq!(a["kind"], "terminal");
+    assert_eq!(a["remote"], true);
+    assert_eq!(a["model"], "mock");
+    assert_eq!(b["kind"], "repl");
+    assert_eq!(b["remote"], false);
+    assert!(!owner.text().contains("attached"));
+    assert_eq!(mock.requests(), 0);
+    repl.line("/quit");
+    assert_eq!(repl.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}
+
+#[test]
+fn manager_answers_an_existing_question_detaches_and_starts_another_turn() {
+    let mock = Mock::scripted(|_, body| {
+        if last_user(body).contains("another") {
+            return answer("second reply");
+        }
+        if after_tool(body) {
+            return answer("answer recorded");
+        }
+        tool_calls(&[(
+            "q",
+            "ask",
+            json!({"question":"Which database?", "options":["SQLite", "Postgres"]}),
+        )])
+    });
+    let dir = project("manager");
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    owner.line("first");
+    owner.wait_for("? Which database?");
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Atelier Manager");
+    manager.wait_for("Which database?");
+    manager.wait_for("1 waiting");
+    manager.keys(b"\r");
+    manager.wait_for("remote control of the session");
+    manager.wait_for("? Which database?");
+    manager.line("2");
+    owner.wait_for("answered at remote");
+    manager.wait_for("answer recorded");
+    manager.keys(b"\x04");
+    owner.wait_for("remote 1 detached");
+    manager.wait_for("Back in Manager");
+    manager.wait_for("Last prompt   first");
+    manager.line("manother");
+    owner.wait_for("second reply");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    assert!(alive(owner.pid()));
+    assert!(mock.body(1).contains("Postgres"));
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}
+
+#[test]
+fn manager_opens_a_waiting_approval_and_leaves_the_decision_to_the_user() {
+    let mock = Mock::scripted(|_, body| match after_tool(body) {
+        false => tool_calls(&[("cmd", "bash", json!({"command":"echo approval > decision"}))]),
+        true => answer("done"),
+    });
+    let dir = project("decision");
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env_remove("ATELIER_APPROVE");
+    let mut owner = Term::spawn(cmd);
+    owner.wait_for("/help for commands");
+    owner.line("please run");
+    owner.wait_for("allow tool 'bash'?");
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Allow tool 'bash'?");
+    assert!(!dir.join("decision").exists());
+    manager.keys(b"\r");
+    manager.wait_for("approval needed [y/a/n]");
+    manager.keys(b"n");
+    owner.wait_for("denied at remote");
+    manager.wait_for("done");
+    manager.keys(b"\x04q");
+    assert_eq!(manager.exit(), 0);
+    assert!(!dir.join("decision").exists());
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}

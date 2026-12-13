@@ -92,6 +92,14 @@ struct Link {
     turn: u64,
 }
 
+// The reader has another descriptor for this socket. Wake it when we
+// detach, even if the owner is idle and sends no more events.
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.out.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Link {
     fn send(&mut self, message: &Value) {
         // A write that fails is the owner gone: the reader says so.
@@ -181,10 +189,7 @@ enum Next {
     Leave(Option<String>),
 }
 
-/// Be a remote of the live session `live` on this terminal, until the user
-/// leaves or the owner ends. The exit status: 0, the session's fate being
-/// the owner's.
-pub fn run(live: &Live) -> Result<u8> {
+fn open(live: &Live, terminal: bool) -> Result<Link> {
     let stream = crate::own::connect(&live.record)?;
     let (tx, incoming) = mpsc::channel();
     let reader = stream.try_clone()?;
@@ -211,7 +216,7 @@ pub fn run(live: &Live) -> Result<u8> {
         next_id: 0,
         waiting: BTreeMap::new(),
         me: String::new(),
-        owner: owner.clone(),
+        owner,
         busy: false,
         sending: false,
         again: None,
@@ -219,26 +224,47 @@ pub fn run(live: &Live) -> Result<u8> {
         session: Value::Null,
         turn: 0,
     };
+    let status = link.call("owner/status", json!({}))?;
+    anyhow::ensure!(live.record.matches(&status), "that session has ended");
     let hello = link
         .call(
             "initialize",
             json!({
                 "client": { "name": "atelier", "version": env!("CARGO_PKG_VERSION") },
                 "protocol": crate::serve::PROTOCOL,
-                "terminal": true,
+                "terminal": terminal,
             }),
         )
         .context("attaching to the running session")?;
     link.me = format!("remote-{}", hello["shared"]["remote"]);
     link.session = hello["session"].clone();
     link.turn = hello["shared"]["turn"].as_u64().unwrap_or(0);
+    Ok(link)
+}
+
+/// Submit a literal prompt without switching screens. Never redirect a
+/// message composed for one turn to the next one.
+pub(super) fn message(live: &Live, turn: Option<u64>, text: &str) -> Result<()> {
+    let mut link = open(live, false)?;
+    match turn {
+        Some(turn) => link.call("turn/steer", json!({"text": text, "turn": turn}))?,
+        None => link.call("turn/start", json!({"text": text}))?,
+    };
+    Ok(())
+}
+
+/// Be a remote of the live session `live` on this terminal, until the user
+/// leaves or the owner ends. The exit status: 0, the session's fate being
+/// the owner's.
+pub fn run(live: &Live) -> Result<u8> {
+    let mut link = open(live, true)?;
     let history = link.call("session/history", json!({ "limit": HISTORY }))?;
 
     let guard = RawGuard::enable()?;
     let mut r = Renderer::new();
     r.status = link.status();
     r.push_line(
-        format!("atelier — remote control of the session of {owner}"),
+        format!("atelier — remote control of the session of {}", link.owner),
         true,
     );
     r.push_line(
