@@ -96,7 +96,9 @@ impl DiagnosticsProvider {
             // each is then reported as not run.)
             let sandbox = crate::sandbox::state(root);
             let in_guest = |program: &str| match &sandbox {
-                crate::sandbox::State::Ready(setup) => project::in_image(setup, program),
+                crate::sandbox::State::Ready(setup) => {
+                    project::available(setup, Some(root), program)
+                }
                 _ => on_path(program),
             };
             return detect(root, &in_guest, &|| {

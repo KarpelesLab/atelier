@@ -1117,7 +1117,9 @@ pub fn judge(
 /// nothing, so it does not make the shell read-only — the command is judged
 /// as if only the rules with a pattern were there.
 fn plan_exempt(policy: &Policy, tool: &str, args: &Value, root: &Path) -> bool {
-    tool == "bash" && policy.naming_rules().decide(tool, args, root).decision == Decision::Allow
+    tool == "bash"
+        && args["persist_packages"] != true
+        && policy.naming_rules().decide(tool, args, root).decision == Decision::Allow
 }
 
 /// The tool result for a call plan mode refuses: what to do instead.
@@ -3134,6 +3136,12 @@ mod tests {
         let mut gate = Gate::new("plan-bash-rules", rules);
         gate.mode = Mode::Plan;
         assert!(gate.bash("git log --oneline", &mut ui).is_ok());
+        let persist = json!({"command": "git log --oneline", "persist_packages": true});
+        assert!(
+            gate.call("bash", persist, true, &mut ui)
+                .unwrap_err()
+                .contains("plan mode")
+        );
         assert!(gate.bash("git log | cat", &mut ui).is_ok());
         for cmd in [
             // Not covered, or only in part.

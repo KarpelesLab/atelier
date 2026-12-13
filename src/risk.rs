@@ -308,6 +308,11 @@ pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
 
     let tokens = tokenize_lower(command);
     let mut out = Vec::new();
+    if value["persist_packages"] == true {
+        out.push(
+            "keeps sandbox root changes for future commands and services in this project".into(),
+        );
+    }
 
     if detect_rm_rf(&tokens) {
         out.push("recursive force delete (rm -rf)".to_string());

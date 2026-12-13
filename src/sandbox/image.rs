@@ -6,18 +6,18 @@
 //!
 //! The store holds what nixvm caches there — the registry's blobs and the
 //! flattened root, a squashfs file a guest mounts without unpacking — and
-//! two things of atelier's: `current`, naming the image that was fetched
+//! `current`, naming the image that was fetched
 //! ([`super::image_root`]), and `layers/<root>`, the packages installed over
 //! it. That layer is written by one kind of command only, the user's
-//! `atelier sandbox run --rw-root`; every other guest reads it, under a
-//! layer of its own in memory. So what an agent's command installs is gone
-//! with its guest, as with a root directory, and nothing one project's
-//! commands do to the root is there for another's.
+//! `atelier sandbox run --rw-root`. An approved install has a separate
+//! project layer over it. Other project commands see both layers under
+//! their own temporary changes.
 //!
 //! Fetching is network access nobody typed a command for, so it says what
 //! it fetches and from where, on stderr, before it does; and it happens
 //! only here, from [`ensure`].
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,11 +86,64 @@ pub fn open(file: &Path) -> Result<FsToolMount, String> {
     FsToolMount::open_squashfs(file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Keep each checkout's changes separate from the user layer and from
+/// changes for other base images. Symlink spellings share a checkout.
+pub(super) fn project_layer(shared: &Path, project: &Path) -> Result<PathBuf, String> {
+    let project = project
+        .canonicalize()
+        .map_err(|e| format!("resolving the project: {e}"))?;
+    let key = crate::update::hex(&purecrypto::hash::sha256(
+        project.as_os_str().as_encoded_bytes(),
+    ));
+    let store = shared
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("invalid image store")?;
+    let image = shared.file_name().ok_or("invalid image name")?;
+    Ok(store.join("projects").join(image).join(key))
+}
+
+/// Lock the directory itself, outside the guest's merged filesystem.
+/// A missing layer is skipped without probing again, even if another
+/// process creates it during this run. Readers can coexist. Writers
+/// fail promptly instead of waiting on a long-lived guest service.
+pub(super) fn layer(
+    lower: Box<dyn MountFs>,
+    path: &Path,
+    write: bool,
+    locks: &mut Vec<File>,
+) -> Result<Box<dyn MountFs>, String> {
+    let error = |e: io::Error| format!("sandbox packages at {}: {e}", path.display());
+    if write {
+        std::fs::create_dir_all(path).map_err(error)?;
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if !write && e.kind() == io::ErrorKind::NotFound => return Ok(lower),
+        Err(e) => return Err(error(e)),
+    };
+    let locked = if write {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    locked.map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => "sandbox packages are in use by another command or service. Stop it or retry after it exits".to_string(),
+        std::fs::TryLockError::Error(e) => error(e),
+    })?;
+    locks.push(file);
+    if write {
+        with_layer_kept(lower, path).map_err(error)
+    } else {
+        Ok(with_layer(lower, path))
+    }
+}
+
 /// `image` with the packages in `layer` over it, read-only: what a guest
 /// that is not installing anything has under its own writable layer. The
 /// layer is read as nixvm's persistent overlay writes it (files at their
 /// paths, `.wh.` markers for what was removed), without its lock.
-pub fn with_layer(image: Box<FsToolMount>, layer: &Path) -> Box<dyn MountFs> {
+pub fn with_layer(image: Box<dyn MountFs>, layer: &Path) -> Box<dyn MountFs> {
     if layer.is_dir() {
         let packages = RootOwned::over(Box::new(Passthrough::read_only(layer)), layer);
         Box::new(Overlay::new(image, Box::new(packages)))
@@ -102,7 +155,7 @@ pub fn with_layer(image: Box<FsToolMount>, layer: &Path) -> Box<dyn MountFs> {
 /// `image` with `layer` over it as the writable layer that stays, for the
 /// one command that installs into it (`--rw-root`). `EBUSY` while another
 /// does.
-pub fn with_layer_kept(image: Box<FsToolMount>, layer: &Path) -> io::Result<Box<dyn MountFs>> {
+pub fn with_layer_kept(image: Box<dyn MountFs>, layer: &Path) -> io::Result<Box<dyn MountFs>> {
     let kept = Overlay::persistent(image, layer)?;
     Ok(Box::new(RootOwned::over(Box::new(kept), layer)))
 }
@@ -252,13 +305,28 @@ impl MountFs for RootOwned {
 /// Whether the fetched image in `store`, with its packages, has something
 /// that is not a directory at `path`. `false` if it has not been fetched.
 pub fn has(store: &Path, path: &str) -> bool {
-    let Some((_, root, layer)) = super::image_root(store) else {
+    has_in_project(store, None, path)
+}
+
+pub(super) fn has_in_project(store: &Path, project: Option<&Path>, path: &str) -> bool {
+    let Some((_, root, shared)) = super::image_root(store) else {
         return false;
     };
     let Ok(image) = open(&root) else {
         return false;
     };
-    with_layer(Box::new(image), &layer)
-        .stat(path)
-        .is_some_and(|node| node.kind != NodeKind::Dir)
+    let mut locks = Vec::new();
+    let Ok(mut fs) = layer(Box::new(image), &shared, false, &mut locks) else {
+        return false;
+    };
+    if let Some(project) = project {
+        let Ok(path) = project_layer(&shared, project) else {
+            return false;
+        };
+        let Ok(project_fs) = layer(fs, &path, false, &mut locks) else {
+            return false;
+        };
+        fs = project_fs;
+    }
+    fs.stat(path).is_some_and(|node| node.kind != NodeKind::Dir)
 }

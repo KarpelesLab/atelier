@@ -230,6 +230,7 @@ stdout/stderr and the exit status.
 | `timeout_ms` | integer | no       | Max run time in ms (default **120000**) |
 | `background` | boolean | no       | Start as a background job (also `run_in_background`) |
 | `sandbox`    | boolean | no       | Only with the [sandbox](sandbox.md) on: `false` runs this command on the host instead, which needs approval |
+| `persist_packages` | boolean | no | Request approval to keep all root changes from this foreground command in the checkout's [private package layer](sandbox.md#project-packages). Requires the fetched sandbox image. |
 | `interactive` | boolean | no      | The user will have to type to the command (a password, a 2FA code): they are given its terminal as it starts. See [A command you can type to](#a-command-you-can-type-to) |
 | `tail`       | integer | no       | Show only the last N lines of the output |
 | `head`       | integer | no       | Show only the first N lines |

@@ -203,9 +203,10 @@ impl ServerSpec {
 /// Configured servers (including relative paths) are tried as written.
 pub(crate) fn programs(root: &Path) -> impl Fn(&str) -> bool + use<> {
     let state = sandbox::state(root);
+    let root = root.to_path_buf();
     move |program| match &state {
         State::Off => crate::context::on_path(program),
-        State::Ready(setup) => project::in_image(setup, program),
+        State::Ready(setup) => project::available(setup, Some(&root), program),
         State::Unavailable(_) => false,
     }
 }

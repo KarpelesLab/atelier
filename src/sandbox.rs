@@ -10,8 +10,9 @@
 //! - `/`: a root filesystem — a directory the user provides (an extracted
 //!   Alpine minirootfs, say), else the Alpine image atelier fetches once
 //!   ([`Setup::image`]) with the packages the user installed over it —
-//!   read-only, under a writable layer in memory that is thrown away when
-//!   the command ends.
+//!   normally read-only, under a writable layer in memory that is thrown
+//!   away when the command ends. An approved package install on a fetched
+//!   image keeps changes in a separate layer for this project.
 //! - The project directory, read-write, **at the same absolute path** as on
 //!   the host, so the paths a command prints are the paths every other tool
 //!   uses. The command starts there.
@@ -45,8 +46,8 @@
 //!
 //! Nothing outlives the command but what it wrote in the project: the next
 //! one starts in a fresh guest, so a file left in `/tmp` or a package
-//! installed with `apk` is gone (packages that stay are installed by the
-//! user, with `atelier sandbox run --rw-root`). A background job runs in a
+//! installed with `apk` is gone unless the user approves a project layer
+//! for this command or uses `atelier sandbox run --rw-root`. A background job runs in a
 //! guest of its own, for as long as it lives: a server started in one
 //! cannot be reached from another command's. The project's hooks and
 //! diagnostics checkers run in a guest too ([`project`]).
@@ -333,15 +334,20 @@ pub fn image_root(store: &Path) -> Option<(String, PathBuf, PathBuf)> {
 /// (`/bin/busybox`), not into the host. `false` for an image that has not
 /// been fetched yet.
 pub fn in_root(setup: &Setup, path: &str) -> bool {
+    in_project_root(setup, None, path)
+}
+
+fn in_project_root(setup: &Setup, project: Option<&Path>, path: &str) -> bool {
     if !setup.image {
         return std::fs::symlink_metadata(setup.rootfs.join(path)).is_ok_and(|meta| !meta.is_dir());
     }
     #[cfg(sandbox)]
     {
-        image::has(&setup.rootfs, path)
+        image::has_in_project(&setup.rootfs, project, path)
     }
     #[cfg(not(sandbox))]
     {
+        let _ = project;
         false
     }
 }
@@ -414,32 +420,52 @@ pub fn run_with(
     setup: &Setup,
     timeout: Duration,
 ) -> Result<Output> {
+    run_piped(command, env, input, project_root, setup.into(), timeout)
+}
+
+/// Package persistence belongs to a specific invocation. The sandbox's
+/// general settings never grant this privilege.
+#[derive(Clone, Copy)]
+pub(crate) struct Run<'a> {
+    pub setup: &'a Setup,
+    pub persist_packages: bool,
+}
+
+impl<'a> From<&'a Setup> for Run<'a> {
+    fn from(setup: &'a Setup) -> Self {
+        Self {
+            setup,
+            persist_packages: false,
+        }
+    }
+}
+
+pub(crate) fn run_piped(
+    command: &str,
+    env: &[(&str, String)],
+    input: Option<&[u8]>,
+    project_root: &Path,
+    run: Run<'_>,
+    timeout: Duration,
+) -> Result<Output> {
     let mode = if input.is_some() {
         Input::Pipe
     } else {
         Input::Closed
     };
-    run_captured(
-        command,
-        env,
-        mode,
-        project_root,
-        setup,
-        timeout,
-        |mut cmd| {
-            let mut child = cmd.spawn().context("starting the sandbox process")?;
-            if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-                // A command that does not read its input must not hold this
-                // thread up. The pipe closes when the command ends.
-                let input = input.to_vec();
-                std::thread::spawn(move || {
-                    let _ = std::io::Write::write_all(&mut stdin, &input);
-                });
-            }
-            // Only kill the helper if the guest's own time limit didn't work.
-            crate::tools::bash::capture(child, timeout + GRACE)
-        },
-    )
+    run_captured(command, env, mode, project_root, run, timeout, |mut cmd| {
+        let mut child = cmd.spawn().context("starting the sandbox process")?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // A command that does not read its input must not hold this
+            // thread up. The pipe closes when the command ends.
+            let input = input.to_vec();
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut stdin, &input);
+            });
+        }
+        // Only kill the helper if the guest's own time limit didn't work.
+        crate::tools::bash::capture(child, timeout + GRACE)
+    })
 }
 
 /// Run the guest on a private terminal. Only the terminal's cleaned
@@ -448,7 +474,7 @@ pub fn run_with(
 pub(crate) fn run_attended(
     command: &str,
     project_root: &Path,
-    setup: &Setup,
+    run: Run<'_>,
     timeout: Duration,
     term: terminal::Terminal,
     interactive: bool,
@@ -466,7 +492,7 @@ pub(crate) fn run_attended(
         &env,
         Input::Terminal,
         project_root,
-        setup,
+        run,
         timeout,
         |cmd| {
             let done = term.run_command(cmd, command, timeout, interactive, console)?;
@@ -488,13 +514,13 @@ fn run_captured(
     env: &[(&str, String)],
     input: Input,
     project_root: &Path,
-    setup: &Setup,
+    run: Run<'_>,
     timeout: Duration,
     capture: impl FnOnce(Command) -> Result<Captured>,
 ) -> Result<Output> {
     // The image, the first time: fetched before the command and outside
     // its time limit, and said in its result.
-    let fetched = match fetch_image(setup) {
+    let fetched = match fetch_image(run.setup) {
         Ok(said) => said,
         Err(why) => {
             return Ok(Output {
@@ -509,7 +535,7 @@ fn run_captured(
     let helper = helper_command(
         command,
         project_root,
-        setup,
+        run,
         timeout,
         &status_path,
         env,
@@ -614,6 +640,7 @@ const NET_FLAG: &str = "net=";
 /// The helper's flags for a root that is the fetched image, and for a
 /// command that is given the helper's standard input.
 const IMAGE_FLAG: &str = "image";
+const PERSIST_FLAG: &str = "persist-packages";
 const STDIN_FLAG: &str = "stdin";
 const TERMINAL_FLAG: &str = "tty";
 /// What a variable of the helper's environment is called that is one of
@@ -631,7 +658,7 @@ pub fn background(command: &str, project_root: &Path, setup: &Setup) -> Result<C
     helper_command(
         command,
         project_root,
-        setup,
+        setup.into(),
         BACKGROUND_LIMIT,
         Path::new(NO_STATUS),
         &[],
@@ -651,7 +678,7 @@ pub(crate) fn service(
     helper_command(
         command,
         project_root,
-        setup,
+        setup.into(),
         BACKGROUND_LIMIT,
         Path::new(NO_STATUS),
         env,
@@ -685,12 +712,13 @@ enum Input {
 fn helper_command(
     command: &str,
     project_root: &Path,
-    setup: &Setup,
+    run: Run<'_>,
     timeout: Duration,
     status_path: &Path,
     env: &[(&str, String)],
     input: Input,
 ) -> Result<Command> {
+    let setup = run.setup;
     let helper = match &setup.helper {
         Some(path) => path.clone(),
         None => crate::app::helper_exe().context("locating the atelier executable")?,
@@ -701,6 +729,9 @@ fn helper_command(
     }
     if setup.image {
         flags.push(IMAGE_FLAG.to_string());
+    }
+    if run.persist_packages {
+        flags.push(PERSIST_FLAG.to_string());
     }
     match input {
         Input::Closed => (),
@@ -1003,6 +1034,7 @@ pub fn helper_main(args: &[String]) -> u8 {
             .map(|list| list.split('+').map(str::to_string).collect())
             .unwrap_or_default(),
         rw_root: false,
+        persist_packages: flags.split(',').any(|f| f == PERSIST_FLAG),
     };
     let (outcome, report) = execute(&spec);
     // A background job has no status file: its exit status is all, and what
@@ -1088,6 +1120,8 @@ struct Spec<'a> {
     /// Mount the root filesystem itself read-write, so what the command
     /// installs stays. Only `atelier sandbox run --rw-root`.
     rw_root: bool,
+    /// Keep root changes in this project's private layer.
+    persist_packages: bool,
 }
 
 /// Run `spec` in this process, the guest's output going straight to this
@@ -1116,6 +1150,7 @@ fn execute(spec: &Spec) -> (Outcome, Report) {
             spec.net,
             &spec.allow,
             spec.rw_root,
+            spec.persist_packages,
         );
         let why = unsupported_build().unwrap_or("no sandbox in this build");
         (Outcome::Failed(why.to_string()), Report::default())
@@ -1221,6 +1256,7 @@ pub fn run_command(args: &[String]) -> Result<u8> {
                 net,
                 allow,
                 rw_root,
+                persist_packages: false,
             });
             say_refusals(&outcome, &report);
             Ok(exit_status(&outcome))
@@ -1268,6 +1304,14 @@ fn status_lines_with(root: &Path, store: crate::trust::Store) -> Vec<String> {
                     .to_string(),
             );
             out.extend(root_lines(&setup.rootfs, setup.image));
+            #[cfg(sandbox)]
+            if setup.image
+                && let Some((_, _, shared)) = image_root(&setup.rootfs)
+                && let Ok(path) = image::project_layer(&shared, root)
+                && path.is_dir()
+            {
+                out.push(format!("project packages: {}", path.display()));
+            }
             out.push(format!("guest memory: {} MiB", setup.memory_mb));
             let kvm = !setup.interp
                 && cfg!(all(
@@ -1379,8 +1423,9 @@ pub fn tool_note(network: &[String]) -> String {
          path and nothing else of this machine — except, read-only and at the paths you are \
          given, the files that tool results name as their full output and the worktrees of \
          isolated subagents. {reach}; each command starts in a \
-         fresh guest, so only files in the project persist between commands (not /tmp, not \
-         installed packages); .git/hooks, .git/config and atelier.toml are read-only; programs \
+         fresh guest. Project files persist. On a fetched image, `persist_packages: true` \
+         requests approval to keep this command's root changes for this project. \
+         .git/hooks, .git/config and atelier.toml are read-only; programs \
          installed on the host are not available unless the sandbox's image has them too. If a \
          command cannot work there, the result says so: run it again with `sandbox: false` to \
          use the host, which the user is asked to approve. A background job runs in a guest of \
@@ -1473,7 +1518,9 @@ mod guest {
         // `/`: a filesystem atelier makes, mounted over the empty one nixvm
         // starts from (of two mounts at one path, nixvm's table takes the
         // later).
-        guest = guest.mount("/", once(root(spec, resolver.as_deref())?));
+        // Hold shared or exclusive layer locks until the guest has exited.
+        let mut locks = Vec::new();
+        guest = guest.mount("/", once(root(spec, resolver.as_deref(), &mut locks)?));
         // The project, at its own path. The directories leading to it exist
         // only in the guest.
         let protected = super::protected_paths(spec.project);
@@ -1575,22 +1622,29 @@ mod guest {
     /// layer in memory — or, for `--rw-root`, with what the command changes
     /// kept — and `resolver` as its `/etc/resolv.conf`, if the guest has a
     /// network.
-    fn root(spec: &Spec, resolver: Option<&str>) -> Result<Box<dyn MountFs>, String> {
+    fn root(
+        spec: &Spec,
+        resolver: Option<&str>,
+        locks: &mut Vec<std::fs::File>,
+    ) -> Result<Box<dyn MountFs>, String> {
+        if spec.persist_packages && (!spec.image || spec.net || spec.rw_root) {
+            return Err("persist_packages requires the project's fetched sandbox image".into());
+        }
         let mut root: Box<dyn MountFs> = if spec.image {
             let (file, layer) = super::image::ensure(spec.rootfs)?;
             let image = Box::new(super::image::open(&file)?);
-            if spec.rw_root {
-                super::image::with_layer_kept(image, &layer).map_err(|e| {
-                    if e.raw_os_error() == Some(16) {
-                        "another command is writing the sandbox's packages (one \
-                         `--rw-root` command at a time)"
-                            .to_string()
-                    } else {
-                        format!("{}: {e}", layer.display())
-                    }
-                })?
+            let lower = super::image::layer(image, &layer, spec.rw_root, locks)?;
+            // A manual command with extra powers must never run binaries
+            // installed into a project's private layer.
+            let lower = if spec.rw_root || spec.net {
+                lower
             } else {
-                let lower = super::image::with_layer(image, &layer);
+                let path = super::image::project_layer(&layer, spec.project)?;
+                super::image::layer(lower, &path, spec.persist_packages, locks)?
+            };
+            if spec.rw_root || spec.persist_packages {
+                lower
+            } else {
                 Box::new(Overlay::new(lower, Box::new(TmpFs::new())))
             }
         } else {
@@ -2466,10 +2520,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&project);
     }
 
+    #[cfg(sandbox)]
+    #[test]
+    fn project_packages_are_private_and_locked_while_in_use() {
+        use nixvm::fs::{MountFs, Overlay, TmpFs};
+        use std::os::unix::fs::symlink;
+        let base = fake_rootfs("packages");
+        let one = base.join("one");
+        let two = base.join("two");
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        symlink(&one, base.join("alias")).unwrap();
+        let shared = base.join("layers/abc");
+        let path = image::project_layer(&shared, &one).unwrap();
+        let other = image::project_layer(&shared, &two).unwrap();
+        assert_eq!(
+            path,
+            image::project_layer(&shared, &base.join("alias")).unwrap()
+        );
+        assert_ne!(path, other);
+        assert_ne!(
+            path,
+            image::project_layer(&base.join("layers/def"), &one).unwrap()
+        );
+        let open = |path: &Path, write, locks: &mut Vec<_>| {
+            let lower = image::layer(Box::new(TmpFs::new()), &shared, false, locks)?;
+            image::layer(lower, path, write, locks)
+        };
+        let mut locks = Vec::new();
+        let mut install = open(&path, true, &mut locks).unwrap();
+        install.create("tool", 0o755).unwrap();
+        assert!(open(&path, false, &mut vec![]).is_err());
+        assert!(open(&path, true, &mut vec![]).is_err());
+        assert!(
+            open(&other, false, &mut vec![])
+                .unwrap()
+                .stat("tool")
+                .is_none()
+        );
+        assert!(!shared.exists());
+        drop(install);
+        drop(locks);
+        let mut readers = Vec::new();
+        let lower = open(&path, false, &mut readers).unwrap();
+        let mut guest = Overlay::new(lower, Box::new(TmpFs::new()));
+        assert!(guest.stat("tool").is_some());
+        guest.unlink("tool").unwrap();
+        assert!(guest.stat("tool").is_none());
+        assert!(
+            open(&path, false, &mut readers)
+                .unwrap()
+                .stat("tool")
+                .is_some()
+        );
+        assert!(open(&path, true, &mut vec![]).is_err());
+        drop(guest);
+        drop(readers);
+        assert!(open(&path, true, &mut vec![]).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// The real thing, with `ATELIER_SANDBOX_TEST_NET=1` (it downloads the
     /// image, about 4 MB): fetched once and said, a guest runs on it, what
-    /// `--rw-root` puts in the root stays and what any other command puts
-    /// there does not.
+    /// `--rw-root` installs stays for every project. Only the project that
+    /// approved a persistent install sees its own additional packages.
     #[test]
     fn the_fetched_image_runs_guests_and_keeps_what_rw_root_installs() {
         let Some(setup) = testing::live_setup() else {
@@ -2545,6 +2659,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(&out.stdout), "0\n", "{}", text(&out.stderr));
+        let install = run_piped(
+            "echo '#!/bin/sh' > /usr/bin/ours; chmod +x /usr/bin/ours",
+            &[],
+            None,
+            &project,
+            Run {
+                setup: &setup,
+                persist_packages: true,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(install.outcome, Outcome::Exited(0));
+        assert!(project::available(&setup, Some(&project), "ours"));
+        assert!(!in_root(&setup, "usr/bin/ours"));
+        let service = service("ours && kept", &[], &project, &setup)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(service.status.success(), "{}", text(&service.stderr));
+        for flag in ["--rw-root", "--net"] {
+            let manual = by_hand(&[flag, "--", "test ! -e /usr/bin/ours"]);
+            assert!(manual.status.success(), "{}", text(&manual.stderr));
+        }
         assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2588,7 +2726,7 @@ mod tests {
         let command = helper_command(
             "true",
             Path::new("/"),
-            &setup,
+            (&setup).into(),
             Duration::from_secs(1),
             Path::new(NO_STATUS),
             &[],

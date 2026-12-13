@@ -111,7 +111,9 @@ impl Tool for BashTool {
     /// the sandbox off, a `"sandbox": false` request — and, so that nothing slips through, a
     /// sandbox that is on but unavailable, which [`call`](Tool::call) refuses.
     fn requires_approval_in(&self, args: &Value, root: &Path) -> bool {
-        !(matches!(sandbox::state(root), sandbox::State::Ready(_)) && !wants_host(args))
+        args["persist_packages"] == true
+            || wants_host(args)
+            || !matches!(sandbox::state(root), sandbox::State::Ready(_))
     }
 
     fn spec(&self) -> ToolSpec {
@@ -168,6 +170,10 @@ impl Tool for BashTool {
                     "sandbox": {
                         "type": "boolean",
                         "description": "Only when commands run in a sandbox: false runs this one on the host instead, which the user must approve. Use it after a result says the sandbox was in the way, not before."
+                    },
+                    "persist_packages": {
+                        "type": "boolean",
+                        "description": "Request approval to keep this foreground command's sandbox root changes, including installed packages, for later guests of this project. Fetched images only. Does not grant network access. Default false."
                     }
                 },
                 "required": ["command"]
@@ -214,6 +220,26 @@ impl BashTool {
         let filter = Filter::from_args(&args)?;
         let state = sandbox::state(ctx.project_root);
         let sandboxed = state != sandbox::State::Off;
+        let persist_packages = match args.get("persist_packages") {
+            None => false,
+            Some(Value::Bool(keep)) => *keep,
+            Some(_) => bail!("persist_packages must be a boolean"),
+        };
+        if persist_packages {
+            if wants_host(&args) || wants_background(&args) {
+                bail!("persist_packages is only for foreground commands in the sandbox");
+            }
+            match &state {
+                sandbox::State::Ready(setup) if setup.image => {}
+                sandbox::State::Unavailable(why) => {
+                    bail!("persist_packages needs a working sandbox: {why}")
+                }
+                _ => bail!("persist_packages requires an enabled sandbox with a fetched image"),
+            }
+            if !ctx.approved {
+                bail!("persist_packages needs approval to change this project's sandbox root");
+            }
+        }
         // With the sandbox on, the host is reached only through a call that
         // was approved as one (`requires_approval_in`).
         if sandboxed && wants_host(&args) && !ctx.approved {
@@ -252,18 +278,22 @@ impl BashTool {
         });
         match state {
             sandbox::State::Ready(setup) if !wants_host(&args) => {
+                let run = sandbox::Run {
+                    setup: &setup,
+                    persist_packages,
+                };
                 let (out, interaction) = match attended {
                     Some((term, console)) => sandbox::run_attended(
                         command,
                         ctx.project_root,
-                        &setup,
+                        run,
                         timeout,
                         term,
                         interactive,
                         console,
                     )?,
                     None => (
-                        sandbox::run(command, ctx.project_root, &setup, timeout)?,
+                        sandbox::run_piped(command, &[], None, ctx.project_root, run, timeout)?,
                         None,
                     ),
                 };
@@ -2241,6 +2271,47 @@ mod tests {
             helper: Some(PathBuf::from("/nonexistent/atelier")),
             notes: Vec::new(),
         })
+    }
+
+    #[test]
+    fn persist_packages_needs_approval_and_a_foreground_image_guest() {
+        let root = tempdir("packages");
+        let mut fstate = FileState::new();
+        let mut ctx = ToolCtx {
+            project_root: &root,
+            fstate: &mut fstate,
+            approved: false,
+        };
+        let install = json!({"command":"apk add git", "persist_packages": true});
+        let error = |ctx: &mut ToolCtx, args| BashTool.call(ctx, args).unwrap_err().to_string();
+        assert!(error(&mut ctx, install.clone()).contains("enabled sandbox"));
+        let sandbox::State::Ready(mut setup) = ready() else {
+            unreachable!()
+        };
+        {
+            let _reset = sandbox::testing::set(sandbox::State::Ready(setup.clone()));
+            assert!(error(&mut ctx, install.clone()).contains("fetched image"));
+        }
+        setup.image = true;
+        let _reset = sandbox::testing::set(sandbox::State::Ready(setup));
+        assert!(BashTool.requires_approval_in(&install, &root));
+        assert!(
+            !BashTool
+                .requires_approval_in(&json!({"command":"ls","persist_packages":false}), &root)
+        );
+        assert!(error(&mut ctx, install.clone()).contains("approval"));
+        assert!(crate::risk::signals("bash", &install.to_string())[0].contains("sandbox root"));
+        ctx.approved = true;
+        for (option, value) in [
+            ("sandbox", false),
+            ("background", true),
+            ("run_in_background", true),
+        ] {
+            let mut bad = install.clone();
+            bad[option] = value.into();
+            assert!(error(&mut ctx, bad).contains("foreground"));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

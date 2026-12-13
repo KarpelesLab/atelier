@@ -52,12 +52,20 @@ pub fn unavailable(what: &str, why: &str) -> String {
 /// ([`in_root`](super::in_root)), without following links: in an image they
 /// point into the image (`/bin/busybox`), not into the host.
 pub fn in_image(setup: &Setup, program: &str) -> bool {
+    available(setup, None, program)
+}
+
+pub(crate) fn available(setup: &Setup, project: Option<&Path>, program: &str) -> bool {
     if program.contains('/') {
         return false;
     }
-    GUEST_PATH
-        .split(':')
-        .any(|dir| super::in_root(setup, &format!("{}/{program}", dir.trim_start_matches('/'))))
+    GUEST_PATH.split(':').any(|dir| {
+        super::in_project_root(
+            setup,
+            project,
+            &format!("{}/{program}", dir.trim_start_matches('/')),
+        )
+    })
 }
 
 /// A long-lived project server. Its owner speaks the protocol over the

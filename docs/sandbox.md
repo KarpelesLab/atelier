@@ -50,8 +50,8 @@ and [what nixvm needs next](#what-nixvm-needs-next) for where this is going.
 
    What it installs goes to a layer of its own on disk
    (`…/sandbox/image/layers/<image>`) and is there for every guest from
-   then on, in every project. One such command at a time (a second is told
-   so); other guests go on reading the layer meanwhile. The files are yours
+   then on, in every project. Writing that layer needs exclusive access.
+   Stop any guests using it before updating it. The files are yours
    on the host, where nobody can hand them to root: atelier shows them to
    the guest as root's, and takes a `chown` the host refuses as done — so
    `apk add` succeeds rather than installing everything and exiting with an
@@ -101,10 +101,13 @@ the tool would (with your terminal's input as its stdin).
 
 ## What changes for `bash`
 
-- **Foreground commands run in the guest and are not put to you.** Deny and
+- **Ordinary foreground commands run in the guest without prompting.** Deny and
   ask rules in `[permissions]` still apply: they are judged before a tool's
   own default, so `deny = ["bash(rm -rf *)"]` refuses the command sandbox or
   not, and `ask = ["bash(git push *)"]` still asks.
+- **`"persist_packages": true`** requests approval to keep changes to a
+  [project's sandbox root](#project-packages). Only foreground commands
+  with the fetched image can use it. The network allowlist still applies.
 - **`"sandbox": false`** on a call asks for the host instead. That is an
   unconfined command like any `bash` call without the sandbox: it prompts,
   unless an allow rule you wrote covers the command or approvals are
@@ -280,7 +283,7 @@ itself are claude's, on the host, under its own rules.
 
 | Guest path | What it is |
 |---|---|
-| `/` | the root filesystem — the fetched image with the packages you installed over it, or your directory — read-only, under a writable layer in memory |
+| `/` | The fetched image with your shared packages and [project packages](#project-packages), or your directory. Ordinary writes go to a temporary layer in memory. |
 | the project's own absolute path | the project, read-write; the working directory |
 | where the project's `.git` file points | in a linked worktree or a submodule: the git directory, and only that ([below](#linked-worktrees-and-submodules)) |
 | `tool-output/` and `worktrees/` of the project's [state directory](sessions.md#where-atelier-keeps-a-projects-state), at their own absolute paths | **read-only**, when they exist: the output of tools that was too long for the conversation, which results name by path, and the worktrees of the project's [isolated subagents](agents.md#worktree-isolation), which a subagent's report names in the command that brings its changes over. Nothing else of the state directory (the session, memory) |
@@ -362,14 +365,34 @@ project — but `git config` and `git worktree add` are refused there as
 read-only. The repository's `config` is readable, as an ordinary
 project's is: a token written into a remote's URL is in it.
 
-Nothing persists between commands except what was written in the project:
-the next command starts in a fresh guest (`/tmp`, the environment, and
-whatever the command itself installed are gone). Packages that stay are the
-ones *you* install with `atelier sandbox run --rw-root`
-([above](#turning-it-on)). An agent's `apk add` lasts for its command, on
-purpose: the root is shared by every project, so a command that could
-change it for good could leave a `git` of its own making for the next
-project's commands to run — unasked, with that project's files and network.
+### Project packages
+
+By default only writes to the project survive the command. With the
+fetched Alpine image, the agent can ask to install a program for future
+guests of this checkout. For example, if the Alpine repository is on the
+[network allowlist](#the-network), a `bash` call can request
+
+```json
+{"command":"apk add jq","persist_packages":true}
+```
+
+The usual approval policy applies. Plan mode refuses the request. Review
+the entire command before approving. **All changes to the guest root
+persist**, including replaced programs and partial changes from a failed
+command. The project mount keeps its usual write protections. Each guest
+still starts with fresh temporary files and environment.
+
+Commands, hooks, checkers and services running in subsequent sandbox
+guests of this checkout can use those programs. The layer lives under
+`…/sandbox/image/projects/<image>/<hash of canonical project path>`.
+`atelier sandbox status` shows its path. Other checkouts and other images
+have separate layers. Host commands and manual `--net` or `--rw-root`
+guests never use this layer. The latter still installs into the shared
+layer [described above](#turning-it-on).
+
+Multiple guests can read a layer at once. An installer needs exclusive
+access to the layer it writes. If it is busy, stop the guest service or
+wait for the other command to finish and retry.
 
 Each command runs in a process of its own (`atelier sandbox-exec`), killed if
 it outlives its timeout by three seconds, so a guest that wedges the emulator
@@ -477,7 +500,7 @@ x86-64 on KVM.
 | `gcc`, `make`, `make -j` | works |
 | `cargo build`, `cargo run`, `cargo test` | works, with the toolchain of the image (Alpine 3.22 has Rust 1.87); crates are fetched if the registry's hosts are on the [network list](#the-network), and must be there already otherwise |
 | the host's own toolchains (`~/.cargo`, `~/.rustup`, nvm, system compilers) | not there: they are outside the project, and glibc programs do not run on a musl root anyway |
-| `apk add`, `pip install`, `npm install`, `cargo fetch` | with their hosts on the [network list](#the-network); no network otherwise. Tried: `apk add jq` with `dl-cdn.alpinelinux.org` allowed (2 s); `apk add cargo git`, then `cargo run` of a crate with a crates.io dependency, with `crates.io` and `*.crates.io` (38 s in all). What they install is gone with the guest, except what lands in the project (`node_modules`, `target`, a virtualenv) |
+| `apk add`, `pip install`, `npm install`, `cargo fetch` | with their hosts on the [network list](#the-network); no network otherwise. Tried: `apk add jq` with `dl-cdn.alpinelinux.org` allowed (2 s); `apk add cargo git`, then `cargo run` of a crate with a crates.io dependency, with `crates.io` and `*.crates.io` (38 s in all). By default only writes in the project survive (`node_modules`, `target`, a virtualenv). See [project packages](#project-packages) for an approved install |
 | `wget`, `curl`, `git clone` over HTTPS to an allowed host | works (tried: a clone from `github.com`) |
 | a host that is not on the list, an address typed in, another DNS server, `ping`, QUIC | refused: "bad address" or "Network unreachable", at once, and the result says what to ask for |
 | FIFOs, sockets and device files in the project | refused (`mkfifo`: Operation not permitted): the host would open them, and block. They work in the guest's `/tmp`. Reading a FIFO that is already in the project ends the command ("every process is blocked") |
@@ -549,10 +572,6 @@ sandbox tests. The arm64 build omits the feature.
   the machine.
 - **A hook that must run on the host cannot be a project hook** while the
   sandbox is on: there is no per-hook switch, only your own file.
-- **Packages an agent installs do not stay**, and there is one layer of
-  yours for all projects, not one per project
-  ([what the guest sees](#what-the-guest-sees)). A guest started while
-  `--rw-root` is installing reads a layer that is changing under it.
 - **The fetched image is Alpine for this machine's architecture, from
   Docker Hub**: no mirror is tried when Docker Hub refuses (its anonymous
   rate limit), no proxy setting, no other distribution. A root of your own
@@ -611,7 +630,7 @@ In the order that unblocks atelier, with what atelier does once each lands.
 7. **Egress by name.** The embedded nixvm 0.0.16 checks TLS server names
    and plain HTTP/1 host headers against the guest's DNS replies. See
    [the network](#the-network) for the remaining protocol limits.
-8. *(Done in nixvm 0.0.9, nixvm #16: `image::pull` and `Overlay::persistent`. Left over: a persistent layer in a directory of a user who is not root cannot record ownership — atelier papers over it, see [turning it on](#turning-it-on) — and the layer has one writer and no way to be read safely while written.)* **A released root image and a fetch that needs no C**: today the image is
+8. *(Done in nixvm 0.0.9, nixvm #16: `image::pull` and `Overlay::persistent`. Left over: a persistent layer in a directory of a user who is not root cannot record ownership — atelier papers over it, see [turning it on](#turning-it-on) — and concurrent readers and writers need external locking, which atelier provides.)* **A released root image and a fetch that needs no C**: today the image is
    the user's to download and unpack. A pinned, digest-verified Alpine (plus
    a "dev" variant with git, make, a C compiler) that nixvm or atelier can
    fetch with a pure-Rust client and read without unpacking (squashfs is
