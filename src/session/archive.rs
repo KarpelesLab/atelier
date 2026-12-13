@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::provider::Message;
 
 pub(crate) mod rewind;
+pub(crate) mod worktree;
 use rewind::Edit;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -30,6 +31,9 @@ pub(crate) struct Checkpoint {
     pub edits: Vec<Edit>,
     #[serde(default)]
     pub incomplete: bool,
+    /// A bounded observation could cover only part of the worktree.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

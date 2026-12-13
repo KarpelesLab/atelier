@@ -359,7 +359,7 @@ pub struct FileState {
     /// in the order they were written (see [`change`]).
     changes: Vec<change::FileChange>,
     /// Only active during a saved top-level prompt.
-    pub(crate) checkpoint: Option<Vec<change::FileChange>>,
+    pub(crate) checkpoint: Option<crate::session::archive::worktree::Trace>,
 }
 
 impl FileState {
@@ -395,8 +395,8 @@ impl FileState {
     /// The files written since the last call, for the interface to be told
     /// (see [`change`]).
     pub fn take_changes(&mut self) -> Vec<change::FileChange> {
-        if let Some(changes) = &mut self.checkpoint {
-            changes.extend_from_slice(&self.changes);
+        if let Some(trace) = &mut self.checkpoint {
+            trace.changes.extend_from_slice(&self.changes);
         }
         std::mem::take(&mut self.changes)
     }

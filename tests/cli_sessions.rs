@@ -182,3 +182,20 @@ fn codex_forks_through_the_selected_turn_then_resumes_its_new_thread() {
 fn claude_forks_at_the_selected_assistant_message_then_resumes_its_new_session() {
     exercise(Project::new("claude", CLAUDE));
 }
+
+#[test]
+fn provider_native_file_changes_can_be_rewound_after_reopening() {
+    for (backend, script) in [("codex", CODEX), ("claude", CLAUDE)] {
+        let script = format!("printf native > note\n{script}");
+        let project = Project::new(backend, &script);
+        let note = project.home.join("project/note");
+        fs::write(&note, "before").unwrap();
+        project.run(&[], "original", "first", "edit\n/quit\n");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "native");
+        let preview = project.run(&["-c"], "", "preview", "/rewind 1 files\n/quit\n");
+        assert!(preview.contains("\"note\" (observed)"), "{preview}");
+        project.run(&["-c"], "", "restore", "/rewind 1 files --confirm\n/quit\n");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "before");
+        assert!(!project.home.join("open-restore").exists());
+    }
+}

@@ -41,15 +41,38 @@ The original conversation stays in `/sessions`.
 | `files` | Tracked file contents only, keeping the conversation |
 | `both` (default) | Conversation context and tracked file contents |
 
-File restore covers text changes of up to 1 MiB per side reported by
-Atelier file tools, including calls through the CLI relay. A shell command,
-a CLI's native editor, an external program and a worker merge can change
-files outside this record. Use Git for those changes. File restore
-checks every affected file against the recorded content before writing.
-It refuses later edits, symlinks, Git metadata, denied paths and writes
-in `plan` or `delegate` mode. Restoring a file restores text only. Empty
-directories, permissions of deleted files and other metadata are outside
-the checkpoint.
+Atelier records changes reported by its file tools, including calls through
+the CLI relay. It also compares project files before and after approved
+shell commands, Node and MCP calls, and worker merges. An editable Codex
+or Claude Code session gets one comparison around the whole prompt so
+native tools are covered too. A manual `/workers merge` gets a separate
+checkpoint. Changes made later by background jobs can fall outside the
+comparison.
+
+The preview marks paths found by comparison as **observed**. Another
+editor can change files during the same operation. Review these paths
+before confirming. Use `/rewind 3 files --tools-only` to leave every
+observed path alone, including paths also changed by a file tool. Append
+`--confirm` to apply the selection. Set `ATELIER_FILE_CHECKPOINTS=tools`
+before launch to turn off comparisons entirely.
+
+Only UTF-8 text up to 1 MiB per side can be restored. A comparison scans
+up to 16,384 entries and 32 MiB per side, and records up to 64 MiB of
+observed changes per prompt. A partial scan is marked in `/rewind`. The
+comparison skips hidden and ignored files, nested Git repositories,
+Atelier state and configuration, `node_modules`, `target`, symlinks, hard
+links, common key and credential filenames, and paths whose read rules
+require approval or deny access. It skips plan mode and directories at
+or above your home. Only changes are saved. Keep private files ignored
+or use read-deny rules.
+
+File restore checks every affected file against the recorded content
+before writing. It refuses later edits, symlinks, Git metadata, denied
+paths and writes in `plan` or `delegate` mode. It recreates missing parent
+directories as needed. Permissions of deleted files, empty directories
+and other metadata are outside the checkpoint. After a worker merge,
+file restore changes the working tree only. The merged commit, Git index
+and VM state stay unchanged.
 
 Codex and Claude keep their own conversations. A fork or chat rewind
 uses the provider's fork operation at the next prompt. Leave the original

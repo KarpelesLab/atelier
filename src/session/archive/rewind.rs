@@ -1,10 +1,10 @@
-//! File restores are opt-in and limited to the same text changes a tool
-//! reported. Never apply a chain across an intervening edit by someone else.
+//! File restores are opt-in. Never apply a chain across an intervening
+//! edit by someone else.
 use super::{Archive, Checkpoint, digest};
 use crate::tools::change::{FileChange, Side, TEXT_CAP};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -13,6 +13,8 @@ pub(crate) struct Edit {
     pub path: PathBuf,
     before: Option<String>,
     after: Option<String>,
+    #[serde(default)]
+    pub observed: bool,
 }
 
 impl Archive {
@@ -30,14 +32,26 @@ impl Archive {
                     path,
                     before: side(change.before)?,
                     after: side(change.after)?,
+                    observed: false,
                 })
             })
             .collect()
     }
 
-    pub fn plan(&self, root: &Path, points: &[Checkpoint]) -> Result<Vec<Edit>> {
+    pub fn plan(&self, root: &Path, points: &[Checkpoint], tools_only: bool) -> Result<Vec<Edit>> {
+        // Exclude the entire chain for a mixed path. Replaying only some
+        // transitions could remove an edit made by a different writer.
+        let excluded: BTreeSet<_> = points
+            .iter()
+            .flat_map(|p| &p.edits)
+            .filter(|e| tools_only && e.observed)
+            .map(|e| &e.path)
+            .collect();
         let mut plan: BTreeMap<PathBuf, Edit> = BTreeMap::new();
         for edit in points.iter().flat_map(|p| &p.edits) {
+            if excluded.contains(&edit.path) {
+                continue;
+            }
             if let Some(previous) = plan.get_mut(&edit.path) {
                 ensure!(
                     previous.after == edit.before,
@@ -45,6 +59,7 @@ impl Archive {
                     edit.path.display()
                 );
                 previous.after.clone_from(&edit.after);
+                previous.observed |= edit.observed;
             } else {
                 plan.insert(edit.path.clone(), edit.clone());
             }
@@ -81,6 +96,7 @@ impl Archive {
                 path: edit.path.clone(),
                 before: edit.after.clone(),
                 after: edit.before.clone(),
+                observed: edit.observed,
             });
         }
         Ok(undo)
@@ -90,8 +106,28 @@ impl Archive {
         let path = edit.check(root)?;
         if let Some(hash) = &edit.before {
             let text = self.get(hash)?;
+            if edit.after.is_none() {
+                // A checkout or rename may also have removed an emptied
+                // directory. Validate its ancestors before and after creation.
+                let mut dirs = fs::DirBuilder::new();
+                dirs.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    dirs.mode(0o700);
+                }
+                dirs.create(path.parent().context("missing file parent")?)?;
+                edit.check(root)?;
+            }
             let tmp = path.with_file_name(format!(".atelier-{}.tmp", super::id()));
-            let mut file = fs::File::create_new(&tmp)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
             let result = (|| -> Result<()> {
                 use std::io::Write;
                 file.write_all(&text)?;
@@ -137,16 +173,14 @@ impl Edit {
                     "cannot rewind {}",
                     path.display()
                 );
+                #[cfg(unix)]
+                if self.observed {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(m.nlink() == 1, "hard link at {}", path.display());
+                }
                 Some(digest(&fs::read(&path)?))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                ensure!(
-                    path.parent().is_some_and(Path::is_dir),
-                    "missing parent directory for {}",
-                    path.display()
-                );
-                None
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
         ensure!(
@@ -178,12 +212,13 @@ mod tests {
             before: Default::default(),
             edits: archive.edits(&root, changes).unwrap(),
             incomplete: false,
+            partial: false,
         };
         let points = [
             checkpoint(vec![change(Side::text("old"), Side::text("next"))]),
             checkpoint(vec![change(Side::text("next"), Side::Absent)]),
         ];
-        let plan = archive.plan(&root, &points).unwrap();
+        let plan = archive.plan(&root, &points, false).unwrap();
         assert_eq!(plan.len(), 1);
         let undo = archive.restore(&root, &plan).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
@@ -192,7 +227,7 @@ mod tests {
 
         let mut interrupted = points;
         interrupted[1].edits[0].before = Some(archive.put(b"user").unwrap());
-        assert!(archive.plan(&root, &interrupted).is_err());
+        assert!(archive.plan(&root, &interrupted, false).is_err());
         assert!(!path.exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -207,6 +242,7 @@ mod tests {
             path: name.into(),
             before: Some(hash.clone()),
             after: None,
+            observed: false,
         };
         for path in ["../sibling", ".git/config", "/tmp/file", ""] {
             assert!(archive.restore(&root, &[edit(path)]).is_err());

@@ -3356,6 +3356,7 @@ impl ToolRunner<'_> {
         let locked = self
             .coord
             .and_then(|c| coord::locks::edit_note(c, name, &args, self.root));
+        let observe = self.observe_call(name, &args);
         let mut ctx = ToolCtx {
             project_root: self.root,
             fstate: self.fstate,
@@ -3376,6 +3377,9 @@ impl ToolRunner<'_> {
         // (a patch that could not write its second file).
         for change in self.fstate.take_changes() {
             ui.file_change(name, &change);
+        }
+        if let (Some(observe), Some(trace)) = (observe, &mut self.fstate.checkpoint) {
+            observe.finish(self.root, trace);
         }
         match result {
             Ok(mut out) => {

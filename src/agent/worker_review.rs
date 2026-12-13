@@ -112,13 +112,25 @@ impl Session {
         let head = self.worker_call("vm_git", json!({"action":"head"}), ui)?;
         let review = self.worker_detail("review", id, ui)?;
         ui.info(&review);
-        self.worker_call(
+        // A manual merge runs outside Session::send. Observe its checkout
+        // change only during the approved call, like a model's vm_git.
+        let point = (!self.unsaved && self.child.is_none() && self.standalone.is_none())
+            .then(|| self.begin_point());
+        let result = self.worker_call(
             "vm_git",
             json!({
                 "action":"merge", "id":id, "expected_tip":tip, "expected_head":head,
             }),
             ui,
-        )
+        );
+        if let Some(point) = point
+            && let Err(e) = point.and_then(|point| {
+                self.end_point(point, &format!("/workers merge {id}"), result.is_ok(), ui)
+            })
+        {
+            ui.notice(&format!("could not save worker checkpoint: {e:#}"));
+        }
+        result
     }
 
     fn worker_call(&mut self, name: &str, args: Value, ui: &mut dyn Ui) -> Result<String> {
@@ -314,6 +326,17 @@ mod tests {
         dispatch(&mut session, &merge, &mut ui);
         assert_eq!(ui.prompts, 3);
         assert!(root.join("note").exists(), "{}", ui.transcript);
+        let book = session.book.as_ref().unwrap();
+        assert_eq!(book.points.len(), 1);
+        assert_eq!(book.points[0].edits.len(), 1);
+        assert!(book.points[0].edits[0].observed);
+        let head = git(&root, &["rev-parse", "HEAD"]);
+        dispatch(&mut session, "/rewind 1 files --confirm", &mut ui);
+        assert!(root.join("note").exists(), "delegate mode is read-only");
+        session.set_mode(Mode::AutoEdit);
+        dispatch(&mut session, "/rewind 1 files --confirm", &mut ui);
+        assert!(!root.join("note").exists(), "{}", ui.transcript);
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
         fs::remove_dir_all(root).unwrap();
     }
 

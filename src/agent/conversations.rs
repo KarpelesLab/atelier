@@ -1,10 +1,34 @@
 //! Session selection and restoration for the terminal, Manager and headless
 //! front ends. One process still owns the checkout, even across switches.
-use super::{Session, Ui, idle};
-use crate::permissions::Mode;
+use super::{Session, ToolRunner, Ui, idle};
+use crate::permissions::{Mode, Policy};
+use crate::session::archive::worktree::{Observation, Trace};
 use crate::session::archive::{Archive, Book, Checkpoint, Position, clean};
 use crate::tools::FileState;
 use anyhow::{Context, Result, bail, ensure};
+
+pub(super) struct Point {
+    archive: Archive,
+    before: Position,
+    cli: Option<Observation>,
+}
+
+impl ToolRunner<'_> {
+    /// Compare only while an approved operation can modify the checkout.
+    /// A provider-native prompt already has one comparison around it.
+    pub(super) fn observe_call(&self, name: &str, args: &serde_json::Value) -> Option<Observation> {
+        let trace = self.fstate.checkpoint.as_ref()?;
+        if !trace.observe_tools
+            || !(matches!(name, "bash" | "node")
+                || name.starts_with("mcp__")
+                || (name == "vm_git" && args["action"] == "merge"))
+        {
+            return None;
+        }
+        let policy = Policy::load(&self.trust.permissions(&self.settings.permissions));
+        Observation::begin(self.root, policy, trace.changes.len())
+    }
+}
 
 impl Session {
     pub(super) fn saved_backend(&self) -> &'static str {
@@ -65,38 +89,60 @@ impl Session {
         archive.save(&mut old)
     }
 
-    pub(super) fn begin_point(&mut self) -> Result<(Archive, Position)> {
+    pub(super) fn begin_point(&mut self) -> Result<Point> {
         let archive = Archive::at(&self.root)?;
         self.preserve_legacy(&archive)?;
         let before = self.position(&archive)?;
-        self.fstate.checkpoint = Some(Vec::new());
-        Ok((archive, before))
+        let cli = if self.is_cli() && !matches!(self.mode, Mode::Plan | Mode::Delegate) {
+            let policy = Policy::load(&self.trust.permissions(&self.settings.permissions));
+            Observation::begin(&self.root, policy, 0)
+        } else {
+            None
+        };
+        let mut trace = Trace::default();
+        trace.observe_tools = self.mode != Mode::Plan && cli.is_none();
+        self.fstate.checkpoint = Some(trace);
+        Ok(Point {
+            archive,
+            before,
+            cli,
+        })
     }
 
     pub(super) fn end_point(
         &mut self,
-        (archive, before): (Archive, Position),
+        Point {
+            archive,
+            before,
+            cli,
+        }: Point,
         prompt: &str,
         ok: bool,
         ui: &mut dyn Ui,
     ) -> Result<()> {
-        let changes = self.fstate.checkpoint.take().unwrap_or_default();
+        let mut trace = self.fstate.checkpoint.take().unwrap_or_default();
+        if let Some(cli) = cli {
+            cli.finish(&self.root, &mut trace);
+        }
         let position = self.position(&archive)?;
         if !ok
-            && changes.is_empty()
+            && trace.changes.is_empty()
             && position.native == before.native
             && position.thread == before.thread
             && position.through == before.through
         {
             return Ok(());
         }
-        let (edits, incomplete) = match archive.edits(&self.root, changes) {
+        let (mut edits, incomplete) = match archive.edits(&self.root, trace.changes) {
             Ok(edits) => (edits, false),
             Err(e) => {
                 ui.notice(&format!("file rewind unavailable for this prompt: {e:#}"));
                 (Vec::new(), true)
             }
         };
+        for edit in &mut edits {
+            edit.observed = trace.observed.contains(&self.root.join(&edit.path));
+        }
         let backend = self.saved_backend();
         let book = self.book.get_or_insert_with(|| Book::new(backend, prompt));
         book.info.backend = backend.to_owned();
@@ -105,6 +151,7 @@ impl Session {
             before,
             edits,
             incomplete,
+            partial: trace.partial,
         });
         book.position = position;
         archive.save(book)
@@ -279,13 +326,14 @@ impl Session {
     fn rewind(&mut self, archive: &Archive, args: &[&str], ui: &mut dyn Ui) -> Result<()> {
         self.can_switch()?;
         let mut book = self.book.clone().context("no saved conversation")?;
-        let usage = "usage: /rewind [N [chat|files|both] [--confirm]]";
+        let usage = "usage: /rewind [N [chat|files|both] [--tools-only] [--confirm]]";
         if args.is_empty() {
             for (i, point) in book.points.iter().enumerate() {
                 ui.info(&format!(
-                    "{} · {} file changes · {}",
+                    "{} · {} file changes{} · {}",
                     i + 1,
                     point.edits.len(),
+                    if point.partial { " (partial scan)" } else { "" },
                     clean(&point.prompt)
                 ));
             }
@@ -293,11 +341,14 @@ impl Session {
             return Ok(());
         }
         let confirm = args.last() == Some(&"--confirm");
-        let (n, kind) = match &args[..args.len() - usize::from(confirm)] {
+        let args = &args[..args.len() - usize::from(confirm)];
+        let tools_only = args.last() == Some(&"--tools-only");
+        let (n, kind) = match &args[..args.len() - usize::from(tools_only)] {
             [n] => (n, "both"),
             [n, kind @ ("chat" | "files" | "both")] => (n, *kind),
             _ => bail!(usage),
         };
+        ensure!(!tools_only || kind != "chat", "{usage}");
         let n: usize = n.parse().context(usage)?;
         ensure!((1..=book.points.len()).contains(&n), "no checkpoint {n}");
         let points = &book.points[n - 1..];
@@ -315,7 +366,10 @@ impl Session {
                 !points.iter().any(|p| p.incomplete),
                 "file history is incomplete here. Use /rewind {n} chat"
             );
-            archive.plan(&self.root, points)?
+            if points.iter().any(|p| p.partial) {
+                ui.info("Partial worktree scan. Check Git for changes outside this list.");
+            }
+            archive.plan(&self.root, points, tools_only)?
         };
         if kind == "files" {
             ensure!(!edits.is_empty(), "no tracked file changes to rewind");
@@ -325,12 +379,17 @@ impl Session {
             edits.len(),
             clean(&points[0].prompt)
         ));
+        if edits.iter().any(|edit| edit.observed) {
+            ui.info("Observed paths may include concurrent edits. Use --tools-only to skip them. Git history and the index stay unchanged.");
+        }
         for edit in &edits {
-            ui.info(&format!("  {:?}", edit.path));
+            let source = if edit.observed { " (observed)" } else { "" };
+            ui.info(&format!("  {:?}{source}", edit.path));
         }
         if !confirm {
+            let scope = if tools_only { " --tools-only" } else { "" };
             ui.info(&format!(
-                "To restore on a new branch, use /rewind {n} {kind} --confirm"
+                "To restore on a new branch, use /rewind {n} {kind}{scope} --confirm"
             ));
             return Ok(());
         }
@@ -358,6 +417,7 @@ impl Session {
                 before: book.position.clone(),
                 edits: undo.clone(),
                 incomplete: false,
+                partial: false,
             });
         } else {
             book.position = target;
@@ -374,5 +434,67 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{Quiet, scratch_session};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn shell_observation_covers_only_the_call_and_respects_rewind_scope() {
+        let (mut session, root) = scratch_session("checkpoint-shell");
+        let mut ui = Quiet::default();
+        session.set_mode(Mode::AutoEdit);
+        fs::write(root.join("before"), "original").unwrap();
+        fs::create_dir(root.join("gone")).unwrap();
+        fs::write(root.join("gone/removed"), "return").unwrap();
+        let point = session.begin_point().unwrap();
+        fs::write(root.join("unrelated"), "outside the shell call").unwrap();
+        let (out, ok) = session.runner().exec_only(
+            "bash",
+            json!({"command": "printf updated >before && mv gone/removed renamed && rmdir gone"}),
+            &mut ui,
+        );
+        assert!(ok, "{}", out.text);
+        let (out, ok) = session.runner().exec_only(
+            "write",
+            json!({"path":"direct","content":"created"}),
+            &mut ui,
+        );
+        assert!(ok, "{}", out.text);
+        session.end_point(point, "change", true, &mut ui).unwrap();
+        let archive = Archive::at(&root).unwrap();
+        session.rewind(&archive, &["1", "files"], &mut ui).unwrap();
+        let preview = ui.infos.join("\n");
+        assert!(
+            preview.contains("4 tracked files") && preview.contains("observed"),
+            "{preview}"
+        );
+        assert!(!preview.contains("unrelated"));
+        session
+            .rewind(
+                &archive,
+                &["1", "files", "--tools-only", "--confirm"],
+                &mut ui,
+            )
+            .unwrap();
+        assert!(!root.join("direct").exists());
+        assert_eq!(fs::read_to_string(root.join("before")).unwrap(), "updated");
+        assert!(root.join("renamed").exists());
+        session
+            .rewind(&archive, &["1", "files", "--confirm"], &mut ui)
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join("before")).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(root.join("gone/removed")).unwrap(),
+            "return"
+        );
+        assert!(!root.join("renamed").exists());
+        assert!(root.join("unrelated").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }
