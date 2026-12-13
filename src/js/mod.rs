@@ -1,4 +1,4 @@
-//! JavaScript scripting via an embedded kataan runtime (roadmap M8).
+//! JavaScript scripting via an embedded kataan runtime.
 //!
 //! The `node` tool runs a JS script on [kataan](https://github.com/KarpelesLab/kataan)
 //! with **host APIs we implement and mediate**. kataan's core is sans-I/O, so we

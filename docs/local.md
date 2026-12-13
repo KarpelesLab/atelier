@@ -103,6 +103,8 @@ What the machine has comes from oxinfer (`oxinfer --models --json`: the
 RAM, and the CUDA, Vulkan or Metal GPU it can use, with its memory), and
 from `/proc/meminfo` or `sysctl hw.memsize` when oxinfer can't say. The
 memory each model takes is oxinfer's estimate where its table has the model.
+Peak memory and tool-call reliability still need measurement on the 27B
+variants, especially the 3-bit model.
 The choice goes by the machine's total memory, not what happens to be free
 right now, so it is the same each time; the prompt before the download still
 says when less is available than the model needs.

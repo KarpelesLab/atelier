@@ -1,4 +1,4 @@
-//! Permission rules (roadmap M17): which tool calls run, ask, or are refused.
+//! Permission rules decide which tool calls run, ask, or are refused.
 //!
 //! `[permissions]` in `atelier.toml` holds three lists of rules — `allow`,
 //! `ask`, `deny`. A rule is `tool` or `tool(pattern)`:

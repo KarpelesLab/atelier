@@ -499,7 +499,5 @@ still lists what Atelier would run.
 
 ## Not yet
 
-Planned under the same roadmap item (M18), not in this version:
-
 - Per-agent reasoning effort and permission rules in the front matter.
 - Hook events around a subagent's start and stop.

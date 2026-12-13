@@ -1,10 +1,10 @@
 //! Minimal terminal interface.
 //!
-//! The intended interface (roadmap M2): a single input line plus a status strip
+//! The prompt has a single input line and a status strip
 //! (model · cwd · git branch · token counters). The input row redraws in place;
 //! **everything else — assistant text, reasoning, tool activity — prints to the
-//! terminal scrollback and is never redrawn.** Only the settings and worker
-//! screens use the alternate buffer. Streamed output interleaves above
+//! terminal scrollback and is never redrawn.** The settings, worker and
+//! Manager screens use the alternate buffer. Streamed output interleaves above
 //! the live input line. The terminal itself — raw mode, keys, size — is
 //! [`term`], atelier's own small layer over it.
 //!

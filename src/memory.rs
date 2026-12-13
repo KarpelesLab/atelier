@@ -1,5 +1,4 @@
-//! Durable memory: small Markdown notes the agent keeps between sessions
-//! (roadmap M15).
+//! The agent keeps small Markdown notes between sessions.
 //!
 //! # Design
 //!

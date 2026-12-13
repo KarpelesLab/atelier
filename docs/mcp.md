@@ -213,6 +213,9 @@ one the server rejects early is refreshed once and the request retried. When
 it cannot be refreshed the call fails and the server asks for `/mcp login`
 again.
 
+The OAuth flow and token refresh still need verification against a live
+authorization server.
+
 Safeguards: every endpoint named by the discovery documents must be `https`
 (or `http` on loopback) or the sign-in is refused; an authorization server
 that lists its PKCE methods without `S256` is refused. A server whose

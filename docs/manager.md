@@ -56,6 +56,8 @@ Sessions do not restart automatically after the host reboots.
 Claude and Codex keep their own transcripts. For these backends a managed
 session keeps up to 64 KiB of the latest reply in memory for clients
 joining after the turn. This excerpt is replaced when the next turn begins.
+Detached replies have been tested with a scripted Codex server. The
+end-to-end check with signed-in Claude and Codex CLIs is still pending.
 
 ## Snapshots
 

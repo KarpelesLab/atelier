@@ -338,6 +338,5 @@ console.log(httpGet("https://example.com/robots.txt"));
 
 ## What's not there yet
 
-Per the project roadmap: typed-array/binary support for request/response
-bodies (everything is currently string-based), and an unhandled-rejection
-report.
+Request and response bodies are strings. The runtime does not support
+binary bodies or report unhandled promise rejections.

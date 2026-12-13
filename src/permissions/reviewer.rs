@@ -1,5 +1,4 @@
-//! The approval reviewer (roadmap M17): a model that answers an approval
-//! prompt before — or instead of — the user.
+//! The approval reviewer evaluates tool requests before they reach the user.
 //!
 //! ```toml
 //! [permissions.reviewer]

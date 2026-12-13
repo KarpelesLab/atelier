@@ -1,4 +1,4 @@
-//! Risk-signal detection for unconfined tool calls (roadmap M9).
+//! Risk-signal detection for unconfined tool calls.
 //!
 //! Before the user is asked to approve an unconfined tool (notably `bash`),
 //! [`signals`] returns short, human-readable warnings about what the call might

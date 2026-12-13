@@ -77,6 +77,8 @@ stops that.
 
 ## Caveats
 
+- The full sign-in flow, session refresh and a tool call still need
+  verification together with a live ChatGPT account.
 - This is the Responses API, not chat/completions — features or quirks that
   differ between the two (e.g. how tool calls or multimodal content are
   framed) are implemented separately in `src/provider/responses.rs`.

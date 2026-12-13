@@ -301,6 +301,8 @@ an interface that can pass keys on** (the terminal interface, or a
 terminal), a foreground command runs on a **pseudo-terminal of its own**.
 This works on the host and in the [sandbox](sandbox.md), including for
 programs that open `/dev/tty`. You can take the keyboard at any point.
+On macOS, keyboard handoff, interruption, timeouts and terminal restoration
+still need testing both on the host and in the guest.
 
 - **You take it**: `Ctrl-T` while a command runs. Your keys go to the
   command as the terminal sends them — `Ctrl-C` is then the command's

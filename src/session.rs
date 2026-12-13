@@ -1,4 +1,4 @@
-//! On-disk session persistence (roadmap M6).
+//! On-disk session persistence.
 //!
 //! The conversation (a rolling summary of compacted older turns, plus the recent
 //! message history) is saved to `session.json` in the project's state directory

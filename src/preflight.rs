@@ -1,5 +1,5 @@
 //! A model's plain-language summary of a complex `bash` command, shown at
-//! its approval prompt (roadmap M9's "pre-flight").
+//! its approval prompt.
 //!
 //! ```toml
 //! [review]

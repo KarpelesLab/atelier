@@ -8,7 +8,7 @@
 //!
 //! Every filesystem/exec tool is sandboxed to the project root
 //! ([`ToolCtx::resolve`]) and records reads through [`FileState`] so `Edit` can
-//! reject writes against a stale read (see the roadmap's ergonomics section).
+//! reject writes against a stale read.
 //!
 //! ## For the implementer (owns `src/tools/`)
 //!

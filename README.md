@@ -5,8 +5,6 @@ OpenAI-compatible model APIs, runs tools inside a project directory, speaks
 MCP, and continuously feeds itself fresh context (git status, diagnostics,
 project layout) — from a deliberately small terminal interface.
 
-The [roadmap](ROADMAP.md) lists open work and live verification still needed.
-
 ## Design in one breath
 
 - **Start with the AI you have.** Run `atelier` to detect

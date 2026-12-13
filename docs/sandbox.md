@@ -569,11 +569,12 @@ times out during a build may need a longer timeout on the interpreter.
 
 ## What nixvm needs next
 
-The [open roadmap](../ROADMAP.md) tracks upstream work affecting the
-sandbox. Three implementation details matter when testing a new nixvm.
+When testing a new version of nixvm, check how it handles the following.
 
 - Atelier mounts its own filesystem over the empty root at `/` so the
-  guest sees the shared packages and the project's separate layer.
+  guest sees the shared packages and the project's separate layer. When
+  the builder accepts a custom root directly, verify both layers and the
+  read-only paths before removing the second mount.
 - The project mount rejects special files that could block the emulator.
   The helper process also enforces an outer timeout. Test FIFO handling
   and writes through open file descriptors before removing these measures.

@@ -1,6 +1,5 @@
-//! Running shell commands inside [nixvm](https://github.com/KarpelesLab/nixvm)
-//! (roadmap M17): a real Linux userland whose system calls are served by
-//! nixvm's kernel, in this process, instead of the host's. Experimental and
+//! Shell commands run in a Linux guest inside [nixvm](https://github.com/KarpelesLab/nixvm).
+//! The nixvm kernel handles guest system calls in this process. Experimental and
 //! opt-in — the `sandbox` cargo feature, then `[sandbox] enabled = true` or
 //! `ATELIER_SANDBOX=1`. `docs/sandbox.md` has the user's side of this, what
 //! was measured, and what is missing.

@@ -9,8 +9,7 @@
 /// A minimal editable line buffer with a cursor.
 ///
 /// The buffer is stored as `Vec<char>` so the cursor is a plain character
-/// index (no byte-boundary juggling). Not a full readline: no kill-ring, word
-/// motion, or history — just the editing the roadmap asks for.
+/// index. The editor has no kill ring, word motion or history.
 #[derive(Default)]
 pub(crate) struct LineEditor {
     buf: Vec<char>,
