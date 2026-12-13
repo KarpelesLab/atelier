@@ -96,6 +96,9 @@ pub fn run(args: &[String]) -> Result<u8> {
     if matches!(args.first().map(String::as_str), Some("plugin" | "plugins")) {
         return plugins::run_command(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("sessions") {
+        return session::archive::list_command(&args[1..]);
+    }
     // The manager observes existing owners without opening a session here.
     if args.first().map(String::as_str) == Some("manager") {
         #[cfg(unixlike)]
@@ -295,15 +298,30 @@ pub fn run(args: &[String]) -> Result<u8> {
             own::Start::Exit(code) => return Ok(code),
         }
     }
-    // Read-only reviews require Atelier's own tool loop.
-    let native_default = matches!(sub, Some(cli::Sub::Review(_)));
-    let mut session = with_local(open(backend, mode, None, native_default)?, cli.local)?;
+    let saved_backend = cli
+        .saved
+        .as_ref()
+        .map(|(id, _)| {
+            session::archive::Archive::at(&root)?
+                .load(id)
+                .map(|book| book.info.backend)
+        })
+        .transpose()?;
+    let backend = backend.or_else(|| {
+        saved_backend.as_deref().map(|name| match name {
+            "codex" | "claude" => name,
+            _ => "openai",
+        })
+    });
+    let mut session = with_local(open(backend, mode, None, false)?, cli.local)?;
     // The saved session is its owner's: a run that is not, next to one
     // that is, leaves the file as it finds it.
     if owning.is_none() && own::live_elsewhere(&root) {
         session.leave_saved_session();
     }
-    if resume {
+    if let Some((id, fork)) = cli.saved {
+        eprintln!("{}", session.select_saved(&id, fork)?);
+    } else if resume {
         eprintln!("{}", session.resume());
     }
     // Say which of the project's settings are waiting to be trusted (a

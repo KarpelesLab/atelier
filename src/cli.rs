@@ -25,8 +25,9 @@ use crate::permissions::Mode;
 
 /// What a usage error prints after its message, and `--help` on its own.
 pub const USAGE: &str = "\
-usage: atelier [--continue] [--mode MODE]
+usage: atelier [--continue | --resume ID | --fork ID] [--mode MODE]
                [--attach | --take-over | --cancel]
+       atelier sessions [--json]
        atelier --print [options] [--] [prompt...]
        atelier review [--uncommitted | --base BRANCH | --commit SHA] ...
        atelier debug prompt [prompt...]
@@ -50,6 +51,8 @@ atelier.toml or use /config. Run atelier doctor --offline to see the
 selected backend and available workers in a Git project.
 
   -c, --continue             resume the saved session for this directory
+      --resume ID            continue a conversation from atelier sessions
+      --fork ID              branch a saved conversation without changing its original
   -p, --print                run one prompt non-interactively and exit
                              (the prompt is read from stdin when not given)
       --local                start a model on this machine
@@ -107,6 +110,7 @@ pub struct Cli {
     pub local: bool,
     /// `--continue`/`-c`: resume the saved session first.
     pub resume: bool,
+    pub saved: Option<(String, bool)>,
     /// `--help`/`-h`.
     pub help: bool,
     /// `--attach`, `--take-over`, `--cancel`: what to do when another
@@ -139,6 +143,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut codex = false;
     let mut local = false;
     let mut resume = false;
+    let mut saved = None;
     let mut help = false;
     let mut live = None;
     let mut mode = None;
@@ -184,6 +189,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag {
+            "--resume" | "--fork" => {
+                if saved.is_some() {
+                    return Err("choose one saved session".into());
+                }
+                saved = Some((value()?.to_string(), flag == "--fork"));
+            }
             "--mode" => mode = Some(Mode::parse(value()?).map_err(|e| format!("--mode: {e}"))?),
             "--output-format" => output = Some(output_format(value()?)?),
             "--input-format" => input = Some(input_format(value()?)?),
@@ -224,6 +235,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 
     if (claude && codex) || (local && (claude || codex)) {
         return Err("choose one of --claude, --codex and --local".into());
+    }
+    if saved.is_some() {
+        if resume || live == Some(crate::own::Choice::Attach) || listen.is_some() || acp {
+            return Err("--resume/--fork selects one session and cannot be combined with --continue, --attach, --listen or acp".into());
+        }
+        resume = true;
     }
     let headless_only = [
         ("--output-format", output.is_some()),
@@ -312,6 +329,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         codex,
         local,
         resume,
+        saved,
         help,
         live,
         mode,

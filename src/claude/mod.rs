@@ -201,6 +201,16 @@ pub struct Launch<'a> {
     pub max_turns: Option<u32>,
 }
 
+/// Per-session overrides used by Atelier's CLI frontend.
+#[derive(Default)]
+pub(crate) struct Options<'a> {
+    pub fork: bool,
+    pub through: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    /// System prompt for a standalone, read-only review.
+    pub review: Option<&'a str>,
+}
+
 /// A running `claude` child speaking stream-json.
 pub struct Bridge {
     /// Serves atelier's tools to claude; `None` when there are none to offer
@@ -210,6 +220,7 @@ pub struct Bridge {
     process: Process,
     /// Claude's session id, from the `init` event (stable across turns).
     session_id: Option<String>,
+    pub(crate) last_message: Option<String>,
     /// Model actually serving the session, from the `init` event.
     model: Option<String>,
     /// tool_use id -> tool name, so results can be labeled.
@@ -230,6 +241,8 @@ pub struct Bridge {
     context: u32,
     /// Output tokens not yet collected by [`Bridge::take_output`].
     output: u64,
+    usage: crate::usage::cli::Claude,
+    pub(crate) reports: Vec<crate::usage::cli::Report>,
     /// Model requests (assistant messages reporting usage) not yet collected
     /// by [`Bridge::take_steps`].
     steps: u32,
@@ -292,13 +305,36 @@ impl Bridge {
         settings: &Settings,
         tools: Vec<ToolSpec>,
     ) -> Result<Self> {
+        Self::spawn_at(launch, root, settings, tools, Options::default())
+    }
+
+    pub(crate) fn spawn_at(
+        launch: &Launch,
+        root: &Path,
+        settings: &Settings,
+        tools: Vec<ToolSpec>,
+        options: Options<'_>,
+    ) -> Result<Self> {
+        let Options {
+            fork,
+            through,
+            effort,
+            review,
+        } = options;
         let (tx, incoming) = mpsc::channel();
         let mut cmd = Command::new(launch.bin);
         // In delegate mode all host tool calls must pass Atelier's gate,
         // including calls Claude might otherwise approve internally.
-        let delegate = tools.iter().any(|t| t.name == "vm_task");
-        if delegate {
+        let relay_only = review.is_some() || tools.iter().any(|t| t.name == "vm_task");
+        if relay_only {
             cmd.args(["--tools", "", "--strict-mcp-config"]);
+        }
+        if review.is_some() {
+            cmd.args([
+                "--restricted",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+            ]);
         }
         cmd.args([
             "-p",
@@ -314,13 +350,26 @@ impl Bridge {
         if let Some(m) = launch.model {
             cmd.args(["--model", m]);
         }
+        if let Some(level) = effort.filter(|level| *level != "off") {
+            cmd.args(["--effort", level]);
+        }
         if let Some(id) = launch.resume {
             cmd.args(["--resume", id]);
+            if fork {
+                cmd.arg("--fork-session");
+                if let Some(message) = through {
+                    cmd.args(["--resume-session-at", message]);
+                }
+            }
         }
         if let Some(n) = launch.max_turns {
             cmd.args(["--max-turns", &n.to_string()]);
         }
-        let mut mcp = if delegate { None } else { mcp_config(settings) };
+        let mut mcp = if relay_only {
+            None
+        } else {
+            mcp_config(settings)
+        };
         // atelier's own tools, unless a configured server already took the
         // name. claude may run them without asking: atelier applies its own
         // policy (confined file tools run, `bash` and the like ask).
@@ -341,16 +390,20 @@ impl Bridge {
         #[cfg(not(unixlike))]
         let (host, _) = (None::<()>, tools);
         // Only take claude's tools away when atelier's are there instead.
-        let replacing = host.is_some() && !launch.keep_builtins && !delegate;
+        let replacing = host.is_some() && !launch.keep_builtins && !relay_only;
         if replacing {
             cmd.arg("--disallowedTools").args(REPLACED_BUILTINS);
         }
-        let prompt = match (host.is_some(), replacing) {
-            (_, true) => format!("{APPEND_SYSTEM_PROMPT}\n\n{TOOLS_REPLACING}"),
-            (true, false) => format!("{APPEND_SYSTEM_PROMPT}\n\n{TOOLS_ALONGSIDE}"),
-            (false, _) => APPEND_SYSTEM_PROMPT.to_string(),
-        };
-        cmd.args(["--append-system-prompt", &prompt]);
+        if let Some(system) = review {
+            cmd.args(["--system-prompt", system]);
+        } else {
+            let prompt = match (host.is_some(), replacing) {
+                (_, true) => format!("{APPEND_SYSTEM_PROMPT}\n\n{TOOLS_REPLACING}"),
+                (true, false) => format!("{APPEND_SYSTEM_PROMPT}\n\n{TOOLS_ALONGSIDE}"),
+                (false, _) => APPEND_SYSTEM_PROMPT.to_string(),
+            };
+            cmd.args(["--append-system-prompt", &prompt]);
+        }
         if let Some(cfg) = mcp {
             cmd.args(["--mcp-config", &cfg.to_string()]);
         }
@@ -365,7 +418,8 @@ impl Bridge {
             process,
             #[cfg(unixlike)]
             _host: host,
-            session_id: launch.resume.map(str::to_owned),
+            session_id: launch.resume.filter(|_| !fork).map(str::to_owned),
+            last_message: None,
             model: None,
             tool_names: HashMap::new(),
             agents: HashMap::new(),
@@ -375,6 +429,8 @@ impl Bridge {
             background: 0,
             context: 0,
             output: 0,
+            usage: crate::usage::cli::Claude::new(launch.resume.is_some()),
+            reports: Vec::new(),
             steps: 0,
             answer: None,
         })
@@ -534,7 +590,17 @@ impl Bridge {
     ) -> Result<()> {
         match inc {
             Incoming::Line(line) => {
-                for ev in parse_line(&line) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    return Ok(());
+                };
+                if v["parent_tool_use_id"].is_null() {
+                    if v["type"] == "assistant" {
+                        self.last_message = v["uuid"].as_str().map(str::to_owned);
+                    } else if v["type"] == "result" {
+                        self.reports.extend(self.usage.result(&v));
+                    }
+                }
+                for ev in parse_event(&v) {
                     self.handle(ev, ui, host, turn.as_deref_mut())?;
                 }
                 Ok(())
@@ -1078,10 +1144,15 @@ enum Event {
 /// twice. Of the events from inside a subagent (`parent_tool_use_id` set)
 /// only tool calls and results are surfaced, wrapped in
 /// [`Event::Subagent`]: its text and usage are not the conversation's.
+#[cfg(test)]
 fn parse_line(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
+    parse_event(&v)
+}
+
+fn parse_event(v: &Value) -> Vec<Event> {
     let s = |v: &Value| v.as_str().map(str::to_owned);
     if let Some(parent) = s(&v["parent_tool_use_id"]) {
         let events = match v["type"].as_str() {

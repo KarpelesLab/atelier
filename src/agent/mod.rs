@@ -22,9 +22,10 @@
 mod approvals;
 mod batch;
 mod compact;
+mod conversations;
 mod embed;
 mod goal;
-mod idle;
+pub(crate) mod idle;
 mod init;
 mod jobs;
 mod limit;
@@ -303,8 +304,8 @@ const HELP: &[(&str, &str)] = &[
         "show or switch the active model",
     ),
     (
-        "/effort [low|medium|high|off]",
-        "reasoning effort (or another variant) of the model",
+        "/effort [level|off]",
+        "show or change reasoning effort (or a model variant)",
     ),
     (
         "/providers",
@@ -356,9 +357,18 @@ const HELP: &[(&str, &str)] = &[
         "/mode [plan|delegate|ask-edits|auto-edit|yolo]",
         "show or switch how much runs without asking",
     ),
+    ("/sessions", "list saved conversations in this project"),
+    ("/resume [ID]", "list or switch saved conversations"),
+    ("/fork [ID]", "branch this or another saved conversation"),
+    ("/rename title", "rename the current conversation"),
+    (
+        "/rewind [N [chat|files|both] [--confirm]]",
+        "list checkpoints, preview or restore before prompt N",
+    ),
+    ("/undo", "alias of /rewind"),
     (
         "/new [force]",
-        "start a fresh conversation (clear saved session);\nforce: even if claude has background tasks running",
+        "start a fresh conversation (keep previous in /sessions);\nforce: even if claude has background tasks running",
     ),
     (
         "/compact [instructions]",
@@ -559,12 +569,10 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 ui.info(&line);
             }
         }
-        "/providers" | "/effort" if session.is_codex() => {
-            ui.info(
-                "Codex manages its providers and reasoning settings. Use /model to select a model.",
-            );
+        "/providers" if session.is_codex() => {
+            ui.info("Codex manages its providers. Use /model to select a model.");
         }
-        "/providers" | "/effort" if session.is_claude() => {
+        "/providers" if session.is_claude() => {
             ui.info("not used with the Claude backend: claude calls its own models");
         }
         "/usage" => {
@@ -587,6 +595,7 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
         "/effort" => match args.first() {
             None => ui.info(&session.effort()),
             Some(variant) => match session.set_effort(variant) {
+                Ok(_) if session.is_cli() => ui.info(&session.effort()),
                 Ok(model) => ui.info(&format!("model set to {model}")),
                 Err(e) => ui.info(&format!("{e:#}")),
             },
@@ -692,6 +701,11 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             Some(_) => ui.info("usage: /review [on|off]"),
         },
         "/config" => return Dispatch::Config,
+        "/sessions" | "/resume" | "/fork" | "/rename" | "/rewind" | "/undo" => {
+            if let Err(e) = session.conversation_command(cmd, &args, ui) {
+                ui.info(&format!("{e:#}"));
+            }
+        }
         "/new" => {
             let n = session.background_tasks();
             if n > 0 && args.first() != Some(&"force") {
@@ -701,7 +715,7 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 ui.info("wait for them to finish, or /new force to stop them");
             } else {
                 session.new_conversation();
-                ui.info("started a new conversation (previous session cleared)");
+                ui.info("started a new conversation (previous session cleared from view, saved in /sessions)");
             }
         }
         "/image" => match args.first() {
@@ -1099,6 +1113,9 @@ pub struct Session {
     /// When signed in with ChatGPT, requests go through the Responses backend.
     chatgpt: Option<ChatgptBackend>,
     history: Vec<Message>,
+    book: Option<crate::session::archive::Book>,
+    last_message: Option<String>,
+    fork_pending: bool,
     fstate: FileState,
     /// Claude backend: the running CLI (spawned on the first turn, dropped to
     /// relaunch it) and the Claude session it continues.
@@ -1263,6 +1280,9 @@ impl Session {
             history: Vec::new(),
             fstate: FileState::new(),
             claude: None,
+            book: None,
+            last_message: None,
+            fork_pending: false,
             claude_session: None,
             codex: None,
             codex_thread: None,
@@ -1512,7 +1532,12 @@ impl Session {
         if self.project_tools && self.tools.get("vm_task").is_some() != (mode == Mode::Delegate) {
             if mode == Mode::Delegate {
                 let limit = self.layered().agents.max_background;
-                crate::workers::register_with_limit(&mut self.tools, &self.cfg.backend, limit);
+                crate::workers::register_with_limit(
+                    &mut self.tools,
+                    &self.cfg.backend,
+                    limit,
+                    self.cfg.budget.clone(),
+                );
             } else {
                 self.tools = self
                     .tools
@@ -1671,7 +1696,13 @@ impl Session {
             && self.claude_session.as_deref() != Some(id)
         {
             self.claude_session = Some(id.to_string());
-            let _ = crate::session::save_claude(&self.root, id);
+            self.fork_pending = false;
+            if !self.unsaved {
+                let _ = crate::session::save_claude(&self.root, id);
+            }
+        }
+        if let Some(id) = &bridge.last_message {
+            self.last_message = Some(id.clone());
         }
         if let Some(m) = bridge.model() {
             self.cfg.model = m.to_string();
@@ -1680,6 +1711,9 @@ impl Session {
             self.usage_ctx = bridge.context();
         }
         self.usage_out += bridge.take_output();
+        for report in bridge.reports.drain(..) {
+            report.record("claude", &self.cfg.model, &self.cfg.budget);
+        }
     }
 
     /// A short token-usage summary (`<ctx> ctx · <out> out`), or `None` if the
@@ -1724,13 +1758,9 @@ impl Session {
     /// With the Claude backend, claude is relaunched with `--model` before the
     /// next turn (resuming the session; deferred while background tasks run).
     pub fn set_model(&mut self, name: &str) {
-        if let Backend::Claude { model, .. } = &mut self.cfg.backend {
-            *model = Some(name.to_string());
-            self.cfg.model = name.to_string();
-            self.claude_restart = true;
-        } else if let Backend::Codex { model, .. } = &mut self.cfg.backend {
-            *model = Some(name.to_string());
-            self.cfg.model = name.to_string();
+        if self.is_cli() {
+            self.cfg.set_cli_model(name);
+            self.claude_restart = self.is_claude();
         } else if let Some(cg) = self.chatgpt.as_mut() {
             cg.model = name.to_string();
         } else {
@@ -1749,6 +1779,16 @@ impl Session {
     /// `/effort`: which variant the main model is addressed with.
     fn effort(&self) -> String {
         let model = self.main_model();
+        if self.is_cli() {
+            let level = match self.cfg.cli_effort.as_deref() {
+                None | Some("off") => "CLI default",
+                Some(level) => level,
+            };
+            return format!(
+                "effort: {level} ({model}). Options: off, {}. Availability depends on the model.",
+                self.cfg.backend.effort_levels().join(", ")
+            );
+        }
         match self.cfg.parse(model).variant {
             Some(v) => format!("effort: {v} ({model})"),
             None => format!("effort: off ({model} has no variant)"),
@@ -1760,6 +1800,14 @@ impl Session {
     /// addressed. Only the request options change — the messages, and with
     /// them the server's prompt cache, are untouched.
     fn set_effort(&mut self, variant: &str) -> Result<String> {
+        if self.is_cli() {
+            self.cfg.backend.check_effort(variant)?;
+            if self.cfg.cli_effort.as_deref() != Some(variant) {
+                self.cfg.cli_effort = Some(variant.to_owned());
+                self.claude_restart = self.is_claude();
+            }
+            return Ok(self.main_model().to_owned());
+        }
         let variant = match variant {
             "off" | "none" => None,
             v if self.cfg.variant_names().contains(&v) => Some(v),
@@ -1812,6 +1860,13 @@ impl Session {
     /// Load a previously-saved conversation for this project (for `--continue`).
     /// Returns a one-line description of what was restored.
     pub fn resume(&mut self) -> String {
+        if let Ok(archive) = crate::session::archive::Archive::at(&self.root)
+            && let Some(id) = archive.latest(self.backend_name())
+        {
+            return self
+                .select_saved(&id, false)
+                .unwrap_or_else(|e| format!("could not resume {id}: {e:#}"));
+        }
         if self.is_codex() {
             self.codex = None;
             self.codex_thread = crate::session::load_codex(&self.root);
@@ -1846,20 +1901,16 @@ impl Session {
         move || roster.running()
     }
 
-    /// Start a fresh conversation, discarding history and the saved session.
+    /// Start fresh while leaving previous conversations in /sessions.
     pub fn new_conversation(&mut self) {
-        self.history.clear();
-        self.summary = None;
-        self.pending_images.clear();
-        self.last_ctx.clear();
-        self.fstate.forget_dirs();
-        self.claude = None;
-        self.claude_session = None;
-        self.codex = None;
-        self.codex_thread = None;
-        if !self.unsaved {
-            let _ = crate::session::clear(&self.root);
+        if !self.unsaved
+            && let Ok(archive) = crate::session::archive::Archive::at(&self.root)
+            && self.preserve_legacy(&archive).is_ok()
+        {
+            let _ = archive.reset(self.backend_name());
+            let _ = crate::session::reset(&self.root, self.backend_name());
         }
+        self.reset_view();
     }
 
     /// Stage an image file to attach to the next user message (for `/image`).
@@ -2184,7 +2235,14 @@ impl Session {
         if own {
             crate::own::turn(true);
         }
+        let point = (own && !self.unsaved).then(|| self.begin_point());
         let result = self.send_inner(user_input, ui);
+        if let Some(point) = point
+            && let Err(e) =
+                point.and_then(|point| self.end_point(point, user_input, result.is_ok(), ui))
+        {
+            ui.notice(&format!("could not save checkpoint: {e:#}"));
+        }
         // Catch spending by a reviewer, goal check or compaction after
         // the main model's final response.
         self.budget_notice(ui);
@@ -2652,11 +2710,14 @@ impl Session {
         };
         match &mut self.codex {
             Some(bridge) => bridge.models(Some(&self.cfg.model)),
-            None => codex::Bridge::spawn(bin, &self.root, Vec::new())?.models(model.as_deref()),
+            None => {
+                codex::Bridge::spawn(bin, &self.root, Vec::new(), false)?.models(model.as_deref())
+            }
         }
     }
 
     fn send_codex(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
+        self.cfg.budget.check_cli("codex", &self.cfg.model)?;
         if self.max_steps.is_some() {
             anyhow::bail!(
                 "Codex app-server cannot enforce --max-turns. Remove the limit or use atelier's own loop."
@@ -2669,12 +2730,17 @@ impl Session {
         let mut bridge = match self.codex.take() {
             Some(bridge) => bridge,
             None => {
-                let mut bridge = codex::Bridge::spawn(bin, &self.root, self.offered_tools())?;
+                let review = self.standalone.as_deref();
+                let mut bridge =
+                    codex::Bridge::spawn(bin, &self.root, self.offered_tools(), review.is_some())?;
                 let (id, serving) = bridge.open(
                     &self.root,
-                    self.codex_thread.as_deref(),
+                    self.codex_thread
+                        .as_deref()
+                        .map(|id| (id, self.fork_pending, self.last_message.as_deref())),
                     model.as_deref(),
                     self.mode,
+                    review,
                 )?;
                 if !self.unsaved
                     && self.codex_thread.as_deref() != Some(&id)
@@ -2683,6 +2749,7 @@ impl Session {
                     ui.notice(&format!("could not save Codex thread id: {e:#}"));
                 }
                 self.codex_thread = Some(id);
+                self.fork_pending = false;
                 if let Some(serving) = serving {
                     self.cfg.model = serving;
                 }
@@ -2698,13 +2765,20 @@ impl Session {
             &text,
             &self.pending_images,
         );
+        if let Some(effort) = &self.cfg.cli_effort {
+            bridge.set_effort(&mut turn, &self.cfg.model, effort)?;
+        }
         self.pending_images.clear();
         let result = bridge.turn(&mut turn, ui, &mut self.runner());
+        for report in turn.reports {
+            report.record("codex", &self.cfg.model, &self.cfg.budget);
+        }
         self.steps += turn.steps.max(1);
         if turn.context > 0 {
             self.usage_ctx = turn.context;
         }
         self.usage_out += turn.output;
+        self.last_message = turn.id;
         self.cli_answer = Some(turn.answer);
         if result.is_ok() {
             self.codex = Some(bridge);
@@ -2722,6 +2796,7 @@ impl Session {
     /// Messages queued mid-turn aren't delivered early here; the interface
     /// sends them as ordinary prompts once the turn ends.
     fn send_claude(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
+        self.cfg.budget.check_cli("claude", &self.cfg.model)?;
         self.launch_claude(ui)?;
         self.quit_warned = false;
         let text = self.cli_text(user_input);
@@ -2779,7 +2854,7 @@ impl Session {
                 self.claude = None;
             } else {
                 ui.info(&format!(
-                    "MCP/model changes apply once claude's {n} background task(s) finish"
+                    "MCP, model and effort changes apply once claude's {n} background task(s) finish"
                 ));
             }
         }
@@ -2801,20 +2876,26 @@ impl Session {
             };
             let mut settings = self.layered();
             // In delegate mode the bridge omits configured MCP servers.
-            if self.mode == Mode::Delegate {
+            if self.mode == Mode::Delegate || self.standalone.is_some() {
                 settings.mcp.clear();
             } else {
                 for notice in self.project_mcp().for_claude(&mut settings.mcp) {
                     ui.info(&notice);
                 }
             }
-            self.claude = Some(Bridge::spawn(
+            self.claude = Some(Bridge::spawn_at(
                 &launch,
                 &self.root,
                 // claude launches the MCP servers it is handed: the user's,
                 // and a trusted project's.
                 &settings,
                 self.offered_tools(),
+                claude::Options {
+                    fork: self.fork_pending,
+                    through: self.last_message.as_deref(),
+                    effort: self.cfg.cli_effort.as_deref(),
+                    review: self.standalone.as_deref(),
+                },
             )?);
             self.claude_restart = false;
         }
@@ -2847,6 +2928,7 @@ impl Session {
             self.claude.as_mut(),
             ToolRunner {
                 tools: &self.tools,
+                review: self.standalone.is_some(),
                 root: &self.root,
                 fstate: &mut self.fstate,
                 settings: &mut self.settings,
@@ -2880,7 +2962,9 @@ impl Session {
         // Plan mode is stated up front, so the model plans rather than
         // finding out one refused call at a time.
         let was_told = self.last_ctx.contains_key(MODE_NOTE);
-        if let Some(note) = self.mode.note(was_told) {
+        if self.standalone.is_none()
+            && let Some(note) = self.mode.note(was_told)
+        {
             let item = ContextItem::new(MODE_NOTE, note, u8::MAX);
             items.push(if matches!(self.mode, Mode::Plan | Mode::Delegate) {
                 item.standing()
@@ -3108,6 +3192,8 @@ impl Drop for Session {
 /// the tools atelier offers to CLI backends.
 struct ToolRunner<'a> {
     tools: &'a ToolRegistry,
+    /// Reviewers may only use Atelier's filtered registry.
+    review: bool,
     root: &'a std::path::Path,
     fstate: &'a mut FileState,
     settings: &'a mut Settings,
@@ -3308,6 +3394,9 @@ impl ToolRunner<'_> {
 
 impl claude::ToolHost for ToolRunner<'_> {
     fn permit(&mut self, req: crate::permissions::Request, ui: &mut dyn Ui) -> Result<(), String> {
+        if self.review {
+            return Err("Only Atelier's read-only tools are available during review.".into());
+        }
         // The CLI's own tools get the `permission_request` hooks too.
         let req = crate::permissions::Request {
             hooks: Some(self.hooks),
@@ -3673,7 +3762,7 @@ pub fn choose(
 }
 
 /// Render the current settings as text (for `/config` outside the TUI).
-fn config_summary(session: &Session) -> Vec<String> {
+pub(crate) fn config_summary(session: &Session) -> Vec<String> {
     let s = session.settings();
     let mut out = vec![
         "settings:".to_string(),
@@ -3697,10 +3786,8 @@ fn config_summary(session: &Session) -> Vec<String> {
 /// to do (see [`Session::idle_tick`]).
 const REPL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// A minimal stdin REPL driving a [`Session`] with [`StdoutUi`].
-///
-/// Used for headless runs and until the inline TUI (M2) lands.
-pub fn repl(mut session: Session) -> Result<()> {
+/// Startup for both the standalone and shared line interfaces.
+pub(crate) fn start_repl(session: &mut Session) {
     if session.is_codex() {
         eprintln!("atelier — Codex backend (your Codex CLI)");
     } else if session.is_claude() {
@@ -3716,7 +3803,11 @@ pub fn repl(mut session: Session) -> Result<()> {
     for line in session.connect_configured_mcp() {
         eprintln!("{line}");
     }
+}
 
+/// A minimal stdin REPL driving a [`Session`] with [`StdoutUi`].
+pub fn repl(mut session: Session) -> Result<()> {
+    start_repl(&mut session);
     loop {
         if let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice) {
             eprintln!("{notice}");
@@ -4108,6 +4199,7 @@ mod tests {
         let trust = trust::testing::open(&root);
         let mut runner = ToolRunner {
             tools: &tools,
+            review: false,
             root: &root,
             fstate: &mut fstate,
             settings: &mut settings,

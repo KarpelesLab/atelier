@@ -64,7 +64,12 @@ fn policy(mode: Mode) -> (&'static str, &'static str) {
 }
 
 impl Bridge {
-    pub(crate) fn spawn(bin: &str, root: &Path, tools: Vec<ToolSpec>) -> Result<Self> {
+    pub(crate) fn spawn(
+        bin: &str,
+        root: &Path,
+        tools: Vec<ToolSpec>,
+        review: bool,
+    ) -> Result<Self> {
         let (tx, incoming) = mpsc::channel();
         #[cfg(unixlike)]
         let relay = if tools.is_empty() {
@@ -74,8 +79,26 @@ impl Bridge {
         };
         #[cfg(not(unixlike))]
         let _ = tools;
+        let mut cmd = Command::new(bin);
+        cmd.arg("app-server");
+        // Apply before initialization as well as requesting a read-only
+        // thread. No native shell or plugin hooks on a standalone review.
+        if review {
+            for feature in [
+                "shell_tool",
+                "unified_exec",
+                "hooks",
+                "plugins",
+                "apps",
+                "multi_agent",
+                "code_mode",
+                "skill_mcp_dependency_install",
+            ] {
+                cmd.args(["--disable", feature]);
+            }
+        }
         let process = Process::spawn(
-            Command::new(bin).arg("app-server").current_dir(root),
+            cmd.current_dir(root),
             "codex",
             tx,
             incoming,
@@ -101,37 +124,74 @@ impl Bridge {
         Ok(bridge)
     }
 
-    pub(crate) fn models(&mut self, chosen: Option<&str>) -> Result<Vec<String>> {
-        let mut lines = Vec::new();
+    fn model_list(&mut self) -> Result<Vec<Value>> {
+        let mut models = Vec::new();
         let mut cursor = Value::Null;
         loop {
-            let page = self.request("model/list", json!({"cursor":cursor}))?;
-            for entry in page["data"].as_array().context("missing model/list data")? {
-                let Some(name) = entry["model"].as_str().or(entry["id"].as_str()) else {
-                    continue;
-                };
-                let current = chosen.map_or(entry["isDefault"] == true, |c| c == name);
-                let mark = if current { "*" } else { " " };
-                let description = entry["description"].as_str().unwrap_or_default();
-                lines.push(
-                    format!("{mark} {name}  {description}")
-                        .trim_end()
-                        .to_string(),
-                );
-            }
+            let mut page = self.request("model/list", json!({"cursor":cursor}))?;
+            models.append(
+                page["data"]
+                    .as_array_mut()
+                    .context("missing model/list data")?,
+            );
             if !page["nextCursor"].is_string() || cursor == page["nextCursor"] {
-                return Ok(lines);
+                return Ok(models);
             }
             cursor = page["nextCursor"].clone();
         }
     }
 
+    pub(crate) fn models(&mut self, chosen: Option<&str>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        for entry in self.model_list()? {
+            let Some(name) = entry["model"].as_str().or(entry["id"].as_str()) else {
+                continue;
+            };
+            let current = chosen.map_or(entry["isDefault"] == true, |c| c == name);
+            let mark = if current { "*" } else { " " };
+            let description = entry["description"].as_str().unwrap_or_default();
+            let mut line = format!("{mark} {name}  {description}")
+                .trim_end()
+                .to_string();
+            if let Some(levels) = entry["supportedReasoningEfforts"].as_array() {
+                let levels = levels
+                    .iter()
+                    .filter_map(|v| v["reasoningEffort"].as_str())
+                    .collect::<Vec<_>>();
+                if !levels.is_empty() {
+                    line.push_str(&format!("  (effort: {})", levels.join(", ")));
+                }
+            }
+            lines.push(line);
+        }
+        Ok(lines)
+    }
+
+    pub(crate) fn set_effort(&mut self, turn: &mut Turn, model: &str, level: &str) -> Result<()> {
+        // A null or omitted turn/start effort retains the thread's previous
+        // value, even on resume. An explicit reset must send a real level.
+        turn.params["effort"] = if level == "off" {
+            let config = self.request("config/read", json!({}))?;
+            match config["config"]["model_reasoning_effort"].as_str() {
+                Some(value) => value.into(),
+                None => self.model_list()?.into_iter()
+                    .find(|entry| entry["model"] == model || entry["id"] == model)
+                    .and_then(|entry| entry["defaultReasoningEffort"].as_str().map(Value::from))
+                    .with_context(|| format!("Codex reports no default effort for {model}. Choose a level with /effort."))?,
+            }
+        } else {
+            level.into()
+        };
+        Ok(())
+    }
+
     pub(crate) fn open(
         &mut self,
         root: &Path,
-        resume: Option<&str>,
+        resume: Option<(&str, bool, Option<&str>)>,
         model: Option<&str>,
         mode: Mode,
+        review: Option<&str>,
     ) -> Result<(String, Option<String>)> {
         let (sandbox, approval) = policy(mode);
         let mut params = json!({
@@ -141,26 +201,73 @@ impl Bridge {
         if let Some(model) = model {
             params["model"] = model.into();
         }
+        if let Some(system) = review {
+            // Config overlays are merged. Each external MCP server has to
+            // be disabled explicitly, including servers from project files.
+            let config = self.request("config/read", json!({"cwd":root}))?;
+            let servers = config["config"]["mcp_servers"].as_object().context(
+                "Codex did not report its MCP servers. Cannot start a read-only review.",
+            )?;
+            params["developerInstructions"] = system.into();
+            params["ephemeral"] = true.into();
+            params["config"] = json!({"mcp_servers":{}, "web_search":"disabled"});
+            for name in servers.keys() {
+                if name == "atelier" {
+                    bail!(
+                        "Codex MCP server 'atelier' conflicts with the read-only review relay. Rename it in your Codex configuration."
+                    );
+                }
+                params["config"]["mcp_servers"][name] = json!({"enabled":false});
+            }
+        }
         #[cfg(unixlike)]
         if let Some(relay) = &self.relay {
             let mut entry = relay.mcp_entry()?;
             // Codex infers stdio from the command.
             entry.as_object_mut().unwrap().remove("type");
             entry["required"] = true.into();
-            params["config"] = json!({"mcp_servers":{(host::SERVER_NAME):entry}});
+            // With approvalPolicy=never Codex cannot even ask to use
+            // the relay. Delegate approvals on this one server to the
+            // live Atelier session, which checks every call and argument.
+            if approval == "never" {
+                entry["default_tools_approval_mode"] = "approve".into();
+            }
+            params["config"]["mcp_servers"][host::SERVER_NAME] = entry;
         }
-        let method = if let Some(id) = resume {
+        let method = if let Some((id, fork, through)) = resume {
             params["threadId"] = id.into();
             params["excludeTurns"] = true.into();
-            "thread/resume"
+            if fork {
+                if let Some(through) = through {
+                    params["lastTurnId"] = through.into();
+                }
+                "thread/fork"
+            } else {
+                "thread/resume"
+            }
         } else {
             "thread/start"
         };
         let reply = self.request(method, params)?;
+        if review.is_some()
+            && (reply["sandbox"]["type"] != "readOnly"
+                || reply["sandbox"]["networkAccess"] != false
+                || reply["approvalPolicy"] != "never"
+                || reply["thread"]["ephemeral"] != true)
+        {
+            bail!(
+                "Codex did not confirm an ephemeral, read-only sandbox with no network access or escalations. Review stopped before sending the diff."
+            );
+        }
         let id = reply["thread"]["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .context("codex: missing thread id")?;
+        if let Some((parent, true, _)) = resume
+            && parent == id
+        {
+            bail!("Codex returned the original thread instead of a fork");
+        }
         let model = reply["model"]
             .as_str()
             .or(reply["thread"]["model"].as_str());
@@ -235,6 +342,7 @@ impl Bridge {
         let id = reply["turn"]["id"]
             .as_str()
             .context("codex: missing turn id")?;
+        turn.id = Some(id.to_owned());
         let mut interrupt = None;
         loop {
             if let Some((_, deadline)) = interrupt {

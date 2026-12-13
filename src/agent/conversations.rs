@@ -1,0 +1,356 @@
+//! Session selection and restoration for the terminal, Manager and headless
+//! front ends. One process still owns the checkout, even across switches.
+use super::{Session, Ui, idle};
+use crate::permissions::Mode;
+use crate::session::archive::{Archive, Book, Checkpoint, Position, clean};
+use crate::tools::FileState;
+use anyhow::{Context, Result, bail, ensure};
+
+impl Session {
+    fn position(&self, archive: &Archive) -> Result<Position> {
+        Ok(Position {
+            native: if self.is_cli() {
+                None
+            } else {
+                Some(archive.store_native(self.summary.clone(), &self.history)?)
+            },
+            thread: self
+                .codex_thread
+                .clone()
+                .or_else(|| self.claude_session.clone()),
+            through: self.last_message.clone(),
+            fork: self.fork_pending,
+        })
+    }
+
+    /// Preserve an existing single-session installation before the first new
+    /// turn can replace its legacy file. State directories remain project-local.
+    pub(super) fn preserve_legacy(&self, archive: &Archive) -> Result<()> {
+        let backend = self.backend_name();
+        if self.book.is_some() || archive.latest(backend).is_some() {
+            return Ok(());
+        }
+        let mut old = Book::new(backend, "Earlier session");
+        if self.is_cli() {
+            old.position.thread = if self.is_codex() {
+                crate::session::load_codex(&self.root)
+            } else {
+                crate::session::load_claude(&self.root)
+            };
+            if old.position.thread.is_none() {
+                return Ok(());
+            }
+        } else {
+            let data = crate::session::load(&self.root);
+            if data.messages.is_empty() && data.summary.is_none() {
+                return Ok(());
+            }
+            old.position.native = Some(archive.store_native(data.summary, &data.messages)?);
+        }
+        archive.save(&mut old)
+    }
+
+    pub(super) fn begin_point(&mut self) -> Result<(Archive, Position)> {
+        let archive = Archive::at(&self.root)?;
+        self.preserve_legacy(&archive)?;
+        let before = self.position(&archive)?;
+        self.fstate.checkpoint = Some(Vec::new());
+        Ok((archive, before))
+    }
+
+    pub(super) fn end_point(
+        &mut self,
+        (archive, before): (Archive, Position),
+        prompt: &str,
+        ok: bool,
+        ui: &mut dyn Ui,
+    ) -> Result<()> {
+        let changes = self.fstate.checkpoint.take().unwrap_or_default();
+        let position = self.position(&archive)?;
+        if !ok
+            && changes.is_empty()
+            && position.native == before.native
+            && position.thread == before.thread
+            && position.through == before.through
+        {
+            return Ok(());
+        }
+        let edits = match archive.edits(&self.root, changes) {
+            Ok(edits) => edits,
+            Err(e) => {
+                ui.notice(&format!("file rewind unavailable for this prompt: {e:#}"));
+                Vec::new()
+            }
+        };
+        let backend = self.backend_name();
+        let book = self.book.get_or_insert_with(|| Book::new(backend, prompt));
+        book.points.push(Checkpoint {
+            prompt: clean(prompt),
+            before,
+            edits,
+        });
+        book.position = position;
+        archive.save(book)
+    }
+
+    pub(super) fn save_compaction(&mut self) -> Result<()> {
+        if self.book.is_some() && !self.unsaved {
+            let archive = Archive::at(&self.root)?;
+            let position = self.position(&archive)?;
+            if let Some(book) = &mut self.book {
+                book.position = position;
+                archive.save(book)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_view(&mut self) {
+        self.history.clear();
+        self.summary = None;
+        self.pending_images.clear();
+        self.last_ctx.clear();
+        self.fstate = FileState::new();
+        self.goal = None;
+        self.idle = idle::Idle::configured(&self.layered());
+        self.peer_pending.clear();
+        self.claude = None;
+        self.claude_session = None;
+        self.codex = None;
+        self.codex_thread = None;
+        self.last_message = None;
+        self.fork_pending = false;
+        self.cli_answer = None;
+        self.cli_prompt.clear();
+        self.usage_ctx = 0;
+        self.book = None;
+    }
+
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        self.book.as_ref().map(|b| b.info.id.as_str())
+    }
+
+    fn can_switch(&self) -> Result<()> {
+        ensure!(
+            !self.unsaved && self.child.is_none() && self.standalone.is_none(),
+            "this run does not own the saved conversation"
+        );
+        ensure!(
+            self.background_tasks() == 0 && self.background_agents() == 0,
+            "finish background agents before switching conversations"
+        );
+        Ok(())
+    }
+
+    /// Read all requested state before changing the current view. CLI forks
+    /// are materialized when the next prompt starts their process.
+    fn activate(&mut self, archive: &Archive, mut book: Book) -> Result<String> {
+        self.can_switch()?;
+        let backend = book.info.backend.as_str();
+        ensure!(
+            self.backend_name() == backend
+                || (!self.is_cli() && matches!(backend, "openai" | "chatgpt")),
+            "session {} uses {backend}. Open it with atelier --resume {}",
+            book.info.id,
+            book.info.id
+        );
+        let position = &book.position;
+        let native = position
+            .native
+            .as_ref()
+            .map(|key| archive.native(key))
+            .transpose()?;
+        ensure!(
+            self.is_cli() == native.is_none(),
+            "incompatible session format"
+        );
+        archive.save(&mut book)?;
+        self.reset_view();
+        self.last_message.clone_from(&book.position.through);
+        self.fork_pending = book.position.fork;
+        let notice = if let Some(data) = native {
+            self.history = data.messages;
+            self.summary = data.summary;
+            self.persist();
+            format!("resumed session ({} message(s))", self.history.len())
+        } else {
+            let id = book.position.thread.clone();
+            let notice = match (self.is_codex(), id.as_deref()) {
+                (true, Some(id)) => format!("resuming Codex thread {id}"),
+                (false, Some(id)) => format!("resuming Claude session {id}"),
+                (_, None) => "starting fresh".into(),
+            };
+            if self.is_codex() {
+                self.codex_thread = id;
+            } else {
+                self.claude_session = id;
+            }
+            notice
+        };
+        let label = if self.fork_pending {
+            "branch ready".into()
+        } else {
+            notice
+        };
+        let description = format!("{label} · {} · {}", book.info.id, clean(&book.info.title));
+        self.book = Some(book);
+        Ok(description)
+    }
+
+    pub(crate) fn select_saved(&mut self, id: &str, fork: bool) -> Result<String> {
+        self.can_switch()?;
+        let archive = Archive::at(&self.root)?;
+        let mut book = archive.load(id)?;
+        if fork {
+            book.branch("Fork");
+        }
+        self.activate(&archive, book)
+    }
+
+    pub(super) fn conversation_command(
+        &mut self,
+        cmd: &str,
+        args: &[&str],
+        ui: &mut dyn Ui,
+    ) -> Result<()> {
+        let archive = Archive::at(&self.root)?;
+        match (cmd, args) {
+            ("/sessions" | "/resume", []) => {
+                let sessions = archive.list()?;
+                if sessions.is_empty() {
+                    ui.info("No saved conversations yet");
+                }
+                for item in sessions {
+                    let mark = if self.conversation_id() == Some(&item.id) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    ui.info(&format!("{mark} {}", item.line()));
+                }
+                ui.info("Use /resume ID or /fork ID");
+            }
+            ("/resume" | "/fork", [id]) => ui.info(&self.select_saved(id, cmd == "/fork")?),
+            ("/fork", []) => {
+                self.can_switch()?;
+                let mut book = self
+                    .book
+                    .clone()
+                    .context("send a prompt or resume a conversation first")?;
+                book.position = self.position(&archive)?;
+                book.branch("Fork");
+                ui.info(&self.activate(&archive, book)?);
+            }
+            ("/rename", _) => {
+                self.can_switch()?;
+                let title = clean(&args.join(" "));
+                ensure!(!title.trim().is_empty(), "usage: /rename title");
+                let book = self
+                    .book
+                    .as_mut()
+                    .context("send a prompt or resume a conversation first")?;
+                book.info.title = title;
+                archive.save(book)?;
+                ui.info(&book.info.line());
+            }
+            ("/rewind" | "/undo", args) => self.rewind(&archive, args, ui)?,
+            _ => bail!("use /sessions, /resume ID, /fork [ID] or /rename title"),
+        }
+        Ok(())
+    }
+
+    fn rewind(&mut self, archive: &Archive, args: &[&str], ui: &mut dyn Ui) -> Result<()> {
+        self.can_switch()?;
+        let mut book = self.book.clone().context("no saved conversation")?;
+        let usage = "usage: /rewind [N [chat|files|both] [--confirm]]";
+        if args.is_empty() {
+            for (i, point) in book.points.iter().enumerate() {
+                ui.info(&format!(
+                    "{} · {} file changes · {}",
+                    i + 1,
+                    point.edits.len(),
+                    clean(&point.prompt)
+                ));
+            }
+            ui.info(usage);
+            return Ok(());
+        }
+        let confirm = args.last() == Some(&"--confirm");
+        let (n, kind) = match &args[..args.len() - usize::from(confirm)] {
+            [n] => (n, "both"),
+            [n, kind @ ("chat" | "files" | "both")] => (n, *kind),
+            _ => bail!(usage),
+        };
+        let n: usize = n.parse().context(usage)?;
+        ensure!((1..=book.points.len()).contains(&n), "no checkpoint {n}");
+        let points = &book.points[n - 1..];
+        let target = points[0].before.clone();
+        if kind != "files" && target.thread.is_some() {
+            ensure!(
+                target.through.is_some(),
+                "provider supplied no saved turn ID here. Use /rewind {n} files"
+            );
+        }
+        let edits = if kind == "chat" {
+            vec![]
+        } else {
+            archive.plan(&self.root, points)?
+        };
+        if kind == "files" {
+            ensure!(!edits.is_empty(), "no tracked file changes to rewind");
+        }
+        ui.info(&format!(
+            "Before prompt {n} · {kind} · {} tracked files · {}",
+            edits.len(),
+            clean(&points[0].prompt)
+        ));
+        for edit in &edits {
+            ui.info(&format!("  {:?}", edit.path));
+        }
+        if !confirm {
+            ui.info(&format!(
+                "To restore on a new branch, use /rewind {n} {kind} --confirm"
+            ));
+            return Ok(());
+        }
+        ensure!(
+            edits.is_empty() || !matches!(self.mode, Mode::Plan | Mode::Delegate),
+            "file restore requires an editable mode"
+        );
+        let rules = self.trust.permissions(&self.settings.permissions);
+        let policy = crate::permissions::Policy::load(&rules);
+        for edit in &edits {
+            let args = serde_json::json!({"path": edit.path});
+            for tool in ["edit", "write"] {
+                ensure!(
+                    policy.decide(tool, &args, &self.root).decision
+                        != crate::permissions::Decision::Deny,
+                    "permission denied for {:?}",
+                    edit.path
+                );
+            }
+        }
+        let undo = archive.restore(&self.root, &edits)?;
+        if kind == "files" {
+            book.points.push(Checkpoint {
+                prompt: format!("Restore files before prompt {n}"),
+                before: book.position.clone(),
+                edits: undo.clone(),
+            });
+        } else {
+            book.position = target;
+            book.points.truncate(n - 1);
+        }
+        book.branch("Rewind");
+        match self.activate(archive, book) {
+            Ok(notice) => ui.info(&notice),
+            Err(e) => {
+                archive.restore(&self.root, &undo).with_context(|| {
+                    format!("session restore failed ({e:#}) and rollback failed")
+                })?;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}

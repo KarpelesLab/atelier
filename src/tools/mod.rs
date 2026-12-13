@@ -358,6 +358,8 @@ pub struct FileState {
     /// The files written since the last [`take_changes`](Self::take_changes),
     /// in the order they were written (see [`change`]).
     changes: Vec<change::FileChange>,
+    /// Only active during a saved top-level prompt.
+    pub(crate) checkpoint: Option<Vec<change::FileChange>>,
 }
 
 impl FileState {
@@ -393,6 +395,9 @@ impl FileState {
     /// The files written since the last call, for the interface to be told
     /// (see [`change`]).
     pub fn take_changes(&mut self) -> Vec<change::FileChange> {
+        if let Some(changes) = &mut self.checkpoint {
+            changes.extend_from_slice(&self.changes);
+        }
         std::mem::take(&mut self.changes)
     }
     /// The directories first read or written under since the last call. Each

@@ -13,11 +13,13 @@ use crate::{Answer, Question};
 #[derive(Default)]
 pub(crate) struct Turn {
     pub thread: String,
+    pub id: Option<String>,
     pub(super) params: Value,
     pub answer: String,
     pub context: u32,
     pub output: u64,
     pub steps: u32,
+    pub reports: Vec<crate::usage::cli::Report>,
     last_total: Option<u64>,
     error: Option<String>,
     // Deltas precede a complete copy of the message. Some models send
@@ -107,13 +109,12 @@ impl Turn {
                     return;
                 }
                 self.last_total = total;
-                let last = &usage["last"];
-                self.context = last["inputTokens"]
-                    .as_u64()
-                    .unwrap_or_default()
-                    .min(u32::MAX as u64) as u32;
-                self.output += last["outputTokens"].as_u64().unwrap_or_default();
-                self.steps += 1;
+                if let Some(report) = crate::usage::cli::Report::codex(&usage["last"]) {
+                    self.context = report.input.min(u32::MAX as u64) as u32;
+                    self.output = self.output.saturating_add(report.output);
+                    self.reports.push(report);
+                    self.steps += 1;
+                }
             }
             "error" => {
                 if let Some(message) = p["error"]["message"].as_str() {

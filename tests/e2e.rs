@@ -641,7 +641,13 @@ fn a_full_run_leaves_nothing_of_ateliers_in_the_project() {
     assert!(!state.starts_with(&dir));
     assert_eq!(
         listing(&state),
-        ["memory", "session.json", "todos.json", "tool-output"]
+        [
+            "conversations",
+            "memory",
+            "session.json",
+            "todos.json",
+            "tool-output"
+        ]
     );
     let todos = std::fs::read_to_string(state.join("todos.json")).unwrap();
     assert!(todos.contains("look at the output"), "{todos}");
@@ -7441,4 +7447,96 @@ command = "cat >> hook-saw.jsonl; echo >> hook-saw.jsonl; if grep -q ran-bad hoo
     assert_eq!(mock.requests(), 1, "{stdout}");
     assert!(stdout.contains("a pre_tool hook refused"), "{stdout}");
     assert!(stdout.contains("not that one"), "{stdout}");
+}
+
+#[test]
+fn saved_conversations_branch_switch_and_survive_new() {
+    let mock = Mock::start(Arc::new(|_| text_response("noted")));
+    let dir = unique_dir("saved-conversations");
+    let run = |args: &[&str], input: Option<&str>| {
+        let out = run_atelier(&mock.base_url(), &dir, args, input);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let sessions = || {
+        serde_json::from_str::<Vec<serde_json::Value>>(&run(&["sessions", "--json"], None)).unwrap()
+    };
+    run(&["-p", "original prompt"], None);
+    let original = sessions()[0]["id"].as_str().unwrap().to_owned();
+    run(&["--fork", &original, "-p", "branch prompt"], None);
+    assert!(mock.body(1).contains("original prompt"));
+    let all = sessions();
+    assert_eq!(all.len(), 2);
+    let branch = all.iter().find(|s| s["parent"] == original).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    run(&["--resume", &original, "-p", "original continued"], None);
+    assert!(mock.body(2).contains("original prompt"));
+    assert!(!mock.body(2).contains("branch prompt"));
+    run(
+        &["--continue"],
+        Some(&format!("/rename primary\n/new\n/resume {branch}\n/quit\n")),
+    );
+    run(&["-c", "-p", "branch continued"], None);
+    assert!(mock.body(3).contains("branch prompt"));
+    assert!(!mock.body(3).contains("original continued"));
+    let all = sessions();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .any(|s| s["id"] == original && s["title"] == "primary" && s["turns"] == 2)
+    );
+    for args in [
+        &["--resume", "../session.json"][..],
+        &["--resume", &original, "--continue"],
+        &["--fork", &original, "--resume", &original],
+    ] {
+        assert!(
+            !run_atelier(&mock.base_url(), &dir, args, None)
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn rewind_previews_and_checks_all_paths_before_any_file_is_changed() {
+    let mock = Mock::start(Arc::new(|n| match n {
+        0 => tool_call_response("a", "write", r#"{"path":"a.txt","content":"created"}"#),
+        1 => tool_call_response("b", "write", r#"{"path":"b.txt","content":"second"}"#),
+        _ => text_response("done"),
+    }));
+    let dir = unique_dir("restore-checkpoint");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let run = |args: &[&str], input: &str| {
+        let out = run_atelier(&mock.base_url(), &dir, args, Some(input));
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["-p", "make both files"], "");
+    let preview = run(&["-c"], "/rewind 1\n/quit\n");
+    assert!(
+        preview.contains("2 tracked files") && preview.contains("--confirm"),
+        "{preview}"
+    );
+    assert!(a.exists() && b.exists());
+    std::fs::write(&b, "outside change").unwrap();
+    let restore = "/rewind 1 both --confirm\n/quit\n";
+    let output = run(&["-c"], restore);
+    assert!(output.contains("changed outside"), "{output}");
+    assert!(a.exists());
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "outside change");
+    std::fs::write(&b, "second").unwrap();
+    let output = run(&["-c", "--mode", "plan"], restore);
+    assert!(output.contains("editable mode"), "{output}");
+    assert!(a.exists() && b.exists());
+    run(&["-c"], restore);
+    assert!(!a.exists() && !b.exists());
+    run(&["-c", "-p", "next prompt"], "");
+    assert!(!mock.body(3).contains("make both files"));
+    let sessions: Vec<serde_json::Value> =
+        serde_json::from_str(&run(&["sessions", "--json"], "")).unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|s| s["parent"].is_string()));
 }

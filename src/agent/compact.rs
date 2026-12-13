@@ -406,6 +406,9 @@ impl Session {
         }
         if self.compact(Trigger::Manual, instructions, ui) {
             self.persist();
+            if let Err(e) = self.save_compaction() {
+                ui.notice(&format!("could not save compacted conversation: {e:#}"));
+            }
         } else {
             ui.info("nothing to compact");
         }

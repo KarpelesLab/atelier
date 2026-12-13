@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::Message;
+pub(crate) mod archive;
 
 /// Session file, in the project's state directory.
 pub const SESSION_FILE: &str = "session.json";
@@ -103,6 +104,22 @@ pub fn save(root: &Path, summary: Option<&str>, messages: &[Message]) -> Result<
             let _ = std::fs::remove_file(&partial);
         })
         .with_context(|| format!("writing {}", p.display()))
+}
+
+/// Forget the active legacy pointer for just this backend.
+pub(crate) fn reset(root: &Path, backend: &str) -> Result<()> {
+    let file = match backend {
+        "claude" => claude_path(root),
+        "codex" => codex_path(root),
+        _ => path(root),
+    };
+    if let Some(p) = file {
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 /// Delete the saved session (all backends), if any.
