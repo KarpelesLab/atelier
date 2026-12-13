@@ -709,6 +709,62 @@ esac
 }
 
 #[test]
+fn claude_worker_stops_when_message_usage_reaches_the_budget() {
+    metered_claude(false);
+}
+
+#[test]
+#[ignore = "requires nixvm with Azusa and its Git package"]
+fn real_azusa_claude_budget_uses_streaming_usage_and_stops_the_guest() {
+    metered_claude(true);
+}
+
+fn metered_claude(real: bool) {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['vm_task']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join(".claude")).unwrap();
+    fs::write(p.0.join(".claude/.credentials.json"), "fixture").unwrap();
+    fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
+    fs::write(
+        p.0.join(".config/atelier/atelier.toml"),
+        "[budget]\nsession=1.0\n[[price]]\nmodel='claude/fixture'\ninput=0.0\noutput=100000.0\n",
+    )
+    .unwrap();
+    let script = r#"
+case "$*" in *"--output-format stream-json --verbose --include-partial-messages"*) ;; *) exit 31;; esac
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"first","model":"fixture","usage":{"input_tokens":7}}}}'
+echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":10}}}'
+exec sleep 4
+"#;
+    executable(&p.0.join("bin/claude"), script);
+    if !real {
+        executable(
+            &p.0.join("bin/nixvm"),
+            r#"
+case "$*" in *"claude meter") ;; *) exit 31;; esac
+exec ./claude --output-format stream-json --verbose --include-partial-messages
+"#,
+        );
+    }
+    let result = p.call(
+        real,
+        "vm_task",
+        json!({"agent":"claude","prompt":"start"}),
+        false,
+    );
+    assert!(result.contains("session budget exhausted"), "{result}");
+    let out = p.command().args(["stats", "--json"]).output().unwrap();
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["total"]["requests"], 1, "{stats}");
+    assert_eq!(stats["total"]["completion_tokens"], 10);
+    assert_eq!(p.git(&["for-each-ref", "refs/atelier"]), "");
+}
+
+#[test]
 fn worker_usage_is_logged_once_and_budget_exhaustion_blocks_new_agents() {
     let p = Project::new();
     fs::write(

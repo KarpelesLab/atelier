@@ -17,7 +17,7 @@ pub(super) fn worker(
     agent: &str,
     budget: &Budget,
     finished: &std::sync::atomic::AtomicBool,
-) -> String {
+) -> Result<String, crate::usage::BudgetError> {
     let mut reader = BufReader::new(pipe);
     let mut output = String::new();
     let mut emit = |text: &str| {
@@ -34,6 +34,7 @@ pub(super) fn worker(
         }
     };
     let mut accounted = false;
+    let mut live = cli::ClaudeLive::default();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -55,6 +56,9 @@ pub(super) fn worker(
             continue;
         };
         let model = event["model"].as_str().unwrap_or("unknown");
+        if agent == "claude" && !accounted && budget.progress().is_some() {
+            live.observe(&event, model, budget)?;
+        }
         match (agent, event["type"].as_str()) {
             ("codex", Some("turn.completed")) if !accounted => {
                 finished.store(true, std::sync::atomic::Ordering::Release);
@@ -66,7 +70,7 @@ pub(super) fn worker(
             ("codex", Some("item.completed")) if event["item"]["type"] == "agent_message" => {
                 emit(event["item"]["text"].as_str().unwrap_or_default());
             }
-            ("claude", Some("result")) if !accounted => {
+            ("claude", Some("result")) if !accounted && event["parent_tool_use_id"].is_null() => {
                 finished.store(true, std::sync::atomic::Ordering::Release);
                 for row in cli::Claude::new(false).result(&event).into_iter().take(128) {
                     row.record(agent, model, budget);
@@ -85,5 +89,5 @@ pub(super) fn worker(
             _ => {}
         }
     }
-    output
+    Ok(output)
 }

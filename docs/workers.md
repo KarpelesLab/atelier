@@ -111,9 +111,12 @@ Atelier reads each worker's structured CLI output, shows the answer and
 adds usage reports to [session spending and statistics](configuration.md#session-spending-limit).
 Use `atelier stats --project` to find the reported model names. Codex
 workers can report only token counts, in which case use `codex/unknown`
-in `[[price]]`. A worker already running can exceed the session limit.
-Reports depend on the guest and may be missing for cancelled runs or
-oversized output events (over 512 KiB).
+in `[[price]]`. With a session budget, Atelier watches Claude's message
+counts as it works. Codex workers report totals at the end of the turn.
+When another job exhausts the budget, Atelier stops running AI workers.
+A worker that has already reported its final result can finish packaging
+its Git changes. Offline tests and rebases can continue. Usage can be
+missing for cancelled runs or oversized output events (over 512 KiB).
 
 Results are ordinary local Git refs. You can review one manually and delete
 the ref when you no longer need it. Substitute the reported ID for `ID`.

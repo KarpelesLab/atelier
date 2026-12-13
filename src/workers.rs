@@ -493,6 +493,9 @@ fn launch(
         .arg(root)
         .arg(project)
         .args([&input.base, &input.start, job]);
+    if job == "claude" && request.budget.progress().is_some() {
+        cmd.arg("meter");
+    }
     ensure!(!stop(), "worker cancelled");
     progress(&format!("Running in Azusa at {}", input.start));
     let accounting = if request.binary.is_some() {
@@ -691,7 +694,7 @@ fn run_with_progress(
     let reader_accounting = accounting.clone();
     let stdout = std::thread::spawn(move || match reader_accounting {
         Some((agent, budget)) => output::worker(stdout, tx, &agent, &budget, &reported),
-        None => tail(stdout, Some(tx)),
+        None => Ok(tail(stdout, Some(tx))),
     });
     let stderr = std::thread::spawn(move || tail(stderr, None));
     let start = Instant::now();
@@ -717,7 +720,9 @@ fn run_with_progress(
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let report = stdout.join().unwrap_or_default();
+    let report = stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("worker output reader failed"))??;
     let diagnostic = stderr.join().unwrap_or_default();
     ensure!(status.success(), "{status}\n{diagnostic}\n{report}");
     Ok(if include_stderr && !diagnostic.is_empty() {

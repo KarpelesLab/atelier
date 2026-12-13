@@ -2908,6 +2908,7 @@ impl Session {
                 &settings,
                 self.offered_tools(),
                 claude::Options {
+                    budget: self.cfg.budget.progress().map(|_| self.cfg.budget.clone()),
                     fork: self.fork_pending,
                     through: self.last_message.as_deref(),
                     effort: self.cfg.cli_effort.as_deref(),

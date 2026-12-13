@@ -161,6 +161,26 @@ impl Budget {
         self.check(provider, model)
     }
 
+    /// Claude can show the same message in stream events, assistant events
+    /// and a final model total. Use interim counters to decide when to stop
+    /// without charging them on top of the authoritative final report.
+    pub(super) fn pending_claude_exhausts<'a>(
+        &self,
+        reports: impl Iterator<Item = &'a super::cli::Report>,
+    ) -> bool {
+        let guard = self.account();
+        let Some(account) = guard.as_ref() else {
+            return false;
+        };
+        let mut amount = account.spent;
+        for row in reports {
+            if let Some(price) = price_of(&account.prices, "claude", &row.model) {
+                amount += token_cost(price, row.input, row.cached, row.output);
+            }
+        }
+        amount >= account.limit
+    }
+
     /// A server-side ceiling also works when the first usage sample is the
     /// final one. Prompt and cache cost remain unknown before the request.
     pub(crate) fn stream_limit(

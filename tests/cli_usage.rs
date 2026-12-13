@@ -143,3 +143,42 @@ done
     );
     assert_eq!(total["reported_cost_usd"], 2.5);
 }
+
+#[test]
+fn claude_message_usage_can_stop_an_active_turn_before_any_result() {
+    let p = Project(support::home("claude-live-budget"));
+    fs::create_dir_all(p.0.join("work")).unwrap();
+    fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
+    fs::write(
+        p.0.join(".config/atelier/atelier.toml"),
+        "[budget]\nsession=1.0\n[[price]]\nmodel='claude/fixture'\ninput=0.0\noutput=100000.0\n",
+    )
+    .unwrap();
+    let cli = p.0.join("cli");
+    fs::write(&cli, r#"#!/bin/sh
+set -eu
+IFS= read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"sid","model":"fixture"}'
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"a","model":"fixture","usage":{"input_tokens":4}}}}'
+echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":6}}}'
+echo '{"type":"assistant","message":{"id":"a","model":"fixture","usage":{"output_tokens":6}}}'
+echo '{"type":"assistant","message":{"id":"b","model":"fixture","usage":{"output_tokens":4}}}'
+exec sleep 5
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = p.command("claude").args(["-p", "task"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("session budget exhausted"),
+        "{out:?}"
+    );
+    let out = p
+        .command("claude")
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["total"]["requests"], 2, "{stats}");
+    assert_eq!(stats["total"]["completion_tokens"], 10);
+    assert_eq!(stats["total"]["prompt_tokens"], 4);
+}

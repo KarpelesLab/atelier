@@ -117,9 +117,92 @@ fn difference(current: Option<f64>, previous: Option<f64>) -> Option<f64> {
         .and_then(|(now, before)| (now >= before).then_some(now - before))
 }
 
+/// Watch the Claude stream while a turn is still running. A message can
+/// appear more than once, in fragments, including across subagent streams.
+/// Only settle these provisional counts if we have to cut the turn short.
+#[derive(Default)]
+pub(crate) struct ClaudeLive {
+    messages: BTreeMap<String, Report>,
+    current: BTreeMap<String, String>,
+}
+
+impl ClaudeLive {
+    pub fn observe(
+        &mut self,
+        line: &Value,
+        model: &str,
+        budget: &Budget,
+    ) -> Result<(), super::BudgetError> {
+        if line["type"] == "result" && line["parent_tool_use_id"].is_null() {
+            *self = Self::default();
+            return Ok(());
+        }
+        let parent = line["parent_tool_use_id"].as_str().unwrap_or_default();
+        if parent.len() > 256 {
+            return Ok(());
+        }
+        let event = &line["event"];
+        let message = match (line["type"].as_str(), event["type"].as_str()) {
+            (Some("assistant"), _) => Some(&line["message"]),
+            (Some("stream_event"), Some("message_start")) => Some(&event["message"]),
+            (Some("stream_event"), Some("message_delta")) => None,
+            _ => return Ok(()),
+        };
+        let (id, usage) = if let Some(msg) = message {
+            let Some(id) = msg["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                return Ok(());
+            };
+            // Worker output is untrusted. Bound the per-turn tables.
+            if self.messages.len() >= 1024 && !self.messages.contains_key(id) {
+                return Ok(());
+            }
+            if line["type"] == "stream_event" && self.current.len() < 1024 {
+                self.current.insert(parent.to_string(), id.to_string());
+            }
+            (id, &msg["usage"])
+        } else {
+            let Some(id) = self.current.get(parent) else {
+                return Ok(());
+            };
+            (id.as_str(), &event["usage"])
+        };
+        let next = Report::claude(usage);
+        let report = self.messages.entry(id.to_owned()).or_default();
+        if report.model.is_empty() {
+            let label = message.and_then(|m| m["model"].as_str()).unwrap_or(model);
+            if label.len() <= 256 && !label.chars().any(char::is_control) {
+                report.model = label.to_owned();
+            }
+        }
+        report.input = report.input.max(next.input);
+        report.cached = report.cached.max(next.cached);
+        report.output = report.output.max(next.output);
+        if budget.pending_claude_exhausts(self.messages.values()) {
+            self.settle(model, budget);
+            return Err(super::BudgetError::During(
+                "session budget exhausted during Claude generation. Stopped the CLI".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn settle(&mut self, model: &str, budget: &Budget) {
+        for row in std::mem::take(self)
+            .messages
+            .into_values()
+            .filter(Report::any)
+        {
+            row.record("claude", model, budget);
+        }
+    }
+}
+
 /// Claude Code's result.usage covers this turn. modelUsage and total_cost_usd
-/// accumulate across results, even across --resume. Never use assistant
-/// messages for billing since their output counts can still be provisional.
+/// accumulate across results, even across --resume. A normal result always
+/// replaces provisional counters.
 #[derive(Default)]
 pub(crate) struct Claude {
     previous: BTreeMap<String, Report>,
@@ -194,6 +277,35 @@ mod tests {
         assert_eq!((row.input, row.cached, row.output), (12, 7, 3));
         assert_eq!(row.usd, None);
         assert_eq!(Report::codex(&Value::Null), None);
+    }
+
+    #[test]
+    fn claude_live_counts_deltas_once_and_replaces_them_with_the_result() {
+        let budget = Budget::default();
+        budget.configure(
+            Some(1.0),
+            &[crate::settings::PriceConfig {
+                model: "claude/fixture".into(),
+                output: 100000.0,
+                input: 0.0,
+                cached: None,
+            }],
+        );
+        let mut live = ClaudeLive::default();
+        let start = json!({"type":"stream_event","event":{"type":"message_start",
+            "message":{"id":"a","model":"fixture","usage":{"input_tokens":6, "output_tokens":1}}}});
+        let assistant = json!({"type":"assistant","message":{"id":"a","model":"fixture","usage":{"output_tokens":7}}});
+        let delta = json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7}}});
+        for event in [&start, &assistant, &delta, &delta] {
+            live.observe(event, "fixture", &budget).unwrap();
+        }
+        assert_eq!(live.messages.len(), 1);
+        assert_eq!(live.messages["a"].output, 7);
+        assert_eq!(live.messages["a"].input, 6);
+        live.observe(&json!({"type":"result"}), "fixture", &budget)
+            .unwrap();
+        assert!(live.messages.is_empty());
+        assert_eq!(budget.progress(), Some((0.0, 1.0)));
     }
 
     #[test]

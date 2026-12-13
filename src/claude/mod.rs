@@ -204,6 +204,7 @@ pub struct Launch<'a> {
 /// Per-session overrides used by Atelier's CLI frontend.
 #[derive(Default)]
 pub(crate) struct Options<'a> {
+    pub budget: Option<std::sync::Arc<crate::usage::Budget>>,
     pub fork: bool,
     pub through: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -242,6 +243,8 @@ pub struct Bridge {
     /// Output tokens not yet collected by [`Bridge::take_output`].
     output: u64,
     usage: crate::usage::cli::Claude,
+    budget: Option<std::sync::Arc<crate::usage::Budget>>,
+    pending_usage: crate::usage::cli::ClaudeLive,
     pub(crate) reports: Vec<crate::usage::cli::Report>,
     /// Model requests (assistant messages reporting usage) not yet collected
     /// by [`Bridge::take_steps`].
@@ -316,6 +319,7 @@ impl Bridge {
         options: Options<'_>,
     ) -> Result<Self> {
         let Options {
+            budget,
             fork,
             through,
             effort,
@@ -430,6 +434,8 @@ impl Bridge {
             context: 0,
             output: 0,
             usage: crate::usage::cli::Claude::new(launch.resume.is_some()),
+            budget,
+            pending_usage: Default::default(),
             reports: Vec::new(),
             steps: 0,
             answer: None,
@@ -492,6 +498,7 @@ impl Bridge {
         };
         self.send_user(content, &st.awaiting[0])?;
         while !st.done {
+            self.check_budget(None)?;
             match self.process.incoming.recv_timeout(POLL) {
                 Ok(inc) => self.receive(inc, ui, host, Some(&mut st))?,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -521,6 +528,9 @@ impl Bridge {
     pub fn pump(&mut self, ui: &mut dyn Ui, host: &mut dyn ToolHost) -> Result<bool> {
         let mut any = false;
         loop {
+            if self.background > 0 {
+                self.check_budget(None)?;
+            }
             match self.process.incoming.try_recv() {
                 Ok(inc) => {
                     any = true;
@@ -542,6 +552,9 @@ impl Bridge {
         // finished monitor, say), so "count hit zero" alone isn't the end.
         let quiet = Duration::from_millis(1500);
         loop {
+            if self.background > 0 {
+                self.check_budget(None)?;
+            }
             let wait = if self.background > 0 { POLL } else { quiet };
             match self.process.incoming.recv_timeout(wait) {
                 Ok(inc) => self.receive(inc, ui, host, None)?,
@@ -580,6 +593,28 @@ impl Bridge {
         Ok(self.models.clone().unwrap_or_default())
     }
 
+    fn check_budget(&mut self, line: Option<&Value>) -> Result<()> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        let model = self.model.as_deref().unwrap_or("unknown");
+        let result = budget
+            .check_running_cli("claude", model)
+            .and_then(|()| match line {
+                Some(v) => self.pending_usage.observe(v, model, budget),
+                None => Ok(()),
+            });
+        if let Err(error) = result {
+            // A normal UI interrupt can leave background agents running.
+            // End this process so it cannot start additional paid turns.
+            let _ = self.process.child.kill();
+            let _ = self.process.child.wait();
+            self.pending_usage.settle(model, budget);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Act on one incoming item; `turn` is the turn being waited on, if any.
     fn receive(
         &mut self,
@@ -593,6 +628,7 @@ impl Bridge {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     return Ok(());
                 };
+                self.check_budget(Some(&v))?;
                 if v["parent_tool_use_id"].is_null() {
                     if v["type"] == "assistant" {
                         self.last_message = v["uuid"].as_str().map(str::to_owned);
@@ -608,6 +644,7 @@ impl Bridge {
             Incoming::Closed => bail!("claude exited{}", self.process.stderr_note()),
             #[cfg(unixlike)]
             Incoming::Call(req) => {
+                self.check_budget(None)?;
                 // The call already shows as claude's tool use; this just runs it.
                 let _ = req.reply.send(host.call(&req.name, req.arguments, ui));
                 Ok(())

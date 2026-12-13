@@ -641,11 +641,22 @@ The main conversation, summaries, reviewers and subagents in that process
 share the budget, including CLI workers launched from that process.
 Other Atelier processes have their own limits. Each completed
 request counts at the configured price, including the cached input rate.
-Check project price overrides as well as your own rates. Requests already
-in flight can exceed the limit. An external CLI controls all of its internal
-model calls until the turn or worker finishes. Atelier checks before sending
-the next turn or launching another worker, even when the CLI chooses its
-own model. Actual charges can exceed this limit.
+Check project price overrides as well as your own rates.
+
+For priced API requests, Atelier caps output tokens at what the remaining
+balance can buy. A smaller configured cap still applies. It checks the
+balance again while reading the stream, including any intermediate token
+reports. Codex reports usage after individual model requests. For Claude,
+Atelier watches per-message counters and uses the final result for
+accounting. If it stops Claude early, it records only the counters it has
+seen, once per message.
+
+When the limit is reached, Atelier interrupts active priced streams, CLI
+turns and [AI workers](workers.md) as their event loops notice the change.
+**Actual charges can still exceed the limit.** The provider determines
+input and cache costs, and can send usage only after finishing a request.
+Concurrent requests can spend the same remaining balance before either
+reports usage. Stopping a client cannot undo work already billed.
 
 Only configured prices count toward this budget. Unpriced reports and
 missing usage add nothing. CLI estimates in USD are independent of the

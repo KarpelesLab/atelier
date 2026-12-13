@@ -42,7 +42,12 @@ case "$job" in
             worker_memory "$CLAUDE_CONFIG_DIR"
             export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
             # Azusa runs as guest root. Tell Claude it is inside the sandbox.
-            IS_SANDBOX=1 /work/claude -p --no-session-persistence --output-format json \
+            if [ "${7-}" = meter ]; then
+                set -- --output-format stream-json --verbose --include-partial-messages
+            else
+                set -- --output-format json
+            fi
+            IS_SANDBOX=1 /work/claude -p --no-session-persistence "$@" \
                 --dangerously-skip-permissions </work/task
         fi
         cd "$repo"
