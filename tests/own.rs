@@ -3552,3 +3552,199 @@ read -r line
     assert_eq!(term.exit(), 0);
     assert_eq!(mock.requests(), 0);
 }
+
+/// Launch an actual managed process, leave the dashboard immediately after
+/// submission, then reopen both the dashboard and the attached transcript.
+fn manager_cli_round_trip(
+    mut cmd: Command,
+    backend: &str,
+    dir: &Path,
+    mock: &Mock,
+    departed: &AtomicBool,
+) {
+    let _guard = Managed(dir);
+    cmd.arg("manager")
+        .current_dir(dir)
+        .env("TERM", "xterm")
+        .env("ATELIER_BACKEND", backend)
+        .env("ATELIER_BASE_URL", mock.base_url())
+        .env("ATELIER_MODE", "plan")
+        .env_remove("ATELIER_APPROVE")
+        .env_remove("ATELIER_NO_COORDINATOR")
+        .env("ATELIER_NO_UPDATE", "1")
+        .env("ATELIER_COORDINATOR_DIR", coord_dir(dir))
+        .env("ATELIER_STATE_DIR", dir.with_extension("state"))
+        .env(
+            "XDG_CONFIG_HOME",
+            dir.with_extension("home").join(".config"),
+        );
+    let mut first = Term::spawn(cmd);
+    first.wait_for("Atelier Manager");
+    first.keys(b"n\r");
+    first.wait_for("Managed session ready");
+    let owner = record(dir).expect("managed owner");
+    assert_eq!(owner["kind"], "managed");
+    first.line("mDo not use tools. Reply with just the word ORCHID.");
+    first.wait_for("Sent to pid");
+    first.keys(b"q");
+    assert_eq!(first.exit(), 0);
+    departed.store(true, Ordering::SeqCst);
+
+    let mut probe = Remote::connect(dir);
+    wait_until("detached CLI reply", || {
+        let status = probe.result("owner/status", json!({}));
+        assert_eq!(status["error"], "", "{status}");
+        status["busy"] == false
+            && status["reply"]
+                .as_str()
+                .is_some_and(|text| text.contains("ORCHID"))
+    });
+    let snapshot = board(mock, dir);
+    let row = &snapshot["sessions"][0];
+    assert_eq!(row["backend"], backend);
+    assert_eq!(row["pid"], owner["pid"]);
+    assert!(row["reply"].as_str().unwrap().contains("ORCHID"), "{row}");
+
+    let mut next = Term::start(mock, dir, &["manager"]);
+    next.wait_for("Last reply");
+    next.keys(b"\r");
+    next.wait_for("latest managed reply");
+    wait_until("the reply in the attached transcript", || {
+        next.text()
+            .split_once("latest managed reply")
+            .is_some_and(|(_, history)| {
+                history.lines().any(|line| {
+                    line.trim().contains("ORCHID") && !line.contains("Do not use tools")
+                })
+            })
+    });
+    next.keys(b"\x04");
+    next.wait_for("Back in Manager");
+    next.keys(b"xy");
+    next.wait_for("Closing managed session");
+    wait_until("managed CLI project released", || record(dir).is_none());
+    next.keys(b"q");
+    assert_eq!(next.exit(), 0);
+}
+
+#[test]
+#[ignore = "uses a signed-in CLI only with ATELIER_LIVE_MANAGER=codex or claude"]
+fn manager_live_cli_detached_reply() {
+    let Ok(backend) = std::env::var("ATELIER_LIVE_MANAGER") else {
+        eprintln!("skipping signed-in check without ATELIER_LIVE_MANAGER");
+        return;
+    };
+    assert!(matches!(backend.as_str(), "codex" | "claude"));
+    let dir = project("live-manager");
+    let probe = echo(); // Handles Atelier's endpoint discovery only.
+    manager_cli_round_trip(
+        Command::new(BIN),
+        &backend,
+        &dir,
+        &probe,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(probe.requests(), 0);
+}
+
+/// Only the provider endpoint is simulated. In particular, neither CLI's
+/// process, streaming protocol, tool relay, nor managed owner is a stub.
+#[test]
+#[ignore = "requires installed Linux Codex and Claude Code CLIs, no accounts"]
+fn manager_installed_clis_detached_replies() {
+    for (backend, executable, fallback) in [
+        ("codex", "ATELIER_CODEX_BIN", ".npm-global/bin/codex"),
+        ("claude", "ATELIER_CLAUDE_BIN", ".local/bin/claude"),
+    ] {
+        let dir = project(backend);
+        let home = dir.with_extension("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(BIN);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &home);
+        if let Some(bin) = std::env::var_os(executable) {
+            cmd.env(executable, bin);
+        } else if let Some(real) = std::env::var_os("HOME") {
+            let bin = PathBuf::from(real).join(fallback);
+            if bin.is_file() {
+                cmd.env(executable, bin);
+            }
+        }
+
+        let departed = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&departed);
+        let mock = Mock::scripted(move |_, body| {
+            if !body.contains("ORCHID") {
+                return b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec();
+            }
+            wait_until("dashboard exit before sending any model output", || {
+                gate.load(Ordering::SeqCst)
+            });
+            manager_cli_stream(backend)
+        });
+        if backend == "codex" {
+            cmd.env("CODEX_HOME", &home);
+            std::fs::write(
+                home.join("config.toml"),
+                format!(
+                    r#"
+model = "test-model"
+model_provider = "mock"
+[model_providers.mock]
+name = "Mock"
+base_url = "{}"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+"#,
+                    mock.base_url()
+                ),
+            )
+            .unwrap();
+        } else {
+            cmd.env("ATELIER_MODEL", "sonnet")
+                .env(
+                    "ANTHROPIC_BASE_URL",
+                    format!("http://127.0.0.1:{}", mock.port),
+                )
+                .env("ANTHROPIC_API_KEY", "dummy-local")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .env("DISABLE_AUTOUPDATER", "1");
+        }
+        manager_cli_round_trip(cmd, backend, &dir, &mock, &departed);
+        assert!(mock.requests() > 0);
+    }
+}
+
+fn manager_cli_stream(backend: &str) -> Vec<u8> {
+    let frames = if backend == "codex" {
+        let mut item = json!({"type":"message","role":"assistant","id":"msg_1","content":[],"phase":"final_answer"});
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
+        item["content"] = json!([{"type":"output_text","text":"ORCHID"}]);
+        vec![
+            json!({"type":"response.created","response":{"id":"resp_1"}}),
+            added,
+            json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"ORCHID"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":50,"output_tokens":4,"total_tokens":54}}}),
+        ]
+    } else {
+        vec![
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"sonnet","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ORCHID"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}),
+            json!({"type":"message_stop"}),
+        ]
+    };
+    let mut s = SSE_HEAD.to_owned();
+    for frame in frames {
+        s.push_str(&format!(
+            "event: {}\ndata: {frame}\n\n",
+            frame["type"].as_str().unwrap()
+        ));
+    }
+    s.into_bytes()
+}
