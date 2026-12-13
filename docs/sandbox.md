@@ -11,19 +11,14 @@ directory and a userland image, and nothing else of the machine; of the
 network, only the hosts you list, and none unless you list some. A command
 that cannot leave the project needs no approval, so `bash` stops prompting.
 
-This is a first implementation, **off by default**; the x86-64 release
-binary has it compiled in, the arm64 one does not ([builds](#builds)). It
-isolates what it says it isolates (the tests check), but the
-guest cannot yet do everything an agent's shell is asked to do — see
-[what works](#what-works-in-the-guest-and-what-doesnt) before relying on it,
-and [what nixvm needs next](#what-nixvm-needs-next) for where this is going.
+The embedded sandbox is experimental and **off by default**. Both Linux
+release binaries include it. ARM64 uses software emulation, which can be
+slow for builds. See [speed](#speed) and [builds](#builds).
 
 ## Turning it on
 
-1. **Have a build with it.** The x86-64 release binary has; from source,
-   `cargo build --release --features sandbox` (Linux x86-64 with glibc and
-   with [fullrust](#builds) were tried; `atelier sandbox status` says if a
-   build cannot).
+1. **Check the build** with `atelier sandbox status`. When building from
+   source, run `cargo build --release --features sandbox`.
 
 2. **A root filesystem** — the guest's userland. If you name none, atelier
    fetches one the first time a guest needs it: the official Alpine image
@@ -544,23 +539,16 @@ for an image of the other architecture. atelier gives the guest one vCPU.
 
 ## Builds
 
-The feature adds 5.0 MB to the x86-64 release binary (25.2 → 30.2 MB,
-measured on the fullrust build with nixvm at 7761ff8, the revision that became 0.0.9). A build without it
-is unchanged: the code that touches nixvm is compiled only with the
-feature, on Unix and on fullrust.
+The release workflow builds static fullrust binaries for Linux x86-64 and
+ARM64 with `--features sandbox`. Both run the version check and the sandbox
+probe before packaging. The ARM64 checks run under QEMU. The embedded
+library is nixvm 0.0.16. [Azusa workers](workers.md) use the separately
+installed nixvm executable.
 
-What it links: nixvm, and through nixvm's `images` feature — the registry
-client and the squashfs reader the fetched root needs — `fstool` (with
-`uuid` and `getrandom` 0.4 behind it), `compcol` 0.7 and `intl` 0.6, with
-`rsurl` and `purecrypto` 0.10, which atelier links anyway. All Rust, none
-needing a libc. nixvm asks for `rsurl` 0.1.22, which is also atelier's own
-HTTP client (it was 0.1.12).
-
-**fullrust.** Both Linux release binaries use fullrust and have no libc.
-Only the x86-64 build enables the `sandbox` feature. On that target nixvm
-makes Linux system calls directly for host directories, KVM and sockets.
-The x86-64 build with fullrust 1.99 ran guests on KVM and passed the live
-sandbox tests. The arm64 build omits the feature.
+On Linux x86-64, nixvm can use KVM when the root architecture matches and
+`/dev/kvm` is accessible. On Linux ARM64, nixvm uses its interpreter.
+Use `atelier sandbox status` to check the expected backend. A command that
+times out during a build may need a longer timeout on the interpreter.
 
 ## What is not done
 
@@ -581,71 +569,13 @@ sandbox tests. The arm64 build omits the feature.
 
 ## What nixvm needs next
 
-In the order that unblocks atelier, with what atelier does once each lands.
+The [open roadmap](../ROADMAP.md) tracks upstream work affecting the
+sandbox. Three implementation details matter when testing a new nixvm.
 
-1. *(Done in nixvm 0.0.9, nixvm #13: the release binary has the sandbox.)* **A host-directory filesystem without libc, and KVM on fullrust.**
-   `fs::Passthrough` on raw system calls (or on `std::os::fd` where std
-   suffices) and gated on something fullrust satisfies; the same for
-   `vcpu::kvm`'s `target_os = "linux"` and `kernel::egress`'s `setsockopt`.
-   *Then:* the `sandbox` feature can be in the release binaries.
-2. *(Worked around in atelier, which lends the write bit for the write; still worth doing in nixvm, where an unlinked file cannot be helped.)* **Writing through a descriptor to a file the path no longer allows**
-   (created `0444`, or since made read-only, or unlinked): the host-directory
-   filesystem should keep the host file open for the life of the guest's
-   descriptor instead of reopening by path. *Then:* `git add`/`git commit`
-   work, and the commit flow stays in the sandbox.
-3. *(Done in nixvm 0.0.6: `cargo` builds and tests.)* **`socketpair(AF_UNIX, SOCK_SEQPACKET)`** (and whatever is behind it once
-   that answers): *then* `cargo` and `rustc` can start their children, and
-   an image with a Rust toolchain can build.
-4. *(Worked around: atelier refuses special files in the project.)* **Never block the kernel thread on the host**: opening or removing a FIFO
-   in a host directory hangs the VM with its wall-clock limit unenforced
-   (`mkfifo f; rm f`). Either refuse special files in a host directory or
-   open them non-blocking; and enforce `Limits::wall_time` from outside the
-   thread that may be stuck. *Then:* atelier could drop the kill-the-helper
-   fallback (it will keep the helper process for the reasons below).
-5. *(Done in nixvm 0.0.9, nixvm #14: atelier's guest is `Sandbox::execute`. Left over: the builder takes a root that is a directory, a squashfs or an image name, not a filesystem of the embedder's — atelier mounts its own at `/` over the empty one, which works because the later of two mounts at one path wins.)* **An embedding API for "run this command"**, so atelier stops assembling
-   the guest from `Kernel`, `MountTable`, `loader` and `vcpu` by hand (about
-   80 lines that track nixvm's internals, hence the exact version pin):
-   `SandboxBuilder` with the working directory, binds at arbitrary guest
-   paths (it has `bind`/`bind_ro`, but `run()` always starts in `/root`,
-   mounts the host's working directory at `/work` and takes the terminal),
-   stdout/stderr/stdin as writers and readers, a wall-clock limit, an
-   explicit network switch, and a result carrying the exit status, whether
-   the limit was hit, and the unsupported-call ledger. Details found on the
-   way: the vDSO clock calibration is unreachable from outside
-   (`GuestMemory::phys_arc` is `pub(crate)`); the address-space size is a
-   magic constant per release (32 GiB in 0.0.5, where 1 TiB makes the x86-64
-   interpreter fault at startup); `InterpBackend::new(X86_64)` errors while
-   `vcpu::select` knows to use `interp_x86::X86Backend`; the limit, guest
-   faults and policy denials are `eprintln!`ed by the library, which a
-   terminal application cannot have on its screen (atelier's helper process
-   exists partly to catch them); `NIXVM_NET=host` and a dozen other
-   environment variables change a library's behaviour from outside
-   (atelier clears the helper's environment). *Then:* the pin becomes a
-   normal version requirement.
-6. *(Done in nixvm 0.0.9, nixvm #15: atelier's path filter is gone; `Passthrough::protect` keeps them.)* **Read-only paths inside a writable host directory**, including single
-   files, that survive a rename of a parent. Mounts are matched by path, so
-   a read-only mount at `.git/hooks` is defeated by `mv .git g` (tested);
-   atelier wraps `Passthrough` in a filter of its own instead. A
-   `Passthrough::protect(paths)` would do.
-7. **Egress by name.** The embedded nixvm 0.0.16 checks TLS server names
-   and plain HTTP/1 host headers against the guest's DNS replies. See
-   [the network](#the-network) for the remaining protocol limits.
-8. *(Done in nixvm 0.0.9, nixvm #16: `image::pull` and `Overlay::persistent`. Left over: a persistent layer in a directory of a user who is not root cannot record ownership — atelier papers over it, see [turning it on](#turning-it-on) — and concurrent readers and writers need external locking, which atelier provides.)* **A released root image and a fetch that needs no C**: today the image is
-   the user's to download and unpack. A pinned, digest-verified Alpine (plus
-   a "dev" variant with git, make, a C compiler) that nixvm or atelier can
-   fetch with a pure-Rust client and read without unpacking (squashfs is
-   there behind `fstool`), and a way to keep installed packages: a
-   persistent writable layer on disk instead of the in-memory one. *Then:*
-   first run is "enable it", and `apk add` in a session sticks.
-9. **Speed where there is no KVM**: the interpreters are 100–300× the host
-   on compute. A JIT, or KVM/arm64 and HVF without a signed binary, decide
-   whether the sandbox is usable in CI, in containers and on Macs.
-10. **A warm VM**: the 50 ms KVM floor is mostly VM creation; keeping one
-    guest per session (a persistent shell, or a snapshot to fork from) would
-    remove it and make background jobs and a persistent `/tmp` possible.
-11. **Host toolchains in the guest**: a glibc root (HEAD's `oci` feature
-    runs Docker images, Ubuntu's among them by its changelog; not tried
-    here) plus read-only binds of `~/.cargo`,
-    `~/.rustup` and the like, so the project's own toolchain is the host's.
-    *Then:* "until a command is known to work there, it falls back to
-    asking" can become the exception rather than the rule.
+- Atelier mounts its own filesystem over the empty root at `/` so the
+  guest sees the shared packages and the project's separate layer.
+- The project mount rejects special files that could block the emulator.
+  The helper process also enforces an outer timeout. Test FIFO handling
+  and writes through open file descriptors before removing these measures.
+- Reusing a guest would reduce startup cost. It would also change the
+  isolation between commands, including what survives in `/tmp`.

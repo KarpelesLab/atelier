@@ -7,8 +7,8 @@ name: Release binaries
 # Installed official builds pick a published release up within a day (see
 # src/update.rs).
 #
-# Both Linux binaries are static fullrust builds. Only x86_64 includes the
-# optional sandbox (docs/sandbox.md). The updater looks for the same short
+# Both Linux binaries are static fullrust builds with the optional sandbox
+# (docs/sandbox.md). The updater looks for the same short
 # platform name as the published asset, independent of the compiler target.
 
 on:
@@ -57,10 +57,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-fullrust
             platform: x86_64-linux
-            features: sandbox
           - target: aarch64-unknown-linux-fullrust
             platform: aarch64-linux
-            features: ""
     container: ghcr.io/karpeleslab/fullrust:1.100
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
@@ -73,12 +71,11 @@ jobs:
         # The image patches getrandom (so no --locked) and supplies a QEMU
         # runner for aarch64. cargo run exercises the binary on both targets.
         run: |
-          version=$(cargo run --release --features "${{ matrix.features }}" -- --version)
+          version=$(cargo run --release --features sandbox -- --version)
           echo "$version"
           test "$version" = "atelier ${TAG#v} ($ATELIER_RELEASE_TARGET)"
       - name: Probe the built-in sandbox
-        if: matrix.features == 'sandbox'
-        run: "./target/$CARGO_BUILD_TARGET/release/atelier sandbox-exec --probe"
+        run: cargo run --release --features sandbox -- sandbox-exec --probe
       - name: Stage
         run: gzip -9 -c "target/$CARGO_BUILD_TARGET/release/atelier" > "atelier-$ATELIER_RELEASE_TARGET.gz"
       - uses: actions/upload-artifact@v4
