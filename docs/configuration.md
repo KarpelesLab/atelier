@@ -45,7 +45,7 @@ Auto selection keeps Atelier's own loop when you set `ATELIER_BASE_URL` or
 `ATELIER_API_KEY`, configure `[defaults] provider`, `[defaults] model` or
 `[models] main` in your file or a trusted project, or sign in through
 `/login`. `ATELIER_MODEL` alone passes the model name to the selected AI.
-`atelier review` uses Atelier's own loop in auto mode.
+`atelier review` follows this same selection order.
 
 Atelier checks each CLI on `PATH`, then `~/.npm-global/bin/codex` or
 `~/.local/bin/claude`. An explicit binary path takes priority. Detection
@@ -146,6 +146,7 @@ record a decision outside both files.
 | `ATELIER_CLAUDE_BUILTINS` | *(unset)*                        | `Config::from_env` | Claude backend: `keep` leaves claude's own file/shell/fetch tools on next to atelier's (default: switched off — see [claude.md](claude.md#tools)) |
 | `ATELIER_BASE_URL`        | `http://192.168.0.50:11400/v1`   | `Config::from_env` | OpenAI-compatible endpoint base; every request path is appended to it. This endpoint is the provider named `env` — see [providers](#provider--named-endpoints) |
 | `ATELIER_MODEL`           | `qwen3.8-unc:q4`                 | `Config::from_env` | The main model: a model id, or `provider/model#variant` (see [addressing a model](#addressing-a-model)). Wins over `[models] main` and `[defaults] model`. Claude backend: passed as `--model` when set (e.g. `opus`, `sonnet`); unset leaves the choice to claude. Codex also picks its own model unless this variable is set |
+| `ATELIER_EFFORT`          | *(unset)*                        | `Config::from_env` | CLI reasoning level, overriding a `#level` suffix in `ATELIER_MODEL`. See [Codex](codex.md) and [Claude](claude.md). |
 | `ATELIER_API_KEY`         | *(unset)*                        | `Config::from_env` | Bearer token of the `env` provider; sent to it as `Authorization: Bearer <key>` when set to a non-empty value |
 | `ATELIER_APPROVE`         | *(unset)*                        | `agent::Session::new` | `all`, `yes`, or `1` disables every approval prompt for the session: the `yolo` [mode](permissions.md#modes). Meant for headless/CI runs — `--print` asks nobody, so without it (or an allow rule) a call that needs approval is denied |
 | `ATELIER_MODE`            | *(unset)*                        | `main`, `permissions::Mode::from_env` | The permission [mode](permissions.md#modes) to start in: `plan`, `delegate`, `ask-edits`, `auto-edit` or `yolo`. The default is [`delegate`](workers.md) in Git projects and `auto-edit` elsewhere. Overridden by `--mode`; overrides `ATELIER_APPROVE` and `[defaults] mode`. Any other value is an error |
@@ -563,7 +564,8 @@ variable is unset), one file per month (`2026-11.jsonl`):
 | `project`           | The directory atelier was run in |
 | `prompt_tokens`, `completion_tokens` | As the endpoint reported them; 0 when it reports no usage |
 | `cached_tokens`     | The part of `prompt_tokens` served from the provider's prompt cache, where it says (`prompt_tokens_details.cached_tokens`) |
-| `duration_ms`       | From sending the request to the end of the response |
+| `duration_ms`       | From sending the request to the end of the response, or the CLI's reported API time when available for a single model. Zero when unavailable. |
+| `reported_cost_usd` | Optional USD estimate from the CLI. Totals include only estimates the CLI supplied. |
 
 Nothing else is logged — no prompts, no answers. Writing is best-effort: a
 log that can't be written never fails a turn. The files are yours to delete.
@@ -576,7 +578,7 @@ prints totals for the last `N` days (default 30; days are UTC, today
 included) — per day, per model, and per project. `--project` counts only
 requests made from the current directory; `--json` prints one JSON document
 (`total`, `by_day`, `by_model`, `by_project`, each with `requests`,
-`prompt_tokens`, `cached_tokens`, `completion_tokens`, `duration_ms`, `cost`
+`prompt_tokens`, `cached_tokens`, `completion_tokens`, `duration_ms`, `cost`, `reported_cost_usd`
 and `priced_requests`). `/usage` prints the same per-model table for the
 requests of the current session.
 
@@ -598,9 +600,21 @@ or `null` in JSON); a total that includes such requests is marked `+` and
 `priced_requests` says how many requests the cost covers. The first
 matching entry wins, a `provider/model` one before a bare one.
 
-With [Claude](claude.md) or [Codex](codex.md), the CLI makes the model
-requests. They stay out of the usage log. `/usage` shows the counts the CLI
-reports (context at its latest request, output over the session).
+The [Claude](claude.md) and [Codex](codex.md) adapters and [Azusa
+workers](workers.md) log distinct usage reports under `claude/<model>` and
+`codex/<model>`. Use those names in `[[price]]`. For a worker that omits
+the model name, such as a Codex CLI that reports only tokens, the label
+is `codex/unknown` or `claude/unknown`. `requests` counts usage reports
+per model. One report can cover multiple model calls.
+
+Codex reports the last request's input and output, including cached input.
+Claude's prompt count includes cache writes and reads. Writes use the
+input price and reads use the cached price. Atelier takes differences
+between Claude's cumulative per-model counters. On the first result after
+a resume it uses the turn's aggregate counts under the serving model,
+omitting the accumulated USD estimate to avoid billing earlier turns again.
+The `reported_cost_usd` column sums available CLI estimates separately
+from configured prices. It can cover only part of a session.
 
 ### Session spending limit
 
@@ -613,19 +627,27 @@ session = 5.0
 ```
 
 The limit uses the currency of `[[price]]`. Atelier warns once at 80% and
-reports when the limit is reached. It then refuses the next priced
-OpenAI-compatible chat request before sending it. `/usage` and
+reports when the limit is reached. It then refuses further priced
+OpenAI-compatible chat requests, CLI turns and AI worker launches.
+`/usage` and
 [`usage/get`](protocol.md#usageget) show spending against the limit.
 Omit the setting for unlimited use, or set it to zero to block priced
 requests immediately. A new session process starts with a fresh budget.
 
 The main conversation, summaries, reviewers and subagents in that process
-share the budget. Separate processes have their own limits. Each completed
+share the budget, including CLI workers launched from that process.
+Other Atelier processes have their own limits. Each completed
 request counts at the configured price, including the cached input rate.
 Check project price overrides as well as your own rates. Requests already
-in flight can exceed the limit. Missing usage counts as zero, and unpriced
-or zero-price models remain available. ChatGPT sign-in requests through the
-Responses API and external Claude or Codex CLI calls are outside this limit.
+in flight can exceed the limit. An external CLI controls all of its internal
+model calls until the turn or worker finishes. Atelier checks before sending
+the next turn or launching another worker, even when the CLI chooses its
+own model. Actual charges can exceed this limit.
+
+Only configured prices count toward this budget. Unpriced reports and
+missing usage add nothing. CLI estimates in USD are independent of the
+budget currency. ChatGPT sign-in requests through the Responses API
+remain outside this limit.
 
 ## `[review]`
 

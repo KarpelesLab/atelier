@@ -88,7 +88,7 @@ echo worker-report
         executable(
             &p.0.join("bin/codex"),
             r#"
-test "$*" = "exec --ephemeral --dangerously-bypass-approvals-and-sandbox -"
+test "$*" = "exec --ephemeral --json --dangerously-bypass-approvals-and-sandbox -"
 test "$(cat "$HOME/.codex/auth.json")" = fixture
 test ! -e "$HOME/.codex/history.jsonl"
 test ! -e untracked
@@ -453,7 +453,7 @@ fn real_azusa_claude_has_unrestricted_tools_and_only_its_own_profile() {
     executable(
         &p.0.join("bin/claude"),
         r#"
-test "$*" = "-p --no-session-persistence --dangerously-skip-permissions"
+test "$*" = "-p --no-session-persistence --output-format json --dangerously-skip-permissions"
 test "$IS_SANDBOX" = 1
 test ! -e /work/codex
 test ! -e /work/config/auth.json
@@ -712,4 +712,63 @@ esac
     assert!(run("codex", json!({"prompt":"task","agent":"claude"})).contains("claude-cli"));
     assert!(run("claude", json!({"prompt":"task","agent":"codex"})).contains("codex-cli"));
     assert!(run("claude", json!({"prompt":"task"})).contains("override-cli"));
+}
+
+#[test]
+fn worker_usage_is_logged_once_and_budget_exhaustion_blocks_new_agents() {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['vm_task']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join(".claude")).unwrap();
+    fs::write(p.0.join(".claude/.credentials.json"), "fixture").unwrap();
+    executable(&p.0.join("bin/claude"), "exit 0");
+    executable(
+        &p.0.join("bin/nixvm"),
+        r#"
+case "$*" in
+  *api.anthropic.com*)
+    echo '{"type":"result","result":"claude done","modelUsage":{"opus":{"inputTokens":3,"cacheReadInputTokens":2,"outputTokens":1,"costUSD":0.25}}}'
+    ;;
+  *)
+    echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"private output"}}'
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex done"}}'
+    for i in 1 2; do
+      echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":7,"output_tokens":5}}'
+    done
+    ;;
+esac
+: > unchanged
+"#,
+    );
+    for agent in ["codex", "claude"] {
+        let report = p.call(
+            false,
+            "vm_task",
+            json!({"prompt":"do it", "agent":agent}),
+            true,
+        );
+        assert!(report.contains(&format!("{agent} done")), "{report}");
+        assert!(!report.contains("private output"), "{report}");
+        assert!(!report.contains("input_tokens"), "{report}");
+    }
+    let out = p.command().args(["stats", "--json"]).output().unwrap();
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["total"]["requests"], 2, "{stats}");
+    assert_eq!(stats["by_model"][0]["model"], "claude/opus");
+    assert_eq!(stats["by_model"][1]["model"], "codex/unknown");
+    assert_eq!(stats["total"]["prompt_tokens"], 15);
+    assert_eq!(stats["total"]["cached_tokens"], 9);
+    assert_eq!(stats["total"]["completion_tokens"], 6);
+    assert_eq!(stats["total"]["reported_cost_usd"], 0.25);
+    fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
+    fs::write(
+        p.0.join(".config/atelier/atelier.toml"),
+        "[budget]\nsession=0.0\n",
+    )
+    .unwrap();
+    let blocked = p.call(false, "vm_task", json!({"prompt":"blocked"}), false);
+    assert!(blocked.contains("session budget exhausted"), "{blocked}");
 }

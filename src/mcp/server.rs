@@ -258,6 +258,7 @@ pub fn run_command(args: &[String]) -> Result<u8> {
             &mut offered,
             &cfg.backend,
             trust.layered(&settings, &user).agents.max_background,
+            cfg.budget.clone(),
         );
     }
     let tools = match opts.select(offered) {

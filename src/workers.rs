@@ -5,6 +5,7 @@
 mod environment;
 mod git;
 pub(crate) mod jobs;
+mod output;
 
 use std::fs;
 use std::io::Read;
@@ -73,16 +74,18 @@ struct WorkerTool {
     kind: ToolKind,
     agents: std::sync::Arc<Agents>,
     jobs: std::sync::Arc<jobs::Supervisor>,
+    budget: std::sync::Arc<crate::usage::Budget>,
 }
 
 pub(crate) fn register(tools: &mut ToolRegistry, backend: &Backend) {
-    register_with_limit(tools, backend, None);
+    register_with_limit(tools, backend, None, Default::default());
 }
 
 pub(crate) fn register_with_limit(
     tools: &mut ToolRegistry,
     backend: &Backend,
     limit: Option<usize>,
+    budget: std::sync::Arc<crate::usage::Budget>,
 ) {
     if tools.get("vm_task").is_some() {
         return;
@@ -99,6 +102,7 @@ pub(crate) fn register_with_limit(
             kind,
             agents: agents.clone(),
             jobs: jobs.clone(),
+            budget: budget.clone(),
         }));
     }
 }
@@ -336,6 +340,7 @@ impl WorkerTool {
         let (job, task, from) = match self.kind {
             ToolKind::Task => {
                 let agent = optional("agent")?.unwrap_or(&self.agents.preferred);
+                self.budget.check_cli(agent, "unknown")?;
                 (agent, text("prompt")?.to_owned(), from)
             }
             ToolKind::Test => ("test", text("command")?.to_owned(), from),
@@ -385,6 +390,7 @@ impl WorkerTool {
                 project,
                 root,
                 kind: job.to_owned(),
+                budget: self.budget.clone(),
                 binary: matches!(self.kind, ToolKind::Task)
                     .then(|| self.agents.binary(job))
                     .transpose()?,
@@ -489,12 +495,19 @@ fn launch(
         .args([&input.base, &input.start, job]);
     ensure!(!stop(), "worker cancelled");
     progress(&format!("Running in Azusa at {}", input.start));
+    let accounting = if request.binary.is_some() {
+        request.budget.check_cli(job, "unknown")?;
+        Some((job.to_owned(), request.budget.clone()))
+    } else {
+        None
+    };
     let report = run_with_progress(
         cmd,
         Duration::from_secs(3600),
         stop,
         job == "test",
         progress,
+        accounting,
     )?;
     ensure!(!stop(), "worker cancelled");
     if job == "test" {
@@ -650,7 +663,7 @@ fn run(
     stop: &mut dyn FnMut() -> bool,
     include_stderr: bool,
 ) -> Result<String> {
-    run_with_progress(cmd, timeout, stop, include_stderr, &mut |_| {})
+    run_with_progress(cmd, timeout, stop, include_stderr, &mut |_| {}, None)
 }
 
 fn run_with_progress(
@@ -659,6 +672,7 @@ fn run_with_progress(
     stop: &mut dyn FnMut() -> bool,
     include_stderr: bool,
     progress: &mut dyn FnMut(&str),
+    accounting: Option<(String, std::sync::Arc<crate::usage::Budget>)>,
 ) -> Result<String> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -670,7 +684,10 @@ fn run_with_progress(
     let stderr = child.stderr.take().unwrap();
     // Bounded and lossy so a slow observer never blocks guest output.
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    let stdout = std::thread::spawn(move || tail(stdout, Some(tx)));
+    let stdout = std::thread::spawn(move || match accounting {
+        Some((agent, budget)) => output::worker(stdout, tx, &agent, &budget),
+        None => tail(stdout, Some(tx)),
+    });
     let stderr = std::thread::spawn(move || tail(stderr, None));
     let start = Instant::now();
     let status = loop {

@@ -26,6 +26,7 @@ pub(super) struct Supervisor {
 }
 
 pub(super) struct Request {
+    pub budget: Arc<crate::usage::Budget>,
     pub project: PathBuf,
     pub root: PathBuf,
     pub kind: String,
@@ -369,6 +370,7 @@ mod tests {
         let started = supervisor
             .submit(
                 Request {
+                    budget: Arc::default(),
                     project: project.clone(),
                     // A repository at the filesystem root is rejected before
                     // spawning a VM. No external software or login is required.
