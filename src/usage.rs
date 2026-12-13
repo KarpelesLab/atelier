@@ -233,9 +233,14 @@ struct Totals {
     cost: f64,
     priced: u64,
     reported_cost_usd: Option<f64>,
+    reported_usd_requests: u64,
 }
 
 impl Totals {
+    fn partial_usd(&self) -> bool {
+        self.reported_usd_requests > 0 && self.reported_usd_requests < self.requests
+    }
+
     fn add(&mut self, record: &Record, price: Option<&PriceConfig>) {
         self.requests += 1;
         self.prompt_tokens += record.prompt_tokens;
@@ -244,6 +249,7 @@ impl Totals {
         self.duration_ms += record.duration_ms;
         if let Some(usd) = record.reported_cost_usd {
             *self.reported_cost_usd.get_or_insert(0.0) += usd;
+            self.reported_usd_requests += 1;
         }
         if let Some(price) = price {
             self.cost += cost_of(record, price);
@@ -261,6 +267,7 @@ impl Totals {
             "duration_ms": self.duration_ms,
             "cost": (self.priced > 0).then_some(self.cost),
             "reported_cost_usd": self.reported_cost_usd,
+            "reported_usd_requests": self.reported_usd_requests,
             "priced_requests": self.priced,
         })
     }
@@ -350,6 +357,9 @@ impl Stats {
                     .to_string(),
             );
         }
+        if self.total.partial_usd() {
+            out.push("'+' in reported USD marks a partial estimate".into());
+        }
         out
     }
 }
@@ -383,9 +393,12 @@ fn table(title: &str, group: &BTreeMap<String, Totals>) -> Vec<String> {
             ],
         );
         if show_usd {
-            let usd = t
+            let mut usd = t
                 .reported_cost_usd
                 .map_or_else(|| "-".into(), |v| format!("{v:.6}"));
+            if t.partial_usd() {
+                usd.push('+');
+            }
             line.push_str(&format!("  {usd:>12}"));
         }
         out.push(line);
@@ -416,6 +429,9 @@ pub fn session_report(prices: &[PriceConfig], cli: bool, context: u32, output: u
         let total = BTreeMap::from([("total".to_string(), stats.total.clone())]);
         // Its rows only: the header is already there.
         out.extend(table("model", &total).split_off(1));
+    }
+    if stats.total.partial_usd() {
+        out.push("'+' in reported USD marks a partial estimate".into());
     }
     if stats.total.duration_ms != 0 {
         out.push(format!(
@@ -675,6 +691,19 @@ mod tests {
         assert!(parse(&["--days"]).is_err());
         assert!(parse(&["--days", "0"]).is_err());
         assert!(parse(&["--weeks"]).is_err());
+    }
+
+    #[test]
+    fn reported_usd_distinguishes_partial_estimates_from_complete_costs() {
+        let mut row = record(0, "claude", "example", "/project", [1, 2, 0]);
+        let missing = row.clone();
+        row.reported_cost_usd = Some(0.5);
+        let both = summarize(&[row, missing], &[]);
+        let totals = both.total.to_json();
+        assert_eq!(totals["reported_cost_usd"], 0.5);
+        assert_eq!(totals["reported_usd_requests"], 1);
+        assert!(totals["cost"].is_null());
+        assert!(both.to_text(1).join("\n").contains("0.500000+"));
     }
 
     #[test]

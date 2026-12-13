@@ -578,8 +578,9 @@ prints totals for the last `N` days (default 30; days are UTC, today
 included) — per day, per model, and per project. `--project` counts only
 requests made from the current directory; `--json` prints one JSON document
 (`total`, `by_day`, `by_model`, `by_project`, each with `requests`,
-`prompt_tokens`, `cached_tokens`, `completion_tokens`, `duration_ms`, `cost`, `reported_cost_usd`
-and `priced_requests`). `/usage` prints the same per-model table for the
+`prompt_tokens`, `cached_tokens`, `completion_tokens`, `duration_ms`, `cost`,
+`priced_requests`, `reported_cost_usd` and `reported_usd_requests`).
+`/usage` prints the same per-model table for the
 requests of the current session.
 
 Cost appears where you have given a price:
@@ -614,7 +615,8 @@ between Claude's cumulative per-model counters. On the first result after
 a resume it uses the turn's aggregate counts under the serving model,
 omitting the accumulated USD estimate to avoid billing earlier turns again.
 The `reported_cost_usd` column sums available CLI estimates separately
-from configured prices. It can cover only part of a session.
+from configured prices. A `+` marks partial estimates, with
+`reported_usd_requests` giving the count of reports covered.
 
 ### Session spending limit
 
