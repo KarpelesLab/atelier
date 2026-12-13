@@ -385,11 +385,10 @@ servers, and per-turn context.
 
 - ✅ **Release workflow**: release-plz (`release-plz.yml`) keeps a release PR
   open and, once it is merged, tags `vX.Y.Z` and drafts the GitHub Release;
-  `release-binaries.yml` then builds static binaries natively on x86_64
-  (with [fullrust](https://github.com/KarpelesLab/fullrust): libc-free) and
-  arm64 (musl, until fullrust targets it) runners, smoke-tests them, and
-  attaches them gzip-compressed (`atelier-<target>.gz`) with `SHA256SUMS`, and
-  publishes the release.
+  `release-binaries.yml` builds static x86_64 and aarch64 Linux binaries with
+  [fullrust](https://github.com/KarpelesLab/fullrust). It smoke-tests both
+  binaries, using QEMU for aarch64, and publishes `atelier-<arch>-linux.gz`
+  for each architecture along with `SHA256SUMS`.
 - ✅ **Self-update** (`src/update.rs`): official builds (marked by
   `ATELIER_RELEASE_TARGET` at compile time) check the latest release daily
   in the background, verify the checksum, decompress (pure-Rust `compcol`),

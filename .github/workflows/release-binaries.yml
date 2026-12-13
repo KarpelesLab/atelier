@@ -7,13 +7,9 @@ name: Release binaries
 # Installed official builds pick a published release up within a day (see
 # src/update.rs).
 #
-# Assets are static binaries, gzip-compressed: `atelier-<target>.gz`.
-# - x86_64 is built with fullrust (https://github.com/KarpelesLab/fullrust):
-#   no libc at all, the binary only needs a Linux kernel. It has the sandbox
-#   compiled in (`--features sandbox`, docs/sandbox.md), off unless enabled.
-# - arm64 is built against musl, as fullrust is x86-64 only for now, and
-#   without the sandbox: nixvm has no hardware virtualization on arm64 Linux
-#   yet, and the feature has not been run there.
+# Both Linux binaries are static fullrust builds. Only x86_64 includes the
+# optional sandbox (docs/sandbox.md). The updater looks for the same short
+# platform name as the published asset, independent of the compiler target.
 
 on:
   workflow_dispatch:
@@ -52,69 +48,47 @@ jobs:
           fi
           echo "Building $TAG at $(git rev-parse HEAD)"
 
-  build-x86_64:
+  build:
     needs: check
     runs-on: ubuntu-latest
-    # The fullrust toolchain image: in it, a plain `cargo build` targets
-    # x86_64-unknown-linux-fullrust.
-    container: ghcr.io/karpeleslab/fullrust:1.99
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-fullrust
+            platform: x86_64-linux
+            features: sandbox
+          - target: aarch64-unknown-linux-fullrust
+            platform: aarch64-linux
+            features: ""
+    container: ghcr.io/karpeleslab/fullrust:1.100
     env:
-      TARGET: x86_64-unknown-linux-fullrust
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      ATELIER_RELEASE_TARGET: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag }}
-      - name: Build
-        env:
-          # Marks the build as official: it then updates itself from releases.
-          ATELIER_RELEASE_TARGET: ${{ env.TARGET }}
-        # Not `--locked`: the image substitutes its libc-free getrandom,
-        # which changes those entries of the lock file.
-        run: cargo build --release --features sandbox
-      - name: Smoke test
+      - name: Build and smoke test
+        # The image patches getrandom (so no --locked) and supplies a QEMU
+        # runner for aarch64. cargo run exercises the binary on both targets.
         run: |
-          ./target/$TARGET/release/atelier --version | grep -F "($TARGET)"
-          # The sandbox is in the build (whether a guest runs is the
-          # machine's business: a root image, /dev/kvm).
-          ./target/$TARGET/release/atelier sandbox-exec --probe
+          version=$(cargo run --release --features "${{ matrix.features }}" -- --version)
+          echo "$version"
+          test "$version" = "atelier ${TAG#v} ($ATELIER_RELEASE_TARGET)"
+      - name: Probe the built-in sandbox
+        if: matrix.features == 'sandbox'
+        run: "./target/$CARGO_BUILD_TARGET/release/atelier sandbox-exec --probe"
       - name: Stage
-        run: gzip -9 -c target/$TARGET/release/atelier > atelier-$TARGET.gz
+        run: gzip -9 -c "target/$CARGO_BUILD_TARGET/release/atelier" > "atelier-$ATELIER_RELEASE_TARGET.gz"
       - uses: actions/upload-artifact@v4
         with:
-          name: atelier-${{ env.TARGET }}
-          path: atelier-${{ env.TARGET }}.gz
-          if-no-files-found: error
-
-  build-aarch64:
-    needs: check
-    runs-on: ubuntu-24.04-arm
-    env:
-      TARGET: aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/tags/${{ inputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build
-        env:
-          ATELIER_RELEASE_TARGET: ${{ env.TARGET }}
-        run: cargo build --release --locked --target $TARGET
-      - name: Smoke test
-        run: ./target/$TARGET/release/atelier --version | grep -F "($TARGET)"
-      - name: Stage
-        run: gzip -9 -c target/$TARGET/release/atelier > atelier-$TARGET.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: atelier-${{ env.TARGET }}
-          path: atelier-${{ env.TARGET }}.gz
+          name: atelier-${{ matrix.platform }}
+          path: atelier-${{ matrix.platform }}.gz
           if-no-files-found: error
 
   release:
-    needs: [build-x86_64, build-aarch64]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

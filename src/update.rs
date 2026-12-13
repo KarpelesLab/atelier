@@ -1,10 +1,10 @@
 //! Self-update from GitHub releases.
 //!
 //! Official builds — made by the release workflow, which sets
-//! `ATELIER_RELEASE_TARGET` at compile time to the asset they come from —
+//! `ATELIER_RELEASE_TARGET` at compile time to the release platform —
 //! check the repository's latest release at most once a day, in the
 //! background, at startup. A newer release's binary for this target
-//! (`atelier-<target>.gz`) is downloaded, checked against the release's
+//! (`atelier-<arch>-linux.gz`) is downloaded, checked against the release's
 //! `SHA256SUMS`, decompressed, test-run (`--version`), and swapped in for
 //! the running executable with an atomic
 //! rename; it takes effect on the next launch, and the interface says so
@@ -26,7 +26,7 @@ const REPO: &str = "KarpelesLab/atelier";
 /// GitHub's API, unless `ATELIER_UPDATE_API` points elsewhere (a mirror, or
 /// a test server).
 const DEFAULT_API: &str = "https://api.github.com";
-/// This build's release target (e.g. `x86_64-unknown-linux-fullrust`), set
+/// This build's release target (e.g. `x86_64-linux`), set
 /// by the release workflow; `None` for builds from source.
 const TARGET: Option<&str> = option_env!("ATELIER_RELEASE_TARGET");
 /// The version this binary is.
@@ -359,21 +359,18 @@ mod tests {
 
     #[test]
     fn checksums() {
-        let sums = "AB12  atelier-x86_64-unknown-linux-fullrust.gz\n\
-                    cd34 *atelier-aarch64-unknown-linux-musl.gz\n";
+        let sums = "AB12  atelier-x86_64-linux.gz\n\
+                    cd34 *atelier-aarch64-linux.gz\n";
         assert_eq!(
-            checksum_for(sums, &asset_name("x86_64-unknown-linux-fullrust")).as_deref(),
+            checksum_for(sums, &asset_name("x86_64-linux")).as_deref(),
             Some("ab12")
         );
         assert_eq!(
-            checksum_for(sums, &asset_name("aarch64-unknown-linux-musl")).as_deref(),
+            checksum_for(sums, &asset_name("aarch64-linux")).as_deref(),
             Some("cd34")
         );
         // The binary's own name isn't an asset any more.
-        assert_eq!(
-            checksum_for(sums, "atelier-aarch64-unknown-linux-musl"),
-            None
-        );
+        assert_eq!(checksum_for(sums, "atelier-aarch64-linux"), None);
         assert_eq!(checksum_for(sums, "atelier-other"), None);
         assert_eq!(hex(&purecrypto::hash::sha256(b"abc"))[..8], *"ba7816bf");
     }

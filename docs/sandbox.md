@@ -559,14 +559,11 @@ client and the squashfs reader the fetched root needs — `fstool` (with
 needing a libc. nixvm asks for `rsurl` 0.1.22, which is also atelier's own
 HTTP client (it was 0.1.12).
 
-**fullrust.** The x86-64 release binary is built for
-`x86_64-unknown-linux-fullrust`, which has no libc. Since nixvm makes
-Linux's system calls itself there (host directories, KVM, sockets), the
-sandbox is in that binary: built with the fullrust 1.99 toolchain, it ran
-guests on KVM and passes the sandbox's tests, the live ones included. The
-arm64 release binary (musl) is built without the feature: it compiles
-there, but nixvm has no hardware virtualization on arm64 Linux yet and it
-was not run.
+**fullrust.** Both Linux release binaries use fullrust and have no libc.
+Only the x86-64 build enables the `sandbox` feature. On that target nixvm
+makes Linux system calls directly for host directories, KVM and sockets.
+The x86-64 build with fullrust 1.99 ran guests on KVM and passed the live
+sandbox tests. The arm64 build omits the feature.
 
 ## What is not done
 

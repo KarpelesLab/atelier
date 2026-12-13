@@ -63,7 +63,7 @@ fn is_server(args: &[String]) -> bool {
 }
 
 /// The user's oxinfer servers, with the ports they listen on.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 pub fn processes() -> Vec<Process> {
     use std::os::unix::fs::MetadataExt;
     let me = own_uid();
@@ -124,7 +124,7 @@ pub fn processes() -> Vec<Process> {
 }
 
 /// This process's user id, from `/proc/self` (no libc needed).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 fn own_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self")
@@ -134,7 +134,7 @@ fn own_uid() -> u32 {
 
 /// The program to run: the process's, unless it was replaced since it
 /// started (oxinfer updates itself), then the path it was started as.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 fn program_path(exe: &Path, program: &str) -> PathBuf {
     let text = exe.to_string_lossy();
     match text.strip_suffix(" (deleted)") {
@@ -145,7 +145,7 @@ fn program_path(exe: &Path, program: &str) -> PathBuf {
 }
 
 /// The socket inodes a process holds.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 fn socket_inodes(proc: &Path) -> Vec<u64> {
     let Ok(fds) = std::fs::read_dir(proc.join("fd")) else {
         return Vec::new();
@@ -161,7 +161,7 @@ fn socket_inodes(proc: &Path) -> Vec<u64> {
 
 /// Every listening TCP socket of the machine: its inode and the address to
 /// connect to it at.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 fn linux_listening() -> Vec<(u64, String)> {
     let mut out = Vec::new();
     for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
@@ -292,7 +292,7 @@ fn parse_lsof(text: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "fullrust", target_os = "macos")))]
 pub fn processes() -> Vec<Process> {
     Vec::new()
 }
@@ -376,7 +376,7 @@ fn store_key(root: &str, key: &str) -> Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
+        #[cfg(unixlike)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);

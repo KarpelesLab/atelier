@@ -72,18 +72,20 @@ Linux (x86_64 or aarch64) — a static binary from the latest
 [release](https://github.com/KarpelesLab/atelier/releases):
 
 ```sh
-case $(uname -m) in
-  x86_64)  target=x86_64-unknown-linux-fullrust ;;
-  aarch64) target=aarch64-unknown-linux-musl ;;
-esac
-curl -fsSL "https://github.com/KarpelesLab/atelier/releases/latest/download/atelier-$target.gz" \
-  | gunzip > ~/.local/bin/atelier
-chmod +x ~/.local/bin/atelier
+(
+  set -e
+  base=https://github.com/KarpelesLab/atelier/releases/latest/download
+  asset="atelier-$(uname -m)-linux.gz"
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL "$base/$asset" | gunzip > "$tmp"
+  install -Dm755 "$tmp" ~/.local/bin/atelier
+)
 ```
 
-The x86_64 binary is built with [fullrust](https://github.com/KarpelesLab/fullrust):
-it contains no libc and needs nothing but a Linux kernel. The arm64 one is
-static against musl.
+Both `atelier-x86_64-linux.gz` and `atelier-aarch64-linux.gz` contain static
+binaries built with [fullrust](https://github.com/KarpelesLab/fullrust).
+They need only a Linux kernel.
 
 Release binaries **keep themselves up to date**: at most once a day, at
 startup, atelier checks for a newer release in the background, verifies the

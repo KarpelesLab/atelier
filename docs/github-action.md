@@ -107,13 +107,11 @@ the step; use `continue-on-error: true` and the output to decide yourself.
 
 ### Install
 
-Every run starts by installing the binary: the release asset for the
-runner's architecture (`atelier-x86_64-unknown-linux-fullrust.gz` or
-`atelier-aarch64-unknown-linux-musl.gz`) and the release's `SHA256SUMS` are
-downloaded, the asset is checked against the list, and only then
-decompressed and made executable. A mismatch, an asset the list does not
-name, or a list that cannot be fetched stops the step; nothing unverified is
-installed. No script is piped into a shell.
+The action reads the release's `SHA256SUMS` to find the binary for the
+runner's architecture (`atelier-x86_64-linux.gz` or `atelier-aarch64-linux.gz`).
+It also recognizes the longer filenames in earlier releases. The action
+checks the download against the list before decompressing it and making
+it executable. A missing checksum or a mismatch stops the step.
 
 The binary is kept in `$RUNNER_TOOL_CACHE/atelier/<version>/<target>/` and
 reused when it is there — across jobs on a self-hosted runner; a

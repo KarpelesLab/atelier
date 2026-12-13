@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the atelier release binary for this runner.
 #
-# Downloads `atelier-<target>.gz` and the release's `SHA256SUMS`, checks the
+# Downloads `atelier-<arch>-linux.gz` and the release's `SHA256SUMS`, checks the
 # one against the other, and only then decompresses. Anything that does not
 # verify — a mismatch, an asset the list does not name, a list that could not
 # be fetched — stops the step: nothing unverified is ever made executable.
@@ -25,8 +25,8 @@ arch=$(uname -m)
 [ "$os" = Linux ] ||
   die "atelier publishes Linux binaries only (x86_64, arm64); this runner is $os/$arch. Build from source instead: cargo install --git https://github.com/KarpelesLab/atelier"
 case $arch in
-  x86_64 | amd64) target=x86_64-unknown-linux-fullrust ;;
-  aarch64 | arm64) target=aarch64-unknown-linux-musl ;;
+  x86_64 | amd64) target=x86_64-linux; legacy=x86_64-unknown-linux-fullrust ;;
+  aarch64 | arm64) target=aarch64-linux; legacy=aarch64-unknown-linux-musl ;;
   *) die "atelier publishes binaries for Linux x86_64 and arm64 only; this runner is $os/$arch" ;;
 esac
 
@@ -55,15 +55,23 @@ if [ -x "$bin" ]; then
 else
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
-  fetch "$releases/download/$version/$asset" "$tmp/$asset" ||
-    die "could not download $asset of release $version"
   fetch "$releases/download/$version/SHA256SUMS" "$tmp/SHA256SUMS" ||
     die "could not download SHA256SUMS of release $version: refusing to install an unverified binary"
 
   # `sha256sum` lines are `<hash>  <name>` (or `<hash> *<name>`).
-  expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+  checksum_for() {
+    awk -v name="$1" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS"
+  }
+  expected=$(checksum_for "$asset")
+  # Pinned releases before the rename list the full Rust target instead.
+  if [ -z "$expected" ]; then
+    expected=$(checksum_for "atelier-$legacy.gz")
+    if [ -n "$expected" ]; then asset="atelier-$legacy.gz"; fi
+  fi
   [[ $expected =~ ^[0-9a-f]{64}$ ]] ||
     die "SHA256SUMS of release $version has no checksum for $asset: refusing to install an unverified binary"
+  fetch "$releases/download/$version/$asset" "$tmp/$asset" ||
+    die "could not download $asset of release $version"
   actual=$(sha256sum <"$tmp/$asset" | cut -d' ' -f1)
   [ "$actual" = "$expected" ] ||
     die "checksum mismatch for $asset of release $version: expected $expected, got $actual"

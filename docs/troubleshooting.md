@@ -16,7 +16,7 @@ through the same code — and prints one line per check, without starting a
 session: no hook runs, no coordinator is launched, nothing is written.
 
 ```
-ok    version: atelier 0.1.1 (x86_64-unknown-linux-fullrust), linux/x86_64
+ok    version: atelier 0.1.3 (x86_64-linux), linux/x86_64
 FAIL  project config: /work/app/atelier.toml does not parse, so it is ignored as a whole — at `defaults.context_limit`: invalid type: string "lots", expected u32
 ok    user config: none (/home/me/.config/atelier/atelier.toml)
 ok    backend: OpenAI-compatible endpoint http://localhost:8080/v1 (ATELIER_BASE_URL); no API key

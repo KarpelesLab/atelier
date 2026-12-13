@@ -1299,24 +1299,23 @@ fn a_review_comment_is_answered_in_its_thread() {
 // ----------------------------------------------------------------- install
 
 /// A release directory as `install.sh` downloads from it: the asset, and
-/// `SHA256SUMS` listing `sum_of` (the asset itself, or something else).
+/// `SHA256SUMS` listing `listed_as` (the asset itself, or something else).
 /// `None` when the tools to build one are missing.
-fn release(r: &Runner, listed_as: &str, tamper: bool) -> Option<String> {
+fn release(r: &Runner, arch: &str, asset: &str, listed_as: &str, tamper: bool) -> Option<String> {
     for tool in ["gzip", "sha256sum", "curl"] {
         if !have(tool) {
             eprintln!("skipping: `{tool}` is not installed");
             return None;
         }
     }
-    // The runner under test is always "Linux x86_64".
     r.stub(
         "uname",
-        "#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+        &format!("#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo {arch} ;; esac\n"),
     );
     let dir = r.path("releases/download/v9.9.9");
     fs::create_dir_all(&dir).unwrap();
     fs::write(r.path("fake-atelier"), "#!/bin/sh\necho atelier 9.9.9\n").unwrap();
-    let asset = dir.join("atelier-x86_64-unknown-linux-fullrust.gz");
+    let asset = dir.join(asset);
     let gz = r
         .command("gzip")
         .arg("-c")
@@ -1338,7 +1337,7 @@ fn release(r: &Runner, listed_as: &str, tamper: bool) -> Option<String> {
 }
 
 fn installed(r: &Runner) -> PathBuf {
-    r.path("tools/atelier/v9.9.9/x86_64-unknown-linux-fullrust/atelier")
+    r.path("tools/atelier/v9.9.9/x86_64-linux/atelier")
 }
 
 #[test]
@@ -1346,7 +1345,8 @@ fn install_verifies_the_checksum_then_unpacks_and_caches() {
     let Some(mut r) = Runner::new("install") else {
         return;
     };
-    let Some(url) = release(&r, "atelier-x86_64-unknown-linux-fullrust.gz", false) else {
+    let asset = "atelier-x86_64-linux.gz";
+    let Some(url) = release(&r, "x86_64", asset, asset, false) else {
         return;
     };
     r.set("ATELIER_ACTION_RELEASES_URL", &url)
@@ -1375,11 +1375,44 @@ fn install_verifies_the_checksum_then_unpacks_and_caches() {
 }
 
 #[test]
+fn install_selects_arm64_and_accepts_older_release_names() {
+    for (arch, platform, asset) in [
+        ("arm64", "aarch64-linux", "atelier-aarch64-linux.gz"),
+        (
+            "aarch64",
+            "aarch64-linux",
+            "atelier-aarch64-unknown-linux-musl.gz",
+        ),
+        (
+            "amd64",
+            "x86_64-linux",
+            "atelier-x86_64-unknown-linux-fullrust.gz",
+        ),
+    ] {
+        let Some(mut r) = Runner::new("install-platform-asset") else {
+            return;
+        };
+        let Some(url) = release(&r, arch, asset, asset, false) else {
+            return;
+        };
+        r.set("ATELIER_ACTION_RELEASES_URL", &url)
+            .set("INPUT_VERSION", "v9.9.9");
+        let run = r.script("install.sh", &[]);
+        assert_eq!(run.code, 0, "{asset}: {}", run.all());
+        assert!(
+            r.path(&format!("tools/atelier/v9.9.9/{platform}/atelier"))
+                .is_file()
+        );
+    }
+}
+
+#[test]
 fn install_fails_closed_on_a_checksum_mismatch() {
     let Some(mut r) = Runner::new("install-mismatch") else {
         return;
     };
-    let Some(url) = release(&r, "atelier-x86_64-unknown-linux-fullrust.gz", true) else {
+    let asset = "atelier-x86_64-linux.gz";
+    let Some(url) = release(&r, "x86_64", asset, asset, true) else {
         return;
     };
     r.set("ATELIER_ACTION_RELEASES_URL", &url)
@@ -1399,7 +1432,13 @@ fn install_fails_closed_when_the_checksum_list_does_not_name_the_asset() {
     let Some(mut r) = Runner::new("install-unlisted") else {
         return;
     };
-    let Some(url) = release(&r, "atelier-aarch64-unknown-linux-musl.gz", false) else {
+    let Some(url) = release(
+        &r,
+        "x86_64",
+        "atelier-x86_64-linux.gz",
+        "atelier-aarch64-linux.gz",
+        false,
+    ) else {
         return;
     };
     r.set("ATELIER_ACTION_RELEASES_URL", &url)
