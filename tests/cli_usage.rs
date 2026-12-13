@@ -129,8 +129,10 @@ fn claude_accounts_for_result_deltas_separately_from_usd_and_stops_the_next_turn
         r#"
 echo '{"type":"system","subtype":"init","session_id":"sid","model":"fixture"}'
 for n in 1 2 3; do
-    read -r user || exit 0
-    uuid=$(echo "$user" | sed -e 's/.*"uuid":"\([^"]*\)".*/\1/')
+    IFS= read -r user || exit 0
+    # Some shells' echo turns escaped JSON newlines into real line breaks.
+    uuid=$(printf '%s\n' "$user" | sed -e 's/.*"uuid":"\([^"]*\)".*/\1/')
+    test "${#uuid}" -eq 36
     echo 1 >> ../turns
     echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$uuid\"}"
     echo '{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"output_tokens":1}}}'

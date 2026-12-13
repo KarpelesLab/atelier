@@ -1087,6 +1087,12 @@ fn take_over_across_a_dying_coordinator(name: &str, resume: bool) {
     let mut owner = Piped::repl(&mock, &dir, &[]);
     owner.line("say one");
     owner.wait_for("re: one");
+    // A streamed reply can appear before the session is on disk. The
+    // stopped owner may never run again to finish saving this turn.
+    wait_until("the first turn to be saved", || {
+        std::fs::read_to_string(state_dir(&dir).join("session.json"))
+            .is_ok_and(|s| s.contains("re: one"))
+    });
     let pid = owner.pid().to_string();
     Command::new("kill").args(["-STOP", &pid]).status().unwrap();
 
