@@ -308,6 +308,7 @@ struct State {
 
     /// The interface takes remotes ([`Hub::serve_remotes`]).
     front: bool,
+    closing: bool,
     remotes: BTreeMap<u64, Arc<Remote>>,
     /// Remotes attached so far; the last one's number.
     attached: u64,
@@ -315,6 +316,10 @@ struct State {
     turns: u64,
     /// Bounded preview for the session list, including CLI-backed sessions.
     last_prompt: String,
+    // CLI backends own their transcript. Keep the most recent managed
+    // reply in memory for someone returning after a detached turn.
+    last_reply: String,
+    last_error: String,
     snapshot: Snapshot,
     inbox: VecDeque<Inbound>,
     pending: BTreeMap<u64, Pending>,
@@ -503,6 +508,33 @@ impl Hub {
         // Every owner's, attached or not.
         match method {
             "owner/status" => return Ok(Accepted::Reply(self.status())),
+            "managed/close" => {
+                if self.record.kind != super::Kind::Managed || json!(self.record) != *params {
+                    return Err(Failure::params("the selected managed session is gone"));
+                }
+                let status = self.status();
+                let mut state = lock(&self.state);
+                if !state.front
+                    || state.turn
+                    || state.running.is_some()
+                    || !state.pending.is_empty()
+                    || !state.remotes.is_empty()
+                    || state.queued != 0
+                    || status["jobs"] != 0
+                    || status["workers"] != 0
+                    || status["agents"] != 0
+                    || state.snapshot.status["background"].as_u64().unwrap_or(0) > 0
+                {
+                    return Err(Failure::new(
+                        code::TURN_RUNNING,
+                        "session is busy or has attached clients",
+                    ));
+                }
+                // Stop taking new work while the idle loop exits normally.
+                state.front = false;
+                state.closing = true;
+                return Ok(Accepted::Bye(json!({})));
+            }
             "session/yield" => {
                 let by = params["by"].as_str().unwrap_or("another process");
                 self.yield_to(by);
@@ -606,6 +638,14 @@ impl Hub {
                 let page = Page::parse(params)?;
                 let mut result = page.cut(state.snapshot.history.clone());
                 result["stored"] = Value::Bool(state.snapshot.stored);
+                if self.record.kind == super::Kind::Managed
+                    && !state.snapshot.stored
+                    && !matches!(state.running, Some(Running::Turn(_)))
+                    && !state.last_reply.is_empty()
+                {
+                    result["recent"] =
+                        json!({"prompt":state.last_prompt, "reply":state.last_reply});
+                }
                 if let Some(id) = &state.snapshot.codex_thread {
                     result["codex_thread"] = Value::from(id.as_str());
                 }
@@ -803,6 +843,8 @@ impl Hub {
             "turn": match state.running { Some(Running::Turn(turn)) => Some(turn), _ => None },
             "pending": state.pending.values().next().map(|p| &p.summary),
             "prompt": state.last_prompt,
+            "reply": state.last_reply.chars().take(240).collect::<String>(),
+            "error": state.last_error,
             "workers": workers,
             "kind": self.record.kind.name(),
             "since": self.record.since,
@@ -908,6 +950,7 @@ impl Hub {
 fn describe_kind(kind: super::Kind) -> &'static str {
     match kind {
         super::Kind::Terminal => "a terminal interface that is not up yet",
+        super::Kind::Managed => "a managed session that is starting or closing",
         super::Kind::Repl => "the line REPL",
         super::Kind::Print => "a --print run",
         super::Kind::Serve => "atelier serve",
@@ -921,6 +964,10 @@ impl Hub {
     /// [inbox](Self::inbox) and report through [`event`](Self::event).
     pub(super) fn serve_remotes(&self) {
         lock(&self.state).front = true;
+    }
+
+    pub(super) fn closing(&self) -> bool {
+        lock(&self.state).closing
     }
 
     /// How many remotes are attached.
@@ -997,6 +1044,8 @@ impl Hub {
             let mut state = lock(&self.state);
             state.turns += 1;
             state.last_prompt = text.chars().take(240).collect();
+            state.last_reply.clear();
+            state.last_error.clear();
             let turn = state.turns;
             state.running = Some(Running::Turn(turn));
             state.queued = 0;
@@ -1026,6 +1075,9 @@ impl Hub {
     pub(super) fn end_turn(&self, ended: Value, snapshot: Snapshot) {
         let targets = {
             let mut state = lock(&self.state);
+            if let Some(error) = ended["error"].as_str() {
+                state.last_error = error.chars().take(240).collect();
+            }
             state.running = None;
             state.queued = 0;
             state.replay = Replay::default();
@@ -1047,6 +1099,25 @@ impl Hub {
             let mut state = lock(&self.state);
             let line = match state.running {
                 Some(Running::Turn(turn)) => {
+                    if kind == "text"
+                        && let Some(text) = params["text"].as_str()
+                    {
+                        let limit: usize =
+                            if self.record.kind == super::Kind::Managed && !state.snapshot.stored {
+                                64 * 1024
+                            } else {
+                                1024
+                            };
+                        let left = limit.saturating_sub(state.last_reply.len());
+                        if left > 0 {
+                            state
+                                .last_reply
+                                .push_str(&text[..text.floor_char_boundary(left)]);
+                            if text.len() > left {
+                                state.last_reply.push('…');
+                            }
+                        }
+                    }
                     params["turn"] = Value::from(turn);
                     notification(&format!("event/{kind}"), params)
                 }

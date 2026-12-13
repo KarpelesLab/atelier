@@ -58,6 +58,9 @@ See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
   laid out so
   each is a prefix of the next, which keeps the inference server's prompt
   cache warm from turn to turn.
+- **[Atelier Manager](docs/manager.md)** shows live sessions across projects.
+  Run `atelier manager` to answer questions, review approvals and start
+  background sessions that keep working after you leave the dashboard.
 - **A parallel reviewer, opt-in.** Turn on the "subconscious" (`/review on`)
   and a second, read-only model pass watches the exchange and edits,
   posting short 💭 notes into the dialog — it can comment but never act.
@@ -127,6 +130,7 @@ first conversation, the REPL/TUI fallback).
 | [As a library](docs/library.md) | atelier is a Rust library its own program consumes: depend on it, implement `Ui`, open a `Session` and run turns in your own process — `examples/embed.rs` |
 | [Embedding protocol](docs/protocol.md) | `atelier serve`: the session as JSON-RPC 2.0 over stdio, for editors and other front ends — start, steer and interrupt turns, answer approvals and questions, run commands; events, error codes, how ACP maps onto it; `--listen`: the same on a Unix socket or on loopback (lines or WebSocket, behind a token), a session per connection |
 | [Editors (ACP)](docs/acp.md) | `atelier acp`: atelier as an [Agent Client Protocol](https://agentclientprotocol.com) agent for Zed and other ACP editors — setup, tool calls and diffs, permission requests, modes, slash commands, files through the editor; what is and isn't supported |
+| [Atelier Manager](docs/manager.md) | Live dashboard, pending questions and approvals, follow-ups, managed project sessions and JSON snapshots |
 | [Sessions](docs/sessions.md) | Persistence, `--continue`/`/new`, one owner per project (remote control, take over, `--attach`/`--take-over`/`--cancel`), automatic compaction |
 | [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |
 | [Tools](docs/tools.md) | Every built-in tool's parameters and behavior |
@@ -161,6 +165,7 @@ src/
 ├─ cli.rs         command-line flags (--continue, --print and its options)
 ├─ config.rs      env-based runtime config
 ├─ settings.rs    atelier.toml (MCP servers, permissions)
+├─ manager.rs     live session inventory and managed project launches
 ├─ session.rs     on-disk session persistence (session.json in the state directory)
 ├─ state.rs       where a project's state is kept: a per-user directory, never the project
 ├─ headless.rs    --print: non-interactive runs, JSON output, exit codes

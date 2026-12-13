@@ -90,6 +90,9 @@ the resumed conversation's events; it asks for it with
 
 ## One session, one owner
 
+Run [`atelier manager`](manager.md) from any directory to see running
+sessions, answer pending requests or open a project in the background.
+
 A project has one saved session, so one atelier at a time works on it. The
 first to start **owns** it for as long as it runs; one started in the same
 directory while it does is told so, and chooses. (Which atelier that is,
@@ -172,7 +175,7 @@ Fixed the off-by-one in `parser::nested`.
 Several remotes may be attached at once; each is numbered, and they see
 one another's lines as they see the owner's.
 
-Remote control is offered when the owner is a **terminal interface**. A
+A **terminal interface** or **managed session** accepts remote control. A
 session an editor or a program drives (`serve`, `acp`), a `--print` run and
 the line REPL take no remote: the question then offers the other two
 choices and says why. The remote is the same user on the same machine —

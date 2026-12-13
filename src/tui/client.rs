@@ -289,6 +289,13 @@ pub fn run(live: &Live) -> Result<u8> {
 fn show_history(r: &mut Renderer, history: &Value) {
     let items = history["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
+        if let Some(reply) = history["recent"]["reply"].as_str() {
+            let prompt = history["recent"]["prompt"].as_str().unwrap_or_default();
+            r.push_line("── latest managed reply ──".into(), true);
+            r.emit_block(&format!("{PROMPT}{prompt}"), false);
+            r.emit_block(reply, false);
+            r.push_line("── now ──".into(), true);
+        }
         return;
     }
     let total = history["total"].as_u64().unwrap_or(0);

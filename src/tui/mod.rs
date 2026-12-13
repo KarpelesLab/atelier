@@ -160,7 +160,7 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// Drive a session through the inline terminal interface.
-pub fn run(mut session: Session) -> Result<()> {
+pub fn run(session: Session) -> Result<()> {
     // The inline UI needs a real terminal (raw mode, key events). When stdin or
     // stdout is redirected — piped input, captured output, a test harness — fall
     // back to the plain line REPL, which reads stdin to EOF.
@@ -168,9 +168,15 @@ pub fn run(mut session: Session) -> Result<()> {
         return agent::repl(session);
     }
 
+    run_session(session, false)
+}
+
+/// Managed sessions use the same event pump and approval flows. They
+/// receive input only from remotes, with no physical terminal of their own.
+pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
     // Raw mode from here; the guard restores the terminal on every exit path,
     // including `?` early-returns and panics (its `Drop` runs while unwinding).
-    let guard = RawGuard::enable()?;
+    let guard = (!managed).then(RawGuard::enable).transpose()?;
     // And on the one exit that unwinds nothing: the session taken over
     // while a turn would not let go (see `own`).
     crate::own::on_forced_exit(|| {
@@ -181,13 +187,18 @@ pub fn run(mut session: Session) -> Result<()> {
     });
 
     let mut r = Renderer::new();
+    r.managed = managed;
     let mut turn: u32 = 0;
     r.status = build_status(&session, turn);
     // A session this process owns is shared with the remotes that attach
     // to it (see `host`), from before the first line is on the screen: what
     // one asks while the servers connect waits for the loop below.
-    remote::serve();
     host::publish(&session);
+    remote::serve();
+    if managed {
+        let _ = writeln!(io::stdout(), "{}", serde_json::json!({"ready":true}));
+        let _ = io::stdout().flush();
+    }
     r.push_line("atelier — /help for commands, /quit to exit".into(), true);
     for line in session.connect_configured_mcp() {
         r.push_line(line, true);
@@ -456,6 +467,9 @@ enum Idle {
 /// work) is rendered above the prompt.
 fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle> {
     loop {
+        if r.managed && remote::closing() {
+            return Ok(Idle::Exit);
+        }
         if crate::own::yielding().is_some() {
             return Ok(Idle::Yield);
         }
@@ -472,8 +486,11 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             0 => IDLE_POLL,
             _ => KEY_POLL,
         };
-        let Some(event) = term::poll(wait)? else {
+        let Some(event) = r.poll(wait)? else {
             if session.poll_background(&mut TuiUi { r: &mut *r }) {
+                if r.managed {
+                    host::publish(session);
+                }
                 r.status = build_status(session, turn);
                 r.refresh()?;
             }
@@ -710,7 +727,7 @@ fn pump(
         }
         let event = match r.attached() {
             true => None,
-            false => term::poll(KEY_POLL)?,
+            false => r.poll(KEY_POLL)?,
         };
         match event {
             Some(Event::Resize) => r.refresh()?,
@@ -1114,6 +1131,7 @@ struct ScrollLine {
 
 /// Owns the live region and the append-only commit queue.
 struct Renderer {
+    managed: bool,
     editor: LineEditor,
     /// The status strip contents (recomputed per turn).
     status: String,
@@ -1159,6 +1177,7 @@ struct Renderer {
 impl Renderer {
     fn new() -> Self {
         Self {
+            managed: false,
             editor: LineEditor::new(),
             status: String::new(),
             scroll: Vec::new(),
@@ -1175,6 +1194,15 @@ impl Renderer {
             keys: Arc::new(Mutex::new(Vec::new())),
             inbox: VecDeque::new(),
             turn_error: None,
+        }
+    }
+
+    fn poll(&self, wait: Duration) -> io::Result<Option<Event>> {
+        if self.managed {
+            std::thread::sleep(wait);
+            Ok(None)
+        } else {
+            term::poll(wait)
         }
     }
 
@@ -1266,7 +1294,7 @@ impl Renderer {
                 // The model said the user will have to type. The keyboard
                 // is handed over at once only if nothing is being typed:
                 // a half-written message must not end up in a program.
-                if interactive && self.editor.is_empty() {
+                if interactive && !self.managed && self.editor.is_empty() {
                     let _ = self.attach();
                 } else if interactive {
                     self.push_line(
@@ -1456,6 +1484,11 @@ impl Renderer {
     /// scrollback above it. This is the sole routine that upholds the
     /// append-only invariant; see the module docs.
     fn refresh(&mut self) -> io::Result<()> {
+        if self.managed {
+            self.scroll.clear();
+            self.pending.clear();
+            return Ok(());
+        }
         // While a command has the keyboard the terminal is its to write
         // on: there is no live region, and committed lines wait.
         if self.attached() {

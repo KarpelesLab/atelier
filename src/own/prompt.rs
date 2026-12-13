@@ -69,6 +69,7 @@ pub(super) fn describe(live: &Live) -> Vec<String> {
     let client = live.status.as_ref().and_then(|s| s["client"].as_str());
     let what = match record.kind {
         Kind::Terminal => "the terminal interface".to_string(),
+        Kind::Managed => "Atelier Manager".to_string(),
         Kind::Repl => "the line REPL".to_string(),
         Kind::Print => "a --print --continue run".to_string(),
         Kind::Serve => match client {

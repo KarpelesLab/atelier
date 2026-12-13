@@ -17,6 +17,8 @@ usage: atelier manager [list | --json]
 
 Open the live session dashboard. Enter opens the selected session.
 Answer questions, approve tools or send work there. Ctrl-D returns here.
+Press m to send work or n to open a project in the background.
+Use x to close an idle managed session. Leaving Manager keeps sessions running.
 Use list for a text snapshot, or --json for a machine-readable snapshot.
 With redirected input or output, the default is list.";
 
@@ -43,6 +45,8 @@ pub(crate) struct Entry {
     pub jobs: u64,
     pub agents: u64,
     pub preview: String,
+    pub reply: String,
+    pub error: String,
     #[cfg(tui)]
     #[serde(skip)]
     pub live: Option<own::Live>,
@@ -103,6 +107,8 @@ impl Entry {
             jobs: s["jobs"].as_u64().unwrap_or(0),
             agents: s["agents"].as_u64().unwrap_or(0),
             preview,
+            reply: s["reply"].as_str().unwrap_or_default().into(),
+            error: s["error"].as_str().unwrap_or_default().into(),
             #[cfg(tui)]
             live: record.map(|record| own::Live { record, status }),
         }
@@ -195,12 +201,28 @@ impl Board {
             if !entry.preview.is_empty() {
                 println!("         {}", clean(&entry.preview));
             }
+            if !entry.error.is_empty() {
+                println!("         Error   {}", clean(&entry.error));
+            } else if !entry.reply.is_empty() {
+                println!("         Reply   {}", clean(&entry.reply));
+            }
         }
     }
 }
 
 pub(crate) fn run(args: &[String]) -> Result<u8> {
     match args {
+        #[cfg(tui)]
+        [s] if s == "--host" => {
+            // stdout is a startup handshake only. Losing the dashboard
+            // does not end a managed session.
+            use std::io::Write;
+            let result = crate::app::finish(host());
+            if let Err(e) = &result {
+                let _ = writeln!(std::io::stdout(), "{}", json!({"error":format!("{e:#}")}));
+            }
+            return result.map(|_| 0);
+        }
         [] if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
             #[cfg(tui)]
             crate::tui::manager::run()?;
@@ -217,4 +239,74 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+/// A background session owns its project exactly as a terminal would. Do
+/// not start any project code before the coordinator grants the claim.
+#[cfg(tui)]
+fn host() -> Result<()> {
+    let root = std::env::current_dir()?;
+    match own::start(&root, own::Kind::Managed, None, false)? {
+        own::Start::Go { .. } => {}
+        own::Start::InUse(live) => anyhow::bail!("Project already open · pid {}", live.record.pid),
+        _ => anyhow::bail!("Could not claim project"),
+    }
+    let mut session = crate::app::with_local(crate::app::open_session(false, None)?, false)?;
+    session.resume();
+    session.start_hooks(false);
+    crate::tui::run_session(session, true)
+}
+
+#[cfg(tui)]
+pub(crate) fn launch(path: &str) -> Result<std::sync::mpsc::Receiver<Result<u32>>> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    ensure!(
+        !coord::disabled(),
+        "coordinator disabled by {}",
+        coord::ENV_DISABLE
+    );
+    let project = match path {
+        "" => std::env::current_dir()?,
+        "~" => std::env::var_os("HOME").context("HOME is unset")?.into(),
+        _ if path.starts_with("~/") => {
+            Path::new(&std::env::var_os("HOME").context("HOME is unset")?).join(&path[2..])
+        }
+        _ => Path::new(path).to_owned(),
+    }
+    .canonicalize()
+    .context("opening project directory")?;
+    ensure!(project.is_dir(), "choose a directory");
+    let dir = std::path::absolute(coord::runtime_dir().context("no coordinator directory")?)?;
+    let mut child = Command::new(crate::app::helper_exe()?)
+        .args(["manager", "--host"])
+        .env(coord::ENV_DIR, dir)
+        .current_dir(project)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting managed session")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut started = || -> Result<u32> {
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("piped stdout")).read_line(&mut line)?;
+            let response: Value =
+                serde_json::from_str(&line).context("no startup reply from managed session")?;
+            ensure!(
+                response["ready"] == true,
+                "{}",
+                response["error"]
+                    .as_str()
+                    .unwrap_or("could not open project")
+            );
+            Ok(child.id())
+        };
+        let _ = tx.send(started());
+        let _ = child.wait();
+    });
+    Ok(rx)
 }

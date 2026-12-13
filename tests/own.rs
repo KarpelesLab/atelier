@@ -3312,3 +3312,108 @@ fn manager_opens_a_waiting_approval_and_leaves_the_decision_to_the_user() {
     owner.line("/quit");
     assert_eq!(owner.exit(), 0);
 }
+
+/// Keep a detached owner from outliving a failed test.
+struct Managed<'a>(&'a Path);
+
+impl Drop for Managed<'_> {
+    fn drop(&mut self) {
+        if let Some(owner) = record(self.0)
+            && owner["kind"] == "managed"
+            && let Some(socket) = owner["socket"].as_str()
+            && let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket)
+        {
+            let request = json!({"id":1,"jsonrpc":"2.0","method":"session/yield","params":{"by":"test cleanup"}});
+            let _ = writeln!(stream, "{request}");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline && record(self.0).is_some() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[test]
+fn manager_launches_a_session_that_survives_the_dashboard_and_closes_only_when_idle() {
+    let mock = echo();
+    let dir = project("launch");
+    let _guard = Managed(&dir);
+    let mut first = Term::start(&mock, &dir, &["manager"]);
+    first.wait_for("Atelier Manager");
+    first.keys(b"n\r");
+    first.wait_for("Managed session ready");
+    let owner = record(&dir).unwrap();
+    assert_eq!(owner["kind"], "managed");
+    first.keys(b"n\r");
+    first.wait_for("Project already open");
+    assert_eq!(record(&dir).unwrap(), owner);
+    first.line("mhello");
+    first.wait_for("Sent to pid");
+    first.wait_for("Last reply   re: hello");
+    first.keys(b"q");
+    assert_eq!(first.exit(), 0);
+    let view = board(&mock, &dir);
+    assert_eq!(view["sessions"][0]["pid"], owner["pid"]);
+    assert_eq!(view["sessions"][0]["kind"], "managed");
+
+    let mut second = Term::start(&mock, &dir, &["manager"]);
+    second.wait_for("Last prompt   hello");
+    second.keys(b"\r");
+    second.wait_for("remote control of the session");
+    second.wait_for("re: hello");
+    let mut other = Term::start(&mock, &dir, &["manager"]);
+    other.wait_for("Last prompt   hello");
+    other.keys(b"xy");
+    other.wait_for("session is busy or has attached clients");
+    other.keys(b"q");
+    assert_eq!(other.exit(), 0);
+    second.keys(b"\x04");
+    second.wait_for("Back in Manager");
+    second.keys(b"x");
+    second.wait_for("y confirm");
+    second.keys(b"y");
+    second.wait_for("Closing managed session");
+    wait_until("managed project released", || record(&dir).is_none());
+    second.keys(b"q");
+    assert_eq!(second.exit(), 0);
+}
+
+#[test]
+fn manager_can_leave_a_question_pending_and_answer_it_on_return() {
+    let mock = Mock::scripted(|_, body| {
+        if after_tool(body) {
+            return answer("selected project ready");
+        }
+        tool_calls(&[(
+            "q",
+            "ask",
+            json!({"question":"Select a project", "options":["A", "B"]}),
+        )])
+    });
+    let dir = project("waiting");
+    let _guard = Managed(&dir);
+    let mut first = Term::start(&mock, &dir, &["manager"]);
+    first.wait_for("Atelier Manager");
+    first.keys(b"n\r");
+    first.wait_for("Managed session ready");
+    first.line("mprojects");
+    first.wait_for("Select a project");
+    first.keys(b"xy");
+    first.wait_for("session is busy or has attached clients");
+    first.keys(b"q");
+    assert_eq!(first.exit(), 0);
+
+    let mut next = Term::start(&mock, &dir, &["manager"]);
+    next.wait_for("Select a project");
+    next.keys(b"w\r");
+    next.wait_for("? Select a project");
+    next.line("2");
+    next.wait_for("selected project ready");
+    next.keys(b"\x04");
+    next.wait_for("Last reply   selected project ready");
+    next.keys(b"xy");
+    next.wait_for("Closing managed session");
+    wait_until("managed session gone", || record(&dir).is_none());
+    next.keys(b"q");
+    assert_eq!(next.exit(), 0);
+}

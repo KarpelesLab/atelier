@@ -282,7 +282,7 @@ pub(super) fn answer_given(answer: &Answer) -> (Value, String) {
 /// [`TuiUi`]'s approval prompt between turns, where the keyboard is read
 /// here: the keys, and the remotes' answers, whichever comes first.
 pub(super) fn ask_approval(ui: &mut TuiUi<'_>, tool: &str, arguments: &str) -> Approval {
-    use super::term::{self, Event};
+    use super::term::Event;
     let asked = remote::request("approval/request", || approval_params(tool, arguments));
     let settle = |by: Option<u64>, approval: &Approval| {
         if let Some(asked) = &asked {
@@ -297,7 +297,7 @@ pub(super) fn ask_approval(ui: &mut TuiUi<'_>, tool: &str, arguments: &str) -> A
             let _ = ui.r.refresh();
             return approval;
         }
-        match term::poll(super::KEY_POLL) {
+        match ui.r.poll(super::KEY_POLL) {
             Ok(Some(Event::Key(k))) => {
                 if let Some(approval) = super::approval_key(k) {
                     settle(None, &approval);
@@ -315,7 +315,7 @@ pub(super) fn ask_approval(ui: &mut TuiUi<'_>, tool: &str, arguments: &str) -> A
 
 /// The same for a question asked between turns.
 pub(super) fn ask_user(ui: &mut TuiUi<'_>, question: &Question) -> Option<Answer> {
-    use super::term::{self, Event};
+    use super::term::Event;
     let asked = remote::request("question/request", || events::question(question));
     let settle = |by: Option<u64>, answer: &Answer| {
         if let Some(asked) = &asked {
@@ -337,7 +337,7 @@ pub(super) fn ask_user(ui: &mut TuiUi<'_>, question: &Question) -> Option<Answer
             let _ = ui.r.refresh();
             return Some(answer);
         }
-        match term::poll(super::KEY_POLL) {
+        match ui.r.poll(super::KEY_POLL) {
             Ok(Some(Event::Key(k))) => {
                 if let Some(answer) = super::question_key(ui.r, k) {
                     settle(None, &answer);

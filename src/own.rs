@@ -96,6 +96,8 @@ pub const YIELD_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub enum Kind {
     /// The terminal interface.
     Terminal,
+    /// A session hosted by Atelier Manager, controlled through remotes.
+    Managed,
     /// The line REPL: input that is not a terminal, or a build without the
     /// interface.
     Repl,
@@ -111,6 +113,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Terminal => "terminal",
+            Kind::Managed => "managed",
             Kind::Repl => "repl",
             Kind::Print => "print",
             Kind::Serve => "serve",
@@ -266,6 +269,17 @@ mod imp {
         }
         let status = hub::ask(record, "owner/status", Value::Null).ok()?;
         record.matches(&status).then_some(status)
+    }
+
+    #[cfg(tui)]
+    pub(crate) fn close_managed(record: &Record) -> Result<()> {
+        // The owner also checks the complete record and refuses a busy session.
+        anyhow::ensure!(
+            record.kind == Kind::Managed,
+            "only managed sessions can be closed"
+        );
+        hub::ask(record, "managed/close", serde_json::to_value(record)?)?;
+        Ok(())
     }
 
     /// A connection to the socket of the owner `record` describes.
@@ -658,9 +672,17 @@ mod imp {
         // Without a coordinator nobody says whose the session is: the run
         // starts as if it were alone.
         let Some(link) = claims::Link::open(root) else {
+            anyhow::ensure!(
+                kind != Kind::Managed,
+                "a managed session requires the coordinator"
+            );
             return Ok(Start::Go { took_over: false });
         };
         let mut seat = Seat::new(link, kind);
+        anyhow::ensure!(
+            kind != Kind::Managed || seat.record.socket.is_some(),
+            "could not create the managed session's socket"
+        );
         let mut took_over = false;
         loop {
             let live = match seat.claim()? {
@@ -669,6 +691,7 @@ mod imp {
                     return Ok(Start::Go { took_over });
                 }
                 Claimed::Unknown(why) => {
+                    anyhow::ensure!(kind != Kind::Managed, "cannot claim this project: {why}");
                     eprintln!(
                         "atelier: the coordinator cannot be reached ({why}): whether another \
                          atelier is running in this directory is not known. Starting."

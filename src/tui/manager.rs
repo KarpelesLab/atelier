@@ -21,7 +21,7 @@ const SELECTED: &str = "\x1b[1;7m";
 
 struct Draft {
     label: String,
-    target: Live,
+    target: Option<Live>,
     turn: Option<u64>,
     input: LineEditor,
 }
@@ -32,6 +32,9 @@ struct Panel {
     selected: usize,
     note: String,
     draft: Option<Draft>,
+    confirm: Option<crate::own::Record>,
+    launching: Option<mpsc::Receiver<Result<u32>>>,
+    focus: Option<u32>,
 }
 
 impl Panel {
@@ -48,6 +51,16 @@ impl Panel {
                 })
             })
             .unwrap_or_else(|| self.selected.min(board.sessions.len().saturating_sub(1)));
+        if self.draft.is_none()
+            && self.confirm.is_none()
+            && let Some(pid) = self.focus
+            && let Some(index) = board.sessions.iter().position(|e| e.pid == pid && e.remote)
+        {
+            self.selected = index;
+            self.focus = None;
+            self.note =
+                format!("Managed session ready · pid {pid} · Enter to open or m to send work");
+        }
         self.board = board;
     }
 
@@ -79,17 +92,51 @@ impl Panel {
         let verb = if e.turn.is_some() { "Steer" } else { "Prompt" };
         self.draft = Some(Draft {
             label: format!("{verb} {} · pid {}", e.name, e.pid),
-            target: live.clone(),
+            target: Some(live.clone()),
             turn: e.turn,
             input: LineEditor::new(),
         });
         self.note.clear();
     }
 
+    fn project(&mut self) {
+        if self.launching.is_some() {
+            self.note = "A project is still starting".into();
+            return;
+        }
+        self.note = "Blank opens the current directory and resumes any saved conversation".into();
+        self.draft = Some(Draft {
+            label: "Project directory".into(),
+            target: None,
+            turn: None,
+            input: LineEditor::new(),
+        });
+    }
+
+    fn ask_close(&mut self) {
+        let Some(entry) = self.current() else { return };
+        if let Some(live) = &entry.live
+            && live.record.kind == crate::own::Kind::Managed
+            && entry.remote
+        {
+            let record = live.record.clone();
+            self.note = format!(
+                "Close {} (pid {})?  y confirm · any other key cancels",
+                entry.name, entry.pid
+            );
+            self.confirm = Some(record);
+        } else {
+            self.note = "Only sessions started by Manager can be closed here".into();
+        }
+    }
+
     fn edit(&mut self, key: Key) {
         let Some(draft) = &mut self.draft else { return };
         match key {
-            Key::Esc | Key::Ctrl('c' | 'd') => self.draft = None,
+            Key::Esc | Key::Ctrl('c' | 'd') => {
+                self.draft = None;
+                self.note.clear();
+            }
             Key::Char(c) if !c.is_control() => draft.input.insert(c),
             Key::Backspace => draft.input.backspace(),
             Key::Delete => draft.input.delete(),
@@ -98,13 +145,22 @@ impl Panel {
             Key::Home | Key::Ctrl('a') => draft.input.home(),
             Key::End | Key::Ctrl('e') => draft.input.end(),
             Key::Ctrl('u') => draft.input.clear(),
-            Key::Enter if !draft.input.text().trim().is_empty() => {
+            Key::Enter if draft.target.is_none() || !draft.input.text().trim().is_empty() => {
                 let draft = self.draft.take().unwrap();
-                self.note =
-                    match client::message(&draft.target, draft.turn, draft.input.text().trim()) {
-                        Ok(()) => format!("Sent to pid {}", draft.target.record.pid),
+                let text = draft.input.text();
+                self.note = match draft.target {
+                    None => match crate::manager::launch(text.trim()) {
+                        Ok(rx) => {
+                            self.launching = Some(rx);
+                            "Starting managed session…".into()
+                        }
+                        Err(e) => format!("Cannot start · {e:#}"),
+                    },
+                    Some(target) => match client::message(&target, draft.turn, text.trim()) {
+                        Ok(()) => format!("Sent to pid {}", target.record.pid),
                         Err(e) => format!("Could not confirm delivery · {e:#}"),
-                    };
+                    },
+                };
             }
             _ => {}
         }
@@ -220,6 +276,11 @@ impl Panel {
                         &format!(" {label}   {}", entry.preview),
                     );
                 }
+                if !entry.error.is_empty() {
+                    line(detail + 4, ATTENTION, &format!(" Error   {}", entry.error));
+                } else if !entry.reply.is_empty() {
+                    line(detail + 4, "", &format!(" Last reply   {}", entry.reply));
+                }
             }
         } else {
             let why = if self.board.connected {
@@ -227,7 +288,7 @@ impl Panel {
             } else {
                 "Waiting for the coordinator"
             };
-            line(3, "", &format!(" {why}"));
+            line(3, "", &format!(" {why} · press n to open a project"));
         }
         line(
             bottom.saturating_sub(1),
@@ -238,7 +299,15 @@ impl Panel {
             line(
                 bottom.saturating_sub(2),
                 ACCENT,
-                &format!(" {} · Enter send · Esc cancel", draft.label),
+                &format!(
+                    " {} · Enter {} · Esc cancel",
+                    draft.label,
+                    if draft.target.is_some() {
+                        "send"
+                    } else {
+                        "open"
+                    }
+                ),
             );
             let (text, cursor) = draft.input.view(width, 3);
             line(bottom, "", &format!(" › {text}"));
@@ -253,7 +322,7 @@ impl Panel {
                 bottom,
                 term::REVERSE,
                 &pad_to(
-                    " ↑↓ move   w waiting   Enter open   m message   r refresh   q quit",
+                    " ↑↓ move  w waiting  Enter open  m message  n new  x close  r refresh  q quit",
                     width,
                 ),
             );
@@ -281,6 +350,23 @@ pub(crate) fn run() -> Result<()> {
         let screen = ScreenGuard::enter()?;
         let mut previous = String::new();
         let live = loop {
+            if let Some(rx) = &panel.launching {
+                match rx.try_recv() {
+                    Ok(Ok(pid)) => {
+                        panel.focus = Some(pid);
+                        panel.launching = None;
+                        let _ = refresh.try_send(());
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    error => {
+                        panel.note = match error {
+                            Ok(Err(e)) => format!("Cannot start · {e:#}"),
+                            _ => "Session ended before starting".into(),
+                        };
+                        panel.launching = None;
+                    }
+                }
+            }
             match updates.try_recv() {
                 Ok(Ok(board)) => panel.update(board),
                 Ok(Err(e)) => panel.note = format!("{e:#}"),
@@ -298,7 +384,16 @@ pub(crate) fn run() -> Result<()> {
             let Some(Event::Key(key)) = term::poll(Duration::from_millis(100))? else {
                 continue;
             };
-            if panel.draft.is_some() {
+            if let Some(record) = panel.confirm.take() {
+                panel.note = if key == Key::Char('y') {
+                    match crate::own::close_managed(&record) {
+                        Ok(()) => format!("Closing managed session · pid {}", record.pid),
+                        Err(e) => format!("Cannot close · {e:#}"),
+                    }
+                } else {
+                    "Left session running".into()
+                };
+            } else if panel.draft.is_some() {
                 panel.edit(key);
             } else {
                 match key {
@@ -311,6 +406,8 @@ pub(crate) fn run() -> Result<()> {
                         let _ = refresh.try_send(());
                     }
                     Key::Char('m') => panel.compose(),
+                    Key::Char('n') => panel.project(),
+                    Key::Char('x') => panel.ask_close(),
                     Key::Enter => {
                         if let Some(live) = panel
                             .current()

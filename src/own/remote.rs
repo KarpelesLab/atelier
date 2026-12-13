@@ -34,6 +34,10 @@ pub fn serve() -> bool {
     })
 }
 
+pub fn closing() -> bool {
+    hub().is_some_and(|hub| hub.closing())
+}
+
 /// How many remotes are attached.
 pub fn attached() -> usize {
     hub().map_or(0, |hub| hub.remotes())
