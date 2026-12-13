@@ -25,6 +25,7 @@ pub mod auth;
 pub mod claude;
 pub mod cli;
 mod cli_bridge;
+pub mod codex;
 pub mod commands;
 pub mod config;
 pub mod context;

@@ -36,6 +36,12 @@ impl Session {
         let Some(model) = model.filter(|m| *m != self.main_model()) else {
             return TurnModel(None);
         };
+        if self.is_codex() {
+            ui.info(&format!(
+                "model: {model} ignored. Use /model to change the Codex model."
+            ));
+            return TurnModel(None);
+        }
         if self.is_claude() {
             ui.info(&format!(
                 "model: {model} ignored — a per-command model is not supported with the \

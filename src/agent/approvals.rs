@@ -16,7 +16,7 @@
 //! model — which is the main one unless configured, and, signed in with
 //! ChatGPT, the ChatGPT one (as for every role without a model of its own).
 //!
-//! The Claude backend is the exception: there `claude` calls its own models
+//! The CLI backends are the exception. Each CLI calls its own models
 //! and atelier has no endpoint of its own to judge with — the environment's
 //! is a default nobody chose. The reviewer is reachable only when its model
 //! (or the `review` role's) is on a configured `[[provider]]`; otherwise the
@@ -32,7 +32,9 @@
 //! the prompt it was appended to: all of those carry content the user did
 //! not write.
 
-use crate::config::{Backend, Config, Role};
+#[cfg(test)]
+use crate::config::Backend;
+use crate::config::{Config, Role};
 use crate::permissions::reviewer::{self, Context, Endpoint, Failure, Query, Reply};
 use crate::provider::Message;
 use crate::provider::endpoint::ENV_PROVIDER;
@@ -45,9 +47,8 @@ pub(super) struct Reach<'a> {
     pub(super) cfg: &'a Config,
     pub(super) chatgpt: &'a mut Option<ChatgptBackend>,
     pub(super) history: &'a [Message],
-    /// Claude backend: the prompt of the turn in progress (the
-    /// conversation itself is claude's).
-    pub(super) claude_prompt: &'a str,
+    /// CLI backends keep the conversation themselves. This is the current prompt.
+    pub(super) cli_prompt: &'a str,
     /// Whether a complex command gets a pre-flight summary at its prompt
     /// (see [`crate::preflight`]), sent the way a review is.
     pub(super) preflight: bool,
@@ -57,10 +58,10 @@ impl Reach<'_> {
     /// Run `with` with a [`reviewer::Host`] over what was lent.
     pub(super) fn host<T>(&mut self, with: impl FnOnce(&mut reviewer::Host) -> T) -> T {
         let (cfg, chatgpt) = (self.cfg, &mut *self.chatgpt);
-        let (history, claude_prompt) = (self.history, self.claude_prompt);
+        let (history, cli_prompt) = (self.history, self.cli_prompt);
         with(&mut reviewer::Host {
             call: &mut |query| call(cfg, chatgpt, query),
-            context: &|| context(history, claude_prompt),
+            context: &|| context(history, cli_prompt),
             preflight: self.preflight,
         })
     }
@@ -104,14 +105,14 @@ fn endpoint(
     chatgpt: &mut Option<ChatgptBackend>,
     model: Option<&str>,
 ) -> Result<Endpoint, Failure> {
-    if matches!(cfg.backend, Backend::Claude { .. }) {
+    if cfg.backend.is_cli() {
         let target = model
             .or_else(|| cfg.own_model(Role::Review))
             .map(|spec| cfg.resolve(spec))
             .filter(|target| target.provider.name != ENV_PROVIDER);
         return target.map(Endpoint::Chat).ok_or_else(|| {
             Failure::Unreachable(
-                "with the Claude backend it needs a model of its own on a configured \
+                "with a CLI backend it needs a model of its own on a configured \
                  [[provider]] — set [permissions.reviewer] model = \"provider/model\" (or \
                  [models] review). Calls that need approval are asked about, or refused where \
                  nobody can be asked, as without it"
@@ -144,7 +145,7 @@ fn endpoint(
 
 /// The reviewer's view of the conversation: the user's last prompt and the
 /// assistant's last text (see the module docs for what is left out).
-pub(super) fn context(history: &[Message], claude_prompt: &str) -> Context {
+pub(super) fn context(history: &[Message], cli_prompt: &str) -> Context {
     let said = |role: &'static str| {
         (history.iter().rev())
             .filter(move |m| m.role == role && !m.content.trim().is_empty())
@@ -152,7 +153,7 @@ pub(super) fn context(history: &[Message], claude_prompt: &str) -> Context {
     };
     let prompt = said("user")
         .find(|text| users_own(text))
-        .unwrap_or(claude_prompt);
+        .unwrap_or(cli_prompt);
     // A hook's context block rides at the end of the prompt it was run for.
     let prompt = match prompt.find("\n\n<hook-context>") {
         Some(at) => &prompt[..at],

@@ -108,9 +108,21 @@ impl Process {
 
     pub fn write(&mut self, v: &Value) -> Result<()> {
         let stdin = self.stdin.as_mut().context("child stdin closed")?;
-        writeln!(stdin, "{v}")
+        stdin
+            .write_all(format!("{v}\n").as_bytes())
             .and_then(|_| stdin.flush())
             .with_context(|| format!("writing to {}{}", self.name, self.stderr_note()))
+    }
+
+    /// Closing stdin gives a server a chance to flush its transcript and
+    /// release the thread for an immediate resume. Drop still reaps a
+    /// child that ignores EOF.
+    pub fn close(&mut self) {
+        self.stdin.take();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub fn stderr_note(&self) -> String {

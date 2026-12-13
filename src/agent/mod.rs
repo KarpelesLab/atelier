@@ -44,6 +44,7 @@ use serde_json::Value;
 
 use crate::auth;
 use crate::claude::{self, Bridge};
+use crate::codex;
 use crate::config::{Backend, Config, Role};
 use crate::context::{ContextItem, ContextProvider};
 use crate::coord;
@@ -528,6 +529,14 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 ui.info(&l);
             }
         }
+        "/models" if session.is_codex() => match session.codex_models() {
+            Ok(lines) => {
+                for line in lines {
+                    ui.info(&line);
+                }
+            }
+            Err(e) => ui.info(&format!("{e:#}")),
+        },
         "/models" if session.is_claude() => {
             for line in session.claude_models(ui) {
                 ui.info(&line);
@@ -538,6 +547,11 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 ui.info(&line);
             }
         }
+        "/providers" | "/effort" if session.is_codex() => {
+            ui.info(
+                "Codex manages its providers and reasoning settings. Use /model to select a model.",
+            );
+        }
         "/providers" | "/effort" if session.is_claude() => {
             ui.info("not used with the Claude backend: claude calls its own models");
         }
@@ -545,7 +559,7 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             let (context, output) = session.usage();
             let cfg = session.config();
             for line in
-                crate::usage::session_report(cfg.prices(), session.is_claude(), context, output)
+                crate::usage::session_report(cfg.prices(), session.is_cli(), context, output)
             {
                 ui.info(&line);
             }
@@ -593,13 +607,18 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 ui.info(&format!("model set to {name}"));
                 if session.is_claude() {
                     ui.info("claude restarts with it before the next message, resuming this conversation");
-                } else if let Some(suffix) = session.config().stray_variant(name) {
+                } else if !session.is_codex()
+                    && let Some(suffix) = session.config().stray_variant(name)
+                {
                     ui.info(&format!(
                         "note: '{suffix}' is not a known variant, so it is sent as part of the model name"
                     ));
                 }
             }
         },
+        "/login" | "/logout" if session.is_codex() => {
+            ui.info("Use `codex login` or `codex logout` to manage Codex authentication.");
+        }
         "/login" | "/logout" if session.is_claude() => {
             ui.info("not used with the Claude backend: claude signs in on its own (run `claude` to manage it)");
         }
@@ -627,6 +646,9 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             ui.info("signed out — using the configured endpoint");
         }
         "/tools" => {
+            if session.is_codex() {
+                ui.info("Codex has native tools in addition to the atelier tools listed here.");
+            }
             if session.is_claude() {
                 ui.info(
                     "Claude backend: claude uses its own tools plus the configured MCP servers.",
@@ -1064,6 +1086,9 @@ pub struct Session {
     /// relaunch it) and the Claude session it continues.
     claude: Option<Bridge>,
     claude_session: Option<String>,
+    /// A live Codex app-server and the thread to continue on a relaunch.
+    codex: Option<codex::Bridge>,
+    codex_thread: Option<String>,
     /// The MCP config or model changed: relaunch claude before the next turn — but
     /// only once no background task is running in it.
     claude_restart: bool,
@@ -1086,11 +1111,11 @@ pub struct Session {
     hooks_started: bool,
     /// Context `session_start` hooks supplied, waiting for the first prompt.
     hook_context: Option<String>,
-    /// Claude backend: the last turn's final answer, for `turn_end` hooks.
-    claude_answer: Option<String>,
-    /// Claude backend: the prompt of the turn in progress, for the approval
-    /// reviewer (the conversation itself is claude's to keep).
-    claude_prompt: String,
+    /// CLI backends: the last turn's final answer, for `turn_end` hooks.
+    cli_answer: Option<String>,
+    /// CLI backends: the prompt of the turn in progress, for the approval
+    /// reviewer (the CLI owns the conversation).
+    cli_prompt: String,
     /// Whether the project's `atelier.toml` may run commands and grant
     /// access (see [`trust`]); `settings` holds the file as written, and
     /// whatever acts on its gated parts asks this first.
@@ -1190,8 +1215,8 @@ impl Session {
             hooks,
             hooks_started: false,
             hook_context: None,
-            claude_answer: None,
-            claude_prompt: String::new(),
+            cli_answer: None,
+            cli_prompt: String::new(),
             cfg,
             root,
             tools,
@@ -1220,6 +1245,8 @@ impl Session {
             fstate: FileState::new(),
             claude: None,
             claude_session: None,
+            codex: None,
+            codex_thread: None,
             claude_restart: false,
             quit_warned: false,
             local: None,
@@ -1308,8 +1335,11 @@ impl Session {
     /// have the server load the model, and make it the main model.
     pub fn use_local(&mut self, ui: &mut dyn Ui) -> Result<()> {
         use crate::local;
-        if self.is_claude() {
-            anyhow::bail!("the Claude backend runs claude's own models; start without --claude");
+        if self.is_cli() {
+            anyhow::bail!(
+                "{} runs its own models. Start atelier without a CLI backend to use a local model.",
+                self.backend_name()
+            );
         }
         let user = Settings::load_user().unwrap_or_default();
         let wanted = local::Model::configured(&user);
@@ -1500,6 +1530,19 @@ impl Session {
         matches!(self.cfg.backend, Backend::Claude { .. })
     }
 
+    pub fn is_codex(&self) -> bool {
+        matches!(self.cfg.backend, Backend::Codex { .. })
+    }
+
+    pub fn is_cli(&self) -> bool {
+        self.cfg.backend.is_cli()
+    }
+
+    /// The thread kept in Codex's own store, for session/history.
+    pub fn codex_thread(&self) -> Option<&str> {
+        self.codex_thread.as_deref()
+    }
+
     /// Background tasks (subagents, background shells) running in claude.
     /// Always 0 for the OpenAI backend.
     pub fn background_tasks(&self) -> usize {
@@ -1600,7 +1643,8 @@ impl Session {
 
     /// Model requests the latest prompt took (a tool loop is one per batch
     /// of tool calls, plus the final answer). With the Claude backend, the
-    /// assistant messages claude reported.
+    /// assistant messages claude reported. With Codex, the number of distinct
+    /// usage reports, or one per turn when no usage was reported.
     pub fn steps(&self) -> u32 {
         self.steps
     }
@@ -1627,6 +1671,9 @@ impl Session {
             *model = Some(name.to_string());
             self.cfg.model = name.to_string();
             self.claude_restart = true;
+        } else if let Backend::Codex { model, .. } = &mut self.cfg.backend {
+            *model = Some(name.to_string());
+            self.cfg.model = name.to_string();
         } else if let Some(cg) = self.chatgpt.as_mut() {
             cg.model = name.to_string();
         } else {
@@ -1694,6 +1741,14 @@ impl Session {
     /// Load a previously-saved conversation for this project (for `--continue`).
     /// Returns a one-line description of what was restored.
     pub fn resume(&mut self) -> String {
+        if self.is_codex() {
+            self.codex = None;
+            self.codex_thread = crate::session::load_codex(&self.root);
+            return match &self.codex_thread {
+                Some(id) => format!("resuming Codex thread {id}"),
+                None => "no saved Codex thread, starting fresh".into(),
+            };
+        }
         if self.is_claude() {
             self.claude_session = crate::session::load_claude(&self.root);
             return match &self.claude_session {
@@ -1729,6 +1784,8 @@ impl Session {
         self.fstate.forget_dirs();
         self.claude = None;
         self.claude_session = None;
+        self.codex = None;
+        self.codex_thread = None;
         if !self.unsaved {
             let _ = crate::session::clear(&self.root);
         }
@@ -1847,6 +1904,9 @@ impl Session {
     /// Re-decide whether the MCP tools are advertised one by one or
     /// deferred, now that the set of them changed (see `mcp::deferred`).
     fn mcp_defer(&mut self) -> Option<mcp::deferred::Deferral> {
+        // A Codex relay advertises a snapshot of the registry. Rebuild
+        // it when the configured tools change, resuming the same thread.
+        self.codex = None;
         let budget = self.layered().defaults.mcp_tool_budget;
         let budget = budget.unwrap_or(mcp::deferred::DEFAULT_TOOL_BUDGET);
         mcp::deferred::apply(&mut self.tools, &self.mcp_catalog, budget)
@@ -2141,6 +2201,9 @@ impl Session {
 
     /// One pass of the loop: from a user message to the model's answer.
     fn run_once(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
+        if self.is_codex() {
+            return self.send_codex(user_input, ui);
+        }
         if self.is_claude() {
             return self.send_claude(user_input, ui);
         }
@@ -2463,6 +2526,85 @@ impl Session {
         s
     }
 
+    /// Both CLIs keep context in their own transcript.
+    fn cli_text(&mut self, user_input: &str) -> String {
+        self.cli_prompt = user_input.to_string();
+        match self.gather_context() {
+            Some(ctx) => format!("<atelier-context>\n{ctx}\n</atelier-context>\n\n{user_input}"),
+            None => user_input.to_string(),
+        }
+    }
+
+    fn codex_models(&mut self) -> Result<Vec<String>> {
+        let Backend::Codex { bin, model } = &self.cfg.backend else {
+            unreachable!()
+        };
+        match &mut self.codex {
+            Some(bridge) => bridge.models(Some(&self.cfg.model)),
+            None => codex::Bridge::spawn(bin, &self.root, Vec::new())?.models(model.as_deref()),
+        }
+    }
+
+    fn send_codex(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
+        if self.max_steps.is_some() {
+            anyhow::bail!(
+                "Codex app-server cannot enforce --max-turns. Remove the limit or use atelier's own loop."
+            );
+        }
+        let Backend::Codex { bin, model } = &self.cfg.backend else {
+            unreachable!()
+        };
+        let model = model.clone();
+        let mut bridge = match self.codex.take() {
+            Some(bridge) => bridge,
+            None => {
+                let mut bridge = codex::Bridge::spawn(bin, &self.root, self.tools.specs())?;
+                let (id, serving) = bridge.open(
+                    &self.root,
+                    self.codex_thread.as_deref(),
+                    model.as_deref(),
+                    self.mode,
+                )?;
+                if !self.unsaved
+                    && self.codex_thread.as_deref() != Some(&id)
+                    && let Err(e) = crate::session::save_codex(&self.root, &id)
+                {
+                    ui.notice(&format!("could not save Codex thread id: {e:#}"));
+                }
+                self.codex_thread = Some(id);
+                if let Some(serving) = serving {
+                    self.cfg.model = serving;
+                }
+                bridge
+            }
+        };
+        let text = self.cli_text(user_input);
+        let thread = self.codex_thread.as_deref().expect("opened above");
+        let mut turn = codex::Turn::new(
+            thread,
+            model.as_deref(),
+            self.mode,
+            &text,
+            &self.pending_images,
+        );
+        self.pending_images.clear();
+        let result = bridge.turn(&mut turn, ui, &mut self.runner());
+        self.steps += turn.steps.max(1);
+        if turn.context > 0 {
+            self.usage_ctx = turn.context;
+        }
+        self.usage_out += turn.output;
+        self.cli_answer = Some(turn.answer);
+        if result.is_ok() {
+            self.codex = Some(bridge);
+        } else {
+            // Resume on the next message. A failed request may never have
+            // reached the model, so include the context again.
+            self.last_ctx.clear();
+        }
+        result
+    }
+
     /// One user turn under the Claude backend: the CLI runs the agent loop;
     /// atelier contributes the per-turn context and renders the events.
     ///
@@ -2471,12 +2613,7 @@ impl Session {
     fn send_claude(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
         self.launch_claude(ui)?;
         self.quit_warned = false;
-        self.claude_prompt = user_input.to_string();
-
-        let text = match self.gather_context() {
-            Some(ctx) => format!("<atelier-context>\n{ctx}\n</atelier-context>\n\n{user_input}"),
-            None => user_input.to_string(),
-        };
+        let text = self.cli_text(user_input);
         let images = std::mem::take(&mut self.pending_images);
         let content = claude::user_content(&text, &images);
 
@@ -2489,7 +2626,7 @@ impl Session {
         // Added up: a `turn_end` hook may run several turns for one prompt.
         let (steps, answer) = (bridge.take_steps(), bridge.take_answer());
         self.steps += steps;
-        self.claude_answer = answer;
+        self.cli_answer = answer;
         self.sync_claude();
         if dead {
             self.claude = None;
@@ -2602,7 +2739,7 @@ impl Session {
                     cfg: &self.cfg,
                     chatgpt: &mut self.chatgpt,
                     history: &self.history,
-                    claude_prompt: &self.claude_prompt,
+                    cli_prompt: &self.cli_prompt,
                     preflight: self.preflight_enabled,
                 }),
             },
@@ -2610,7 +2747,7 @@ impl Session {
     }
 
     /// Gather per-turn context into a single injected block, or `None`, for
-    /// the Claude backend (atelier's own loop uses `gather_turn_context`).
+    /// CLI backends (atelier's own loop uses `gather_turn_context`).
     ///
     /// Providers are prioritized and truncated to a token budget so a large diff
     /// or layout can't crowd out the conversation.
@@ -2633,7 +2770,7 @@ impl Session {
         }
         // Drop items unchanged since last turn so we don't re-send identical
         // context every turn; remember the full snapshot for next time.
-        // Claude keeps the context in its transcript, standing items (the
+        // Each CLI keeps the context in its transcript, standing items (the
         // instruction files) included, so nothing needs restating.
         let delta = crate::context::dedup_items(&self.last_ctx, items);
         self.last_ctx = delta.snapshot;
@@ -2660,11 +2797,7 @@ impl Session {
 
     /// Keep the `session` object hooks receive current (`/model`, `/login`).
     fn describe_to_hooks(&mut self) {
-        let backend = match (self.is_claude(), &self.chatgpt) {
-            (true, _) => "claude",
-            (false, Some(_)) => "chatgpt",
-            (false, None) => "openai",
-        };
+        let backend = self.backend_name();
         let model = match &self.chatgpt {
             Some(cg) => cg.model.clone(),
             None => self.cfg.model.clone(),
@@ -2691,8 +2824,8 @@ impl Session {
 
     /// The final answer of the turn that just ended, for `turn_end` hooks.
     fn last_answer(&mut self) -> String {
-        if self.is_claude() {
-            return self.claude_answer.take().unwrap_or_default();
+        if self.is_cli() {
+            return self.cli_answer.take().unwrap_or_default();
         }
         let last = self.history.iter().rev().find(|m| m.role == "assistant");
         last.map(|m| m.content.clone()).unwrap_or_default()
@@ -2849,7 +2982,7 @@ impl Drop for Session {
 /// Runs tool calls against the session: approval policy (prompting through
 /// the caller's [`Ui`]), then execution confined to the project root. Used by
 /// atelier's own loop, and — as the [`ToolHost`](claude::ToolHost) — for
-/// the tools atelier offers claude.
+/// the tools atelier offers to CLI backends.
 struct ToolRunner<'a> {
     tools: &'a ToolRegistry,
     root: &'a std::path::Path,
@@ -3052,7 +3185,7 @@ impl ToolRunner<'_> {
 
 impl claude::ToolHost for ToolRunner<'_> {
     fn permit(&mut self, req: crate::permissions::Request, ui: &mut dyn Ui) -> Result<(), String> {
-        // claude's own tools get the `permission_request` hooks too.
+        // The CLI's own tools get the `permission_request` hooks too.
         let req = crate::permissions::Request {
             hooks: Some(self.hooks),
             ..req
@@ -3445,7 +3578,9 @@ const REPL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 ///
 /// Used for headless runs and until the inline TUI (M2) lands.
 pub fn repl(mut session: Session) -> Result<()> {
-    if session.is_claude() {
+    if session.is_codex() {
+        eprintln!("atelier — Codex backend (your Codex CLI)");
+    } else if session.is_claude() {
         eprintln!("atelier — Claude backend (your Claude Code CLI)");
     } else {
         eprintln!(

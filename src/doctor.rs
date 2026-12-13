@@ -41,7 +41,7 @@ use crate::trust::{State, Trust};
 use crate::{agents, auth, commands, context, coord, headless, mcp, memory, provider, skills};
 
 const USAGE: &str = "\
-usage: atelier doctor [--json] [--offline] [--mcp] [--claude]
+usage: atelier doctor [--json] [--offline] [--mcp] [--claude | --codex]
 
 Check the setup atelier would run with in this directory.
 
@@ -49,6 +49,7 @@ Check the setup atelier would run with in this directory.
       --offline    make no network request (skip the endpoint checks)
       --mcp        start the configured MCP servers and report on each
       --claude     check the Claude Code backend (as ATELIER_BACKEND=claude)
+      --codex      check the Codex backend (as ATELIER_BACKEND=codex)
 
 exit status: 0 nothing failed (warnings included), 1 a check failed, 2 usage";
 
@@ -146,6 +147,7 @@ struct Options {
     offline: bool,
     mcp: bool,
     claude: bool,
+    codex: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -156,13 +158,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--offline" => opts.offline = true,
             "--mcp" => opts.mcp = true,
             "--claude" => opts.claude = true,
+            "--codex" => opts.codex = true,
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if opts.claude && opts.codex {
+        return Err("choose one of --claude and --codex".into());
     }
     Ok(opts)
 }
 
-/// `atelier doctor [--json] [--offline] [--mcp] [--claude]`: print the
+/// `atelier doctor [--json] [--offline] [--mcp] [--claude | --codex]`: print the
 /// checklist and return the exit status.
 pub fn run_command(args: &[String]) -> u8 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -211,7 +217,7 @@ fn examine(root: &Path, opts: &Options) -> Report {
 
     let settings = check_settings(&mut report, root);
     let cfg = check_backend(&mut report, &settings, opts);
-    if !matches!(cfg.backend, Backend::Claude { .. }) {
+    if !cfg.backend.is_cli() {
         check_endpoint(&mut report, &cfg, opts.offline);
     }
     check_instructions(&mut report, root);
@@ -389,30 +395,40 @@ fn remove(doc: &mut Value, path: &[Step]) -> bool {
 /// Returns the configuration, resolved the way `main` resolves it.
 fn check_backend(report: &mut Report, settings: &Settings, opts: &Options) -> Config {
     let set = |key: &str| std::env::var(key).is_ok_and(|v| !v.is_empty());
-    let mut cfg = Config::from_env(opts.claude);
-
-    if let Backend::Claude { bin, model, .. } = &cfg.backend {
-        let why = if opts.claude {
-            "--claude"
+    let flag = opts
+        .claude
+        .then_some("claude")
+        .or(opts.codex.then_some("codex"));
+    let mut cfg = Config::from_env_for(flag);
+    let cli = match &cfg.backend {
+        Backend::Claude { bin, model, .. } => {
+            Some(("Claude Code", "claude", "ATELIER_CLAUDE_BIN", bin, model))
+        }
+        Backend::Codex { bin, model } => Some(("Codex", "codex", "ATELIER_CODEX_BIN", bin, model)),
+        Backend::OpenAi => None,
+    };
+    if let Some((name, command, variable, bin, model)) = cli {
+        let why = if flag.is_some() {
+            format!("--{command}")
         } else {
-            "ATELIER_BACKEND=claude"
+            format!("ATELIER_BACKEND={command}")
         };
         match on_path(bin) {
             Some(path) => report.ok(
                 "backend",
-                format!("Claude Code CLI at {} ({why})", path.display()),
+                format!("{name} CLI at {} ({why})", path.display()),
             ),
             None => report.add(
                 "backend",
                 Status::Fail,
-                format!("Claude Code CLI ({why}), but `{bin}` is not on PATH (ATELIER_CLAUDE_BIN names it)"),
+                format!("{name} CLI ({why}), but `{bin}` is not on PATH ({variable} names it)"),
             ),
         }
         report.ok(
             "model",
             match model {
-                Some(m) => format!("{m} (ATELIER_MODEL, passed to claude as --model)"),
-                None => "chosen by claude (ATELIER_MODEL is not set)".to_string(),
+                Some(m) => format!("{m} (ATELIER_MODEL, passed to {command})"),
+                None => format!("chosen by {command} (ATELIER_MODEL is not set)"),
             },
         );
         return cfg;

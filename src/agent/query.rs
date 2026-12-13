@@ -263,8 +263,10 @@ impl Session {
     }
 
     /// The backend as the protocol names it.
-    fn backend_name(&self) -> &'static str {
-        if self.is_claude() {
+    pub(crate) fn backend_name(&self) -> &'static str {
+        if self.is_codex() {
+            "codex"
+        } else if self.is_claude() {
             "claude"
         } else if self.chatgpt.is_some() {
             "chatgpt"
@@ -295,7 +297,7 @@ impl Session {
             "roles": [],
             "variants": [],
         });
-        if self.is_claude() {
+        if self.is_cli() {
             data["current"] = current;
             return data;
         }
@@ -412,7 +414,7 @@ impl Session {
     pub fn usage_data(&self) -> Value {
         let (context, output) = self.usage();
         let prices = self.config().prices();
-        let mut data = crate::usage::session_data(prices, self.is_claude(), context, output);
+        let mut data = crate::usage::session_data(prices, self.is_cli(), context, output);
         data["backend"] = self.backend_name().into();
         data
     }

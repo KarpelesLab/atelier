@@ -230,9 +230,8 @@ impl Session {
     /// Ask whether `condition` holds. `None` when the user stopped the
     /// request; an error when the judge cannot be reached or understood.
     fn judge(&mut self, condition: &str, answer: &str, ui: &mut dyn Ui) -> Result<Option<Verdict>> {
-        let reply = if self.is_claude() {
-            // claude's transcript is its own; `answer` is all atelier has
-            // of it, and claude does not need to be told what it just said.
+        let reply = if self.is_cli() {
+            // The CLI already has the full transcript, including the answer.
             let question = format!("{SELF_CHECK}\n\nGoal: {condition}");
             self.run_once(&question, &mut Unseen(ui))
                 .context("checking the goal")?;

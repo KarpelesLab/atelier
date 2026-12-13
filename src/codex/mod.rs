@@ -1,0 +1,318 @@
+//! Drive the user's Codex CLI over the app-server v2 stdio protocol.
+//! Each line is a JSON-RPC message without the jsonrpc field. Requests can
+//! travel both ways, with independent id spaces. The CLI owns login, the
+//! agent loop and thread storage. See docs/codex.md.
+
+mod events;
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::agent::Ui;
+#[cfg(unixlike)]
+use crate::cli_bridge::host;
+use crate::cli_bridge::{Incoming, Process, ToolHost};
+use crate::permissions::Mode;
+use crate::provider::ToolSpec;
+
+const POLL: Duration = Duration::from_millis(50);
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum Event {
+    Message(Value),
+    #[cfg(unixlike)]
+    Tool(host::ToolRequest),
+}
+
+/// One app-server per conversation. The server returns the thread id before
+/// the first turn, so even a failed turn can be continued.
+pub(crate) struct Bridge {
+    process: Process,
+    next_id: u64,
+    pending: VecDeque<Event>,
+    #[cfg(unixlike)]
+    relay: Option<host::Host>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.process.close();
+    }
+}
+
+fn input(text: &str, images: &[String]) -> Value {
+    let mut parts: Vec<_> = images
+        .iter()
+        .map(|url| json!({"type":"image", "url":url}))
+        .collect();
+    parts.push(json!({"type":"text", "text":text}));
+    Value::Array(parts)
+}
+
+fn policy(mode: Mode) -> (&'static str, &'static str) {
+    match mode {
+        Mode::Plan => ("read-only", "never"),
+        Mode::AskEdits => ("read-only", "untrusted"),
+        Mode::AutoEdit | Mode::Yolo => ("workspace-write", "untrusted"),
+    }
+}
+
+impl Bridge {
+    pub(crate) fn spawn(bin: &str, root: &Path, tools: Vec<ToolSpec>) -> Result<Self> {
+        let (tx, incoming) = mpsc::channel();
+        #[cfg(unixlike)]
+        let relay = if tools.is_empty() {
+            None
+        } else {
+            Some(host::Host::start(tools, tx.clone())?)
+        };
+        #[cfg(not(unixlike))]
+        let _ = tools;
+        let process = Process::spawn(
+            Command::new(bin).arg("app-server").current_dir(root),
+            "codex",
+            tx,
+            incoming,
+        )
+        .with_context(|| {
+            format!(
+                "launching '{bin} app-server' (install Codex or set ATELIER_CODEX_BIN to its path)"
+            )
+        })?;
+        let mut bridge = Self {
+            process,
+            next_id: 0,
+            pending: VecDeque::new(),
+            #[cfg(unixlike)]
+            relay,
+        };
+        bridge.request("initialize", json!({
+            "clientInfo":{"name":"atelier","title":"atelier","version":env!("CARGO_PKG_VERSION")}
+        }))?;
+        bridge
+            .process
+            .write(&json!({"method":"initialized","params":{}}))?;
+        Ok(bridge)
+    }
+
+    pub(crate) fn models(&mut self, chosen: Option<&str>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let page = self.request("model/list", json!({"cursor":cursor}))?;
+            for entry in page["data"].as_array().context("missing model/list data")? {
+                let Some(name) = entry["model"].as_str().or(entry["id"].as_str()) else {
+                    continue;
+                };
+                let current = chosen.map_or(entry["isDefault"] == true, |c| c == name);
+                let mark = if current { "*" } else { " " };
+                let description = entry["description"].as_str().unwrap_or_default();
+                lines.push(
+                    format!("{mark} {name}  {description}")
+                        .trim_end()
+                        .to_string(),
+                );
+            }
+            if !page["nextCursor"].is_string() || cursor == page["nextCursor"] {
+                return Ok(lines);
+            }
+            cursor = page["nextCursor"].clone();
+        }
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        root: &Path,
+        resume: Option<&str>,
+        model: Option<&str>,
+        mode: Mode,
+    ) -> Result<(String, Option<String>)> {
+        let (sandbox, approval) = policy(mode);
+        let mut params = json!({
+            "cwd":root, "sandbox":sandbox, "approvalPolicy":approval, "approvalsReviewer":"user",
+            "developerInstructions":"The user is talking to you through atelier. A leading <atelier-context> block contains automatically gathered project context. Prefer atelier's MCP tools when available. They use paths relative to the project root and enforce the user's atelier permissions."
+        });
+        if let Some(model) = model {
+            params["model"] = model.into();
+        }
+        #[cfg(unixlike)]
+        if let Some(relay) = &self.relay {
+            let mut entry = relay.mcp_entry()?;
+            // Codex infers stdio from the command.
+            entry.as_object_mut().unwrap().remove("type");
+            entry["required"] = true.into();
+            params["config"] = json!({"mcp_servers":{(host::SERVER_NAME):entry}});
+        }
+        let method = if let Some(id) = resume {
+            params["threadId"] = id.into();
+            params["excludeTurns"] = true.into();
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let reply = self.request(method, params)?;
+        let id = reply["thread"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("codex: missing thread id")?;
+        let model = reply["model"]
+            .as_str()
+            .or(reply["thread"]["model"].as_str());
+        Ok((id.to_owned(), model.map(str::to_owned)))
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        self.process
+            .write(&json!({"id":self.next_id,"method":method,"params":params}))?;
+        Ok(self.next_id)
+    }
+
+    fn read(&self) -> Result<Option<Event>> {
+        match self.process.incoming.recv_timeout(POLL) {
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                bail!("codex app-server exited{}", self.process.stderr_note())
+            }
+            #[cfg(unixlike)]
+            Ok(Incoming::Call(req)) => Ok(Some(Event::Tool(req))),
+            Ok(Incoming::Line(line)) => {
+                let msg = serde_json::from_str(&line).context("invalid JSON from codex")?;
+                Ok(Some(Event::Message(msg)))
+            }
+        }
+    }
+
+    /// Acknowledgements are bounded independently of the model's run time.
+    /// Turn events (including approvals and MCP calls) can race the reply.
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params)?;
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        while Instant::now() < deadline {
+            let Some(event) = self.read()? else { continue };
+            match event {
+                Event::Message(mut msg) if msg["method"].is_null() && msg["id"] == id => {
+                    if let Some(error) = msg.get("error") {
+                        let reason = error["message"].as_str().unwrap_or("request failed");
+                        bail!("codex {method}: {reason}");
+                    }
+                    return Ok(msg
+                        .get_mut("result")
+                        .context("missing codex result")?
+                        .take());
+                }
+                event if matches!(method, "turn/start" | "turn/steer") => {
+                    self.pending.push_back(event)
+                }
+                Event::Message(msg) if !msg["id"].is_null() => self.unavailable(&msg["id"])?,
+                _ => {}
+            }
+        }
+        bail!("codex {method} timed out{}", self.process.stderr_note())
+    }
+
+    fn unavailable(&mut self, id: &Value) -> Result<()> {
+        self.process.write(&json!({"id":id, "error":{"code":-32601, "message":"request not supported by atelier"}}))
+    }
+
+    pub(crate) fn turn(
+        &mut self,
+        turn: &mut events::Turn,
+        ui: &mut dyn Ui,
+        host: &mut dyn ToolHost,
+    ) -> Result<()> {
+        #[cfg(unixlike)]
+        let relay = self.relay.is_some();
+        #[cfg(not(unixlike))]
+        let relay = false;
+        let reply = self.request("turn/start", turn.params.take())?;
+        let id = reply["turn"]["id"]
+            .as_str()
+            .context("codex: missing turn id")?;
+        let mut interrupt = None;
+        loop {
+            if let Some((_, deadline)) = interrupt {
+                if Instant::now() > deadline {
+                    bail!("codex did not stop after turn/interrupt");
+                }
+            } else if ui.interrupted() {
+                let request = self.send(
+                    "turn/interrupt",
+                    json!({"threadId":turn.thread,"turnId":id}),
+                )?;
+                interrupt = Some((request, Instant::now() + Duration::from_secs(10)));
+            } else if self.pending.is_empty() && turn.working() {
+                let queued = ui.take_queued();
+                if !queued.is_empty() {
+                    let params = json!({"threadId":turn.thread, "expectedTurnId":id, "input":input(&queued.join("\n\n"), &[])});
+                    match self.request("turn/steer", params) {
+                        Ok(_) => {
+                            for text in queued {
+                                ui.queued_delivered(&text);
+                            }
+                        }
+                        Err(e) => {
+                            ui.notice(&format!("codex did not receive the queued message: {e:#}"))
+                        }
+                    }
+                }
+            }
+
+            let event = match self.pending.pop_front() {
+                Some(event) => event,
+                None => match self.read()? {
+                    None => continue,
+                    Some(event) => event,
+                },
+            };
+            let msg = match event {
+                Event::Message(msg) => msg,
+                #[cfg(unixlike)]
+                Event::Tool(req) => {
+                    if interrupt.is_none() {
+                        let _ = req.reply.send(host.call(&req.name, req.arguments, ui));
+                    }
+                    continue;
+                }
+            };
+            let Some(method) = msg["method"].as_str() else {
+                if let Some((request, _)) = interrupt
+                    && msg["id"] == request
+                    && let Some(error) = msg.get("error")
+                {
+                    bail!("codex turn/interrupt: {error}");
+                }
+                continue;
+            };
+            let p = &msg["params"];
+            let current =
+                p["threadId"] == turn.thread && p["turnId"].as_str().is_none_or(|t| t == id);
+            if !msg["id"].is_null() {
+                // A server request can have the same id as one of ours.
+                if current
+                    && interrupt.is_none()
+                    && let Some(result) = turn.respond(method, p, relay, host, ui)
+                {
+                    self.process
+                        .write(&json!({"id":msg["id"],"result":result}))?;
+                } else {
+                    self.unavailable(&msg["id"])?;
+                }
+            } else if current {
+                if method == "turn/completed" && p["turn"]["id"] == id {
+                    ui.turn_end();
+                    return turn.finish(&p["turn"], interrupt.is_some());
+                }
+                turn.event(method, p, ui);
+            }
+        }
+    }
+}
+
+pub(crate) use events::Turn;

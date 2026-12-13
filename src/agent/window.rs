@@ -140,12 +140,14 @@ fn report(
 impl Session {
     /// The lines `/context` prints.
     pub fn context_report(&self) -> Vec<String> {
-        if self.is_claude() {
-            let mut lines =
-                vec!["Claude backend: claude manages its own context window.".to_string()];
+        if self.is_cli() {
+            let mut lines = vec![format!(
+                "{} manages its own context window.",
+                self.backend_name()
+            )];
             if self.usage_ctx > 0 {
                 lines.push(format!(
-                    "last request: {} tokens as reported by claude",
+                    "last request: {} tokens as reported by the CLI",
                     thousands(self.usage_ctx as usize)
                 ));
             }

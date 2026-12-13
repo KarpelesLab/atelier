@@ -4,7 +4,7 @@
 //!
 //! **The protocol** ([`answer`]): what an MCP server says to `initialize`,
 //! `ping`, `tools/list` and `tools/call`. It is shared with the relay the
-//! Claude backend uses (`claude::host`, `atelier mcp-serve <socket>`), which
+//! CLI backends use (`cli_bridge::host`, `atelier mcp-serve <socket>`), which
 //! differs only in which tools it lists and who runs a call.
 //!
 //! **`atelier mcp`** ([`run_command`]): a server over stdio (one JSON-RPC

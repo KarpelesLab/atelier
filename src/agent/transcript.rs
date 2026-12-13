@@ -33,8 +33,7 @@
 //! back from it — every refusal and failure the loop writes starts with
 //! `error:` (see `permissions::DENIED`, `ToolRunner::exec_only`).
 //!
-//! With the Claude backend the conversation is Claude Code's to keep, in
-//! its own store: atelier has no messages, and the transcript is empty.
+//! CLI backends keep their own transcripts. Atelier has only the session id.
 
 use serde_json::{Value, json};
 
@@ -49,7 +48,7 @@ const PRUNED_IMAGES: &str = " image(s) returned by the tool calls above, pruned]
 
 impl Session {
     /// The conversation as a list of items, oldest first (see the module
-    /// docs). Empty with the Claude backend.
+    /// docs). Empty with CLI backends.
     pub fn transcript(&self) -> Vec<Value> {
         let mut items = Vec::new();
         if let Some(summary) = &self.summary {

@@ -57,7 +57,8 @@ pub(super) fn snapshot(session: &Session) -> Snapshot {
         describe,
         status: crate::serve::status(session, &cwd),
         history: session.transcript(),
-        stored: !session.is_claude(),
+        stored: !session.is_cli(),
+        codex_thread: session.codex_thread().map(str::to_string),
         claude_session: session.claude_session().map(str::to_string),
     }
 }

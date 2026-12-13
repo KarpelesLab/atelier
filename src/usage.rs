@@ -361,7 +361,7 @@ pub fn session_report(
 ) -> Vec<String> {
     if claude {
         return vec![
-            "Claude backend: claude makes and bills the model requests; it reports".to_string(),
+            "Token usage reported by the CLI".to_string(),
             format!("  context at the latest request: {context} tokens"),
             format!("  output this session:           {output} tokens"),
         ];

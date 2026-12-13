@@ -58,8 +58,11 @@ impl Page {
     /// This page of `session`'s conversation.
     pub(super) fn of(&self, session: &Session) -> Value {
         let mut result = self.cut(session.transcript());
-        // The Claude backend's conversation is in Claude Code's store.
-        result["stored"] = Value::Bool(!session.is_claude());
+        // The CLI backends keep their own transcripts.
+        result["stored"] = Value::Bool(!session.is_cli());
+        if let Some(id) = session.codex_thread() {
+            result["codex_thread"] = Value::from(id);
+        }
         if let Some(id) = session.claude_session() {
             result["claude_session"] = Value::from(id);
         }

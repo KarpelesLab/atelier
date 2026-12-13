@@ -25,15 +25,15 @@ use crate::permissions::Mode;
 
 /// What a usage error prints after its message, and `--help` on its own.
 pub const USAGE: &str = "\
-usage: atelier [--claude | --local] [--continue] [--mode MODE]
+usage: atelier [--claude | --codex | --local] [--continue] [--mode MODE]
                [--attach | --take-over | --cancel]
        atelier --print [options] [--] [prompt...]
        atelier review [--uncommitted | --base BRANCH | --commit SHA] ...
        atelier debug prompt [prompt...]
        atelier doctor [--json] [--offline] [--mcp]
-       atelier serve [--claude] [--continue] [--mode MODE] [--approval-timeout SECS]
+       atelier serve [--claude | --codex] [--continue] [--mode MODE] [--approval-timeout SECS]
                      [--listen WHERE [--allow-origin ORIGIN]... [--max-sessions N]]
-       atelier acp [--claude] [--mode MODE] [--max-turns N]
+       atelier acp [--claude | --codex] [--mode MODE] [--max-turns N]
        atelier update | coordinator [status|stop]
        atelier local [status|download|update|stop]
        atelier oxinfer [status|models [KIND]|catalog [KIND]|requests] [--json]
@@ -47,6 +47,7 @@ usage: atelier [--claude | --local] [--continue] [--mode MODE]
   -p, --print                run one prompt non-interactively and exit
                              (the prompt is read from stdin when not given)
       --claude               use the Claude Code backend
+      --codex                use your installed Codex CLI (app-server)
       --mode MODE            how much runs without asking: plan (read-only),
                              ask-edits, auto-edit (default), or yolo
       --attach               when a session is already running in this
@@ -95,6 +96,8 @@ exit status: 0 success, 1 error, 2 usage, 3 --max-turns reached,
 pub struct Cli {
     /// `--claude`: the Claude Code backend.
     pub claude: bool,
+    /// `--codex`: the Codex CLI backend.
+    pub codex: bool,
     /// `--local`: a model on this machine (see `local`).
     pub local: bool,
     /// `--continue`/`-c`: resume the saved session first.
@@ -128,6 +131,7 @@ pub struct Cli {
 /// the user (exit status 2).
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut claude = false;
+    let mut codex = false;
     let mut local = false;
     let mut resume = false;
     let mut help = false;
@@ -187,6 +191,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--max-sessions" => max_sessions = Some(positive(flag, value()?)?),
             _ if inline.is_some() => return Err(format!("{flag} takes no value")),
             "--claude" => claude = true,
+            "--codex" => codex = true,
             "--local" => local = true,
             "--continue" | "-c" => resume = true,
             "--print" | "-p" => print = true,
@@ -212,6 +217,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
     }
 
+    if (claude && codex) || (local && (claude || codex)) {
+        return Err("choose one of --claude, --codex and --local".into());
+    }
     let headless_only = [
         ("--output-format", output.is_some()),
         ("--input-format", input.is_some()),
@@ -296,6 +304,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 
     Ok(Cli {
         claude,
+        codex,
         local,
         resume,
         help,

@@ -250,9 +250,9 @@ pub fn run(mut session: Session, opts: Options) -> u8 {
 fn review(session: &mut Session, opts: &Options) -> Result<u8> {
     // claude brings its own tools, a shell and an editor among them, which
     // atelier cannot take away: a review there would not be read-only.
-    if session.is_claude() {
+    if session.is_cli() {
         bail!(
-            "atelier review runs on atelier's own loop, which the Claude backend does not use \
+            "atelier review runs on atelier's own loop, which CLI backends do not use \
              (unset ATELIER_BACKEND)"
         );
     }

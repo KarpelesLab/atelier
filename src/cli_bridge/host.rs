@@ -50,6 +50,7 @@ pub struct Host {
     dir: PathBuf,
     socket: PathBuf,
     token: String,
+    live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Host {
@@ -68,8 +69,13 @@ impl Host {
             .with_context(|| format!("listening on {}", socket.display()))?;
         let specs = Arc::new(specs);
         let expected = token.clone();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listening = live.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if !listening.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let Ok(stream) = stream else { continue };
                 let (specs, calls, token) = (Arc::clone(&specs), calls.clone(), expected.clone());
                 std::thread::spawn(move || {
@@ -77,7 +83,12 @@ impl Host {
                 });
             }
         });
-        Ok(Self { dir, socket, token })
+        Ok(Self {
+            dir,
+            socket,
+            token,
+            live,
+        })
     }
 
     /// The stdio server entry that launches the relay.
@@ -94,6 +105,9 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Wake accept so each restart releases the thread and tool schemas.
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+        let _ = UnixStream::connect(&self.socket);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -105,7 +119,7 @@ fn serve(
     specs: &[ToolSpec],
     calls: &Sender<Incoming>,
 ) -> Result<()> {
-    let mut out = stream.try_clone()?;
+    let mut out = io::BufWriter::new(stream.try_clone()?);
     let mut lines = BufReader::new(stream).lines();
     if lines.next().transpose()?.as_deref() != Some(token) {
         return Ok(()); // not our relay
@@ -172,11 +186,21 @@ pub fn relay(socket: &str) -> Result<()> {
     writeln!(sock, "{token}")?;
     let mut up = sock.try_clone()?;
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut up);
+        let _ = forward(io::stdin().lock(), &mut up);
         let _ = up.shutdown(std::net::Shutdown::Write);
     });
-    // Stdout is line-buffered, and the protocol is one message per line.
-    io::copy(&mut sock, &mut io::stdout().lock())?;
+    forward(BufReader::new(sock), &mut io::stdout().lock())?;
+    Ok(())
+}
+
+/// Forward each JSON line immediately, including small handshake frames.
+fn forward(mut from: impl BufRead, to: &mut impl Write) -> io::Result<()> {
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line)? != 0 {
+        to.write_all(&line)?;
+        to.flush()?;
+        line.clear();
+    }
     Ok(())
 }
 

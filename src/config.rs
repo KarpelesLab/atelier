@@ -36,7 +36,7 @@
 //! session; the others fall back towards it, so a file with no `[models]`
 //! table sends every request where it always went.
 //!
-//! The Claude backend is apart: the `claude` CLI picks and calls its own
+//! The CLI backends are different. Each CLI picks and calls its own
 //! models, so the main model, the roles and the variants mean nothing to the
 //! conversation there. The tables are read all the same, because one request
 //! is still atelier's own under that backend — the approval reviewer's (see
@@ -78,6 +78,15 @@ pub enum Backend {
         /// they're switched off in favor of atelier's).
         keep_builtins: bool,
     },
+    /// The installed Codex CLI, speaking app-server JSON-RPC over stdio.
+    Codex { bin: String, model: Option<String> },
+}
+
+impl Backend {
+    /// A CLI owns the conversation and makes its own model requests.
+    pub fn is_cli(&self) -> bool {
+        matches!(self, Self::Claude { .. } | Self::Codex { .. })
+    }
 }
 
 /// What a model request is for. Each role can have its own model in
@@ -153,7 +162,8 @@ impl Config {
     /// Build config from the environment, falling back to defaults.
     ///
     /// - `ATELIER_BACKEND`    — `claude` for the Claude backend (also selected
-    ///   by `claude`, e.g. from the `--claude` flag); anything else or unset
+    ///   by `--claude`), `codex` for Codex (`ATELIER_CODEX_BIN` selects the
+    ///   executable, default `codex`). Anything else or unset
     ///   means OpenAI-compatible
     /// - `ATELIER_BASE_URL`   — endpoint base (default [`DEFAULT_BASE_URL`])
     /// - `ATELIER_MODEL`      — model (default [`DEFAULT_MODEL`]); with the
@@ -167,12 +177,27 @@ impl Config {
     /// The result knows the `env` provider only; [`Config::apply_settings`]
     /// adds what `atelier.toml` configures.
     pub fn from_env(claude: bool) -> Self {
+        Self::from_env_for(claude.then_some("claude"))
+    }
+
+    pub(crate) fn from_env_for(flag: Option<&str>) -> Self {
         let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
         let base_url = env("ATELIER_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let api_key = env("ATELIER_API_KEY");
         let model_env = env("ATELIER_MODEL");
-        let claude = claude || env("ATELIER_BACKEND").as_deref() == Some("claude");
-        let (backend, model) = if claude {
+        let configured = env("ATELIER_BACKEND");
+        let selected = flag.or(configured.as_deref());
+        let (backend, model) = if selected == Some("codex") {
+            let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(|| "codex".into());
+            let label = model_env.clone().unwrap_or_else(|| "codex".into());
+            (
+                Backend::Codex {
+                    bin,
+                    model: model_env,
+                },
+                label,
+            )
+        } else if selected == Some("claude") {
             let bin = env("ATELIER_CLAUDE_BIN").unwrap_or_else(|| DEFAULT_CLAUDE_BIN.to_string());
             let label = model_env.clone().unwrap_or_else(|| "claude".to_string());
             (
@@ -242,11 +267,11 @@ impl Config {
     /// both name the same thing. Returns what was wrong with them, for the
     /// caller to print; a faulty entry is skipped, the rest still applies.
     pub fn apply_settings(&mut self, project: &Settings, user: &Settings) -> Vec<String> {
-        // claude picks and calls its own models (see the module docs): the
+        // A CLI picks and calls its own models (see the module docs): the
         // main model is not atelier's to set there. The providers and the
         // other roles are still read, for the one request atelier makes
         // itself under that backend — the approval reviewer's.
-        let claude = matches!(self.backend, Backend::Claude { .. });
+        let cli = self.backend.is_cli();
         let mut warnings = Vec::new();
 
         for table in user.provider.iter().chain(&project.provider) {
@@ -304,7 +329,7 @@ impl Config {
             summary: pick(|m| &m.summary),
         };
         // ATELIER_MODEL wins; then the role, then the older spelling of it.
-        if !claude
+        if !cli
             && !self.model_from_env
             && let Some(main) = pick(|m| &m.main)
                 .or_else(|| project.defaults.model.clone())

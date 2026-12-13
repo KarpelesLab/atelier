@@ -18,6 +18,8 @@ pub const SESSION_FILE: &str = "session.json";
 /// Claude backend: the id of the Claude Code session to `--resume`. The
 /// conversation itself lives in Claude Code's own store.
 pub const CLAUDE_SESSION_FILE: &str = "claude-session";
+/// Codex owns the transcript. Only its thread id belongs in atelier's state.
+pub const CODEX_THREAD_FILE: &str = "codex-thread";
 
 /// A restored session: the compaction summary (if any) and the recent history.
 #[derive(Default)]
@@ -45,6 +47,10 @@ pub fn path(root: &Path) -> Option<PathBuf> {
 /// Where the Claude session id of a project root is kept.
 fn claude_path(root: &Path) -> Option<PathBuf> {
     Some(crate::state::dir(root)?.join(CLAUDE_SESSION_FILE))
+}
+
+fn codex_path(root: &Path) -> Option<PathBuf> {
+    Some(crate::state::dir(root)?.join(CODEX_THREAD_FILE))
 }
 
 /// Why nothing can be saved, when [`path`] is `None`.
@@ -99,9 +105,12 @@ pub fn save(root: &Path, summary: Option<&str>, messages: &[Message]) -> Result<
         .with_context(|| format!("writing {}", p.display()))
 }
 
-/// Delete the saved session (both backends), if any.
+/// Delete the saved session (all backends), if any.
 pub fn clear(root: &Path) -> Result<()> {
-    for p in [path(root), claude_path(root)].into_iter().flatten() {
+    for p in [path(root), claude_path(root), codex_path(root)]
+        .into_iter()
+        .flatten()
+    {
         match std::fs::remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -113,14 +122,29 @@ pub fn clear(root: &Path) -> Result<()> {
 
 /// The saved Claude session id, if any.
 pub fn load_claude(root: &Path) -> Option<String> {
-    let id = std::fs::read_to_string(claude_path(root)?).ok()?;
+    load_id(claude_path(root)?)
+}
+
+pub fn load_codex(root: &Path) -> Option<String> {
+    load_id(codex_path(root)?)
+}
+
+fn load_id(path: PathBuf) -> Option<String> {
+    let id = std::fs::read_to_string(path).ok()?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Remember the Claude session id for `--continue`.
 pub fn save_claude(root: &Path, id: &str) -> Result<()> {
-    let p = claude_path(root).context(NOWHERE)?;
+    save_id(claude_path(root).context(NOWHERE)?, id)
+}
+
+pub fn save_codex(root: &Path, id: &str) -> Result<()> {
+    save_id(codex_path(root).context(NOWHERE)?, id)
+}
+
+fn save_id(p: PathBuf, id: &str) -> Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -158,6 +182,8 @@ mod tests {
         assert!(path(&root).unwrap().is_file());
         assert!(!path(&root).unwrap().starts_with(&root));
         save_claude(&root, "abc").unwrap();
+        save_codex(&root, "thread-1").unwrap();
+        assert_eq!(load_codex(&root).as_deref(), Some("thread-1"));
         assert_eq!(load_claude(&root).as_deref(), Some("abc"));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 
@@ -169,6 +195,7 @@ mod tests {
         clear(&root).unwrap();
         assert!(load(&root).messages.is_empty());
         assert_eq!(load_claude(&root), None);
+        assert_eq!(load_codex(&root), None);
         clear(&root).unwrap(); // no-op, not an error
 
         let _ = std::fs::remove_dir_all(&root);

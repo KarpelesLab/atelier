@@ -869,7 +869,7 @@ impl<'a> View<'a> {
         let session = self.session;
         match key {
             // claude picks its own model: `config().model` is a label there.
-            "defaults.model" if !session.is_claude() => Some(Value::from(&*session.config().model)),
+            "defaults.model" if !session.is_cli() => Some(Value::from(&*session.config().model)),
             "defaults.mode" => Some(Value::from(session.mode().name())),
             "defaults.approve" => Some(Value::Bool(session.mode() == Mode::Yolo)),
             "defaults.context_limit" => Some(Value::from(session.context_limit())),
@@ -1125,8 +1125,8 @@ pub fn set(session: &mut Session, root: &Path, params: &Value) -> Result<Value, 
     let applies = if value.is_null() {
         // The session keeps the value it has.
         "next_start"
-    } else if spec.key == "defaults.model" && session.is_claude() {
-        note = Some("the Claude backend picks its own model; this is for the others");
+    } else if spec.key == "defaults.model" && session.is_cli() {
+        note = Some("the CLI picks its own model. This setting applies to the other backends");
         "next_start"
     } else if scope == Scope::Project || (wins && followed) {
         apply(session, spec, value);

@@ -204,6 +204,9 @@ impl Session {
     /// may `session_start`'s). Nothing is persisted, and the result holds
     /// no credential: a key or token travels in a header, never in a body.
     pub fn first_request(&mut self, prompt: &str, ui: &mut dyn Ui) -> Result<Value> {
+        if self.is_codex() {
+            bail!("Codex assembles its own request. There is no atelier request to print.");
+        }
         if self.is_claude() {
             bail!(
                 "with the Claude backend, claude assembles the request itself: there is \

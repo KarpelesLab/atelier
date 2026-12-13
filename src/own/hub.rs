@@ -158,6 +158,7 @@ pub(crate) struct Snapshot {
     pub history: Vec<Value>,
     pub stored: bool,
     pub claude_session: Option<String>,
+    pub codex_thread: Option<String>,
 }
 
 /// Who did something, as events name them: the owner's own terminal, or a
@@ -599,6 +600,9 @@ impl Hub {
                 let page = Page::parse(params)?;
                 let mut result = page.cut(state.snapshot.history.clone());
                 result["stored"] = Value::Bool(state.snapshot.stored);
+                if let Some(id) = &state.snapshot.codex_thread {
+                    result["codex_thread"] = Value::from(id.as_str());
+                }
                 if let Some(id) = &state.snapshot.claude_session {
                     result["claude_session"] = Value::from(id.as_str());
                 }

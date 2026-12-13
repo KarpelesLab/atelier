@@ -396,6 +396,10 @@ impl Session {
 
     /// `/compact [instructions]`: compact now, and save the result.
     pub fn compact_now(&mut self, instructions: Option<&str>, ui: &mut dyn Ui) {
+        if self.is_codex() {
+            ui.info("Codex manages its own context and compaction.");
+            return;
+        }
         if self.is_claude() {
             ui.info("Claude backend: claude compacts its own conversation; nothing to do here");
             return;

@@ -137,8 +137,8 @@ pub fn run(args: &[String]) -> Result<u8> {
     if args.first().map(String::as_str) == Some("trust") {
         return trust::run_command(&args[1..]);
     }
-    // `atelier mcp-serve <socket>`: the MCP server the Claude backend has
-    // claude launch — a relay back to the atelier process that owns the
+    // `atelier mcp-serve <socket>`: the MCP server the CLI backends
+    // launch — a relay back to the atelier process that owns the
     // session (see `claude::relay`). Nothing else runs in that mode.
     #[cfg(unixlike)]
     if args.first().map(String::as_str) == Some("mcp-serve") {
@@ -206,11 +206,18 @@ pub fn run(args: &[String]) -> Result<u8> {
         session_args.push("--connection".to_string());
         return listen::run(opts, session_args);
     }
+    let backend = if cli.codex {
+        Some("codex")
+    } else if cli.claude {
+        Some("claude")
+    } else {
+        cli.local.then_some("local")
+    };
     // `atelier acp`: the Agent Client Protocol on stdin/stdout, for an editor
     // to drive (see `acp`). The session is opened when the editor asks for
     // one, in the directory it names — so not here.
     if let Some(opts) = cli.acp {
-        let (claude, local, live) = (cli.claude, cli.local, cli.live);
+        let (local, live) = (cli.local, cli.live);
         // Whether the directory's session is free is found out there too:
         // an editor cannot be asked, so one that is not stops the session
         // from opening unless the agent was started with `--take-over`.
@@ -226,7 +233,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                     anyhow::bail!("a session is already running in this directory; left alone")
                 }
             };
-            let mut session = with_local(open_session(claude, mode)?, local)?;
+            let mut session = with_local(open(backend, mode, None)?, local)?;
             if took_over {
                 eprintln!("{}", session.resume());
             }
@@ -277,7 +284,7 @@ pub fn run(args: &[String]) -> Result<u8> {
             own::Start::Exit(code) => return Ok(code),
         }
     }
-    let mut session = with_local(open_session(cli.claude, mode)?, cli.local)?;
+    let mut session = with_local(open(backend, mode, None)?, cli.local)?;
     // The saved session is its owner's: a run that is not, next to one
     // that is, leaves the file as it finds it.
     if owning.is_none() && own::live_elsewhere(&root) {
@@ -329,7 +336,10 @@ pub fn run(args: &[String]) -> Result<u8> {
 /// `ATELIER_BACKEND=local` asks for it (see `local`). Nobody is at a prompt
 /// yet, so a download that needs a yes fails with how to give it.
 pub fn with_local(mut session: agent::Session, flag: bool) -> Result<agent::Session> {
-    if flag || std::env::var("ATELIER_BACKEND").is_ok_and(|v| v == "local") {
+    if flag
+        || (!session.config().backend.is_cli()
+            && std::env::var("ATELIER_BACKEND").is_ok_and(|v| v == "local"))
+    {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             // Someone is there to say yes to a download.
@@ -362,7 +372,7 @@ impl agent::Ui for Quiet {
 }
 
 pub fn open_session(claude: bool, mode: Option<permissions::Mode>) -> Result<agent::Session> {
-    open(claude, mode, None)
+    open(claude.then_some("claude"), mode, None)
 }
 
 /// [`open_session`] for a subagent that runs as a process of its own (see
@@ -375,7 +385,7 @@ pub(crate) fn open_child(
     name: &str,
     parent: &str,
 ) -> Result<agent::Session> {
-    open(false, None, Some((project, name, parent)))
+    open(None, None, Some((project, name, parent)))
 }
 
 /// A subagent's process: the project it belongs to, its name among the
@@ -383,13 +393,12 @@ pub(crate) fn open_child(
 type ChildOf<'a> = (&'a std::path::Path, &'a str, &'a str);
 
 fn open(
-    claude: bool,
+    backend: Option<&str>,
     mode: Option<permissions::Mode>,
     child: Option<ChildOf>,
 ) -> Result<agent::Session> {
-    // `--claude` selects the Claude Code backend (same as ATELIER_BACKEND=claude).
-    let mut cfg = Config::from_env(claude);
-    let claude = matches!(cfg.backend, config::Backend::Claude { .. });
+    let mut cfg = Config::from_env_for(backend);
+    let cli = cfg.backend.is_cli();
     let root = std::env::current_dir()?;
     let project = child.map_or(root.as_path(), |(project, ..)| project);
     let settings = Settings::load(project).unwrap_or_else(|e| {
@@ -400,8 +409,8 @@ fn open(
     // The model tables of `atelier.toml` — providers, a model per role
     // (`[defaults] model` among them, when ATELIER_MODEL isn't set),
     // variants — from the project's file over the user-global one. They
-    // describe endpoints atelier calls, so none applies to the Claude
-    // backend (where claude picks unless ATELIER_MODEL says). A user file
+    // describe endpoints atelier calls, so none applies to a CLI
+    // backend (where the CLI picks unless ATELIER_MODEL says). A user file
     // that can't be read is reported with the permission rules it also
     // holds. The project's file gets a say in where requests go, what runs
     // and what is allowed only once the user has trusted the project (see
@@ -426,9 +435,9 @@ fn open(
     if let Some(c) = &coordinator {
         coord::tools::register(&mut tools, c);
     }
-    // Subagents run on atelier's own loop; claude has its own (see
+    // Subagents run on atelier's own loop; the CLIs have their own (see
     // `tools::task`). A subagent starts none.
-    if !claude && child.is_none() {
+    if !cli && child.is_none() {
         tools.register(Box::new(tools::task::TaskTool::new(
             root.clone(),
             agents::global_dir(),
@@ -454,8 +463,8 @@ fn open(
         session.attach_coordinator(c);
     }
     // Restore a prior Sign-in-with-ChatGPT session, if any (it routes
-    // atelier's own loop, which the Claude backend doesn't use).
-    if !claude && let Some(tokens) = auth::load() {
+    // atelier's own loop, which the CLI backends don't use).
+    if !cli && let Some(tokens) = auth::load() {
         session.use_chatgpt(tokens, None);
     }
     Ok(session)

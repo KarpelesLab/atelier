@@ -657,7 +657,7 @@ impl Session {
                         "(starting a background subagent with the task:) {}",
                         task.prompt
                     ),
-                    ..approvals::context(&self.history, &self.claude_prompt)
+                    ..approvals::context(&self.history, &self.cli_prompt)
                 },
             }),
         };
@@ -724,9 +724,9 @@ impl Session {
         let roster = self.background.roster();
         match args {
             [] => {
-                if self.is_claude() {
+                if self.is_cli() {
                     ui.info(
-                        "Claude backend: claude runs subagents of its own; these are not offered to it.",
+                        "The CLI runs its own subagents. The following agents are unavailable on this backend.",
                     );
                 }
                 let global = agents::global_dir();

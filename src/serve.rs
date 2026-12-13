@@ -670,13 +670,7 @@ pub(crate) fn describe(session: &Session, cwd: &Path) -> Value {
     // The label names the model actually asked (`chatgpt:<model>` when
     // signed in with ChatGPT), which the configured one may not be.
     let model = session.backend_label();
-    let backend = if session.is_claude() {
-        "claude"
-    } else if model.starts_with("chatgpt:") {
-        "chatgpt"
-    } else {
-        "openai"
-    };
+    let backend = session.backend_name();
     json!({
         "cwd": cwd.display().to_string(),
         "model": model,
