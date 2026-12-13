@@ -410,6 +410,15 @@ fn stage_agent(job: &str, home: &Path, share: &Path) -> Result<()> {
         )
     };
     fs::copy(&bin, share.join(job)).with_context(|| format!("copying {}", bin.display()))?;
+    if job == "codex" {
+        // Recent Codex CLIs spawn this sibling to execute tool calls. Older
+        // distributions implement the tools in the main binary.
+        let helper = bin.with_file_name("codex-code-mode-host");
+        if helper.is_file() {
+            fs::copy(&helper, share.join("codex-code-mode-host"))
+                .with_context(|| format!("copying {}", helper.display()))?;
+        }
+    }
     let config = share.join("config");
     fs::create_dir(&config)?;
     for name in files {

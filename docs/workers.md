@@ -122,3 +122,22 @@ retain their own access. The main Codex CLI receives a read-only sandbox
 with no escalation. The main Claude CLI uses Atelier's tool relay with
 native tools disabled. See [Codex permissions](codex.md) and
 [project trust](trust.md) before enabling additional services.
+
+## Testing the installed CLIs
+
+The worker tests use scripted CLIs by default. To check a real login and
+tool execution, select one of the following tests explicitly. Each spends
+model usage on one throwaway Git project.
+
+```sh
+ATELIER_LIVE_WORKER=codex cargo test --test workers live_model -- --ignored
+ATELIER_LIVE_WORKER=claude cargo test --test workers live_model -- --ignored
+```
+
+The test uses the login file from the selected profile, without its
+settings or plugins. It expects the CLI at `~/.npm-global/bin/codex` or
+`~/.local/bin/claude`. Set `ATELIER_WORKER_BIN` to use another installation.
+For Codex, keep the bundled `codex-code-mode-host` next to the native
+executable if your distribution includes it. Atelier stages both so the
+CLI can run commands. The test verifies the worker commit, advances the
+fixture's branch, rebases offline and tests the result in a fresh guest.

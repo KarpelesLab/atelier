@@ -1,5 +1,5 @@
-//! Exercise the public tool interface in an isolated project. The live test
-//! uses a real Azusa guest and a scripted CLI, never a model or real login.
+//! Exercise the public tool interface in an isolated project. A real login
+//! is only used with an explicit ATELIER_LIVE_WORKER selection.
 #![cfg(unix)]
 
 use std::fs;
@@ -32,7 +32,9 @@ impl Project {
             .as_nanos();
         let p =
             Self(std::env::temp_dir().join(format!("atelier-workers-{}-{id}", std::process::id())));
-        fs::create_dir_all(p.dir()).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&p.0).unwrap();
+        fs::create_dir(p.dir()).unwrap();
         fs::create_dir_all(p.0.join("bin")).unwrap();
         fs::create_dir_all(p.0.join(".codex")).unwrap();
         fs::write(p.0.join(".codex/auth.json"), "fixture").unwrap();
@@ -48,11 +50,13 @@ case "$*" in
         test "$(cat config/auth.json)" = fixture
         test ! -e config/history.jsonl
         test -x codex
+        test -x codex-code-mode-host
         test ! -e claude
         ;;
     *--no-network*)
         test ! -e config
         test ! -e codex
+        test ! -e codex-code-mode-host
         test ! -e claude
         : > unchanged
         echo offline
@@ -80,6 +84,7 @@ git -C scratch bundle create "$PWD/result.bundle" HEAD "^$5"
 echo worker-report
 "#,
         );
+        executable(&p.0.join("bin/codex-code-mode-host"), "exit 0");
         executable(
             &p.0.join("bin/codex"),
             r#"
@@ -468,4 +473,88 @@ git commit -am "Claude worker change"
         fs::read_to_string(p.0.join(".claude/.credentials.json")).unwrap(),
         "claude-fixture"
     );
+}
+
+/// This test spends real model credits. An ordinary --include-ignored run
+/// must still work offline, without accessing a user's CLI or credentials.
+#[test]
+#[ignore = "requires explicit ATELIER_LIVE_WORKER=codex or claude and a real login"]
+fn live_model_edits_tests_and_rebases_in_azusa() {
+    let Ok(agent) = std::env::var("ATELIER_LIVE_WORKER") else {
+        eprintln!("skipping live model test without ATELIER_LIVE_WORKER");
+        return;
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let (binary, profile, login) = match agent.as_str() {
+        "codex" => (".npm-global/bin/codex", "CODEX_HOME", "auth.json"),
+        "claude" => (
+            ".local/bin/claude",
+            "CLAUDE_CONFIG_DIR",
+            ".credentials.json",
+        ),
+        _ => panic!("expected codex or claude"),
+    };
+    let p = Project::new();
+    let config = format!(".{agent}");
+    let source = std::env::var_os(profile)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(&config));
+    fs::create_dir_all(p.0.join(&config)).unwrap();
+    // Forward just the login into the existing staging code. No plugins,
+    // settings, user project, instructions or other account are needed.
+    let destination = p.0.join(config).join(login);
+    if destination.exists() {
+        fs::remove_file(&destination).unwrap();
+    }
+    std::os::unix::fs::symlink(source.join(login), destination).unwrap();
+    let bin = std::env::var_os("ATELIER_WORKER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(binary))
+        .canonicalize()
+        .unwrap();
+    let launcher = p.0.join("bin").join(&agent);
+    if launcher.exists() {
+        fs::remove_file(&launcher).unwrap();
+    }
+    std::os::unix::fs::symlink(bin, launcher).unwrap();
+    fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
+    fs::write(
+        p.0.join(".config/atelier/atelier.toml"),
+        "[permissions]\nallow=['vm_task','vm_git']\n",
+    )
+    .unwrap();
+
+    let base = p.git(&["rev-parse", "HEAD"]);
+    let report = p.call_as(&agent, true, "vm_task", json!({
+        "prompt":"In this tiny smoke-test project, replace note with the single line worker. Run grep -qx worker note and commit just note with the subject Smoke. Reply briefly."
+    }), true);
+    let list = || p.call(true, "vm_git", json!({"action":"list"}), true);
+    let id = list()
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("no worker ref from {agent}: {report}"))
+        .to_owned();
+    assert!(report.contains(&id));
+    assert_eq!(p.git(&["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read_to_string(p.dir().join("note")).unwrap(), "base\n");
+    let reference = format!("refs/atelier/workers/{id}");
+    assert_eq!(p.git(&["show", &format!("{reference}:note")]), "worker");
+    assert_eq!(p.git(&["diff", "--name-only", "HEAD", &reference]), "note");
+    assert!(
+        !p.git(&["log", "-1", "--pretty=%s", &reference])
+            .contains("Checkpoint uncommitted")
+    );
+    fs::write(p.dir().join("other"), "new base\n").unwrap();
+    p.commit("other");
+    let new_base = p.git(&["rev-parse", "HEAD"]);
+    p.call(true, "vm_git", json!({"action":"rebase","id":id}), true);
+    let results = list();
+    let rebased = results
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|n| *n != id)
+        .unwrap();
+    p.call(true,"vm_test",json!({"from":rebased,"command":"grep -qx worker note && grep -qx 'new base' other && test -z \"$(git remote)\" && test ! -e /work/config"}),true);
+    assert_eq!(p.git(&["rev-parse", "HEAD"]), new_base);
+    assert!(p.git(&["status", "--porcelain"]).is_empty());
 }
