@@ -28,16 +28,17 @@ timeout_secs = 30              # optional, default 60
 | `command` | string | Run with `sh -c`, in the project root — on your machine, except a project's hook while the [sandbox](sandbox.md#project-hooks) is on, which runs in its guest |
 | `timeout_secs` | integer | The command — and everything it started — is killed after this long (default 60) |
 
-Two files are read:
+Hooks can come from these files.
 
 | File | Hooks in it |
 |------|-------------|
 | `<project>/atelier.toml` | the project's: run only once [you have trusted the project](#trust) |
 | `$XDG_CONFIG_HOME/atelier/atelier.toml`, else `~/.config/atelier/atelier.toml` | yours, for every project: always run |
+| [Native plugin](plugins.md#enabling-code) `atelier.toml` | run on the host for every project once you enable that installation |
 
-Several hooks on one event run in order, yours first, then the project's in
-the order written. Hooks are read when atelier starts; edits take effect at
-the next start.
+Several hooks on one event run in order, yours first, then enabled plugins
+in plugin ID order, then the project's. Each file keeps the order written.
+Hooks are read when atelier starts. Edits take effect at the next start.
 
 An entry atelier can't use — an unknown event, a `match` that isn't a valid
 regex — is skipped with a warning at startup; the others still load.

@@ -11,6 +11,7 @@ the repository apply to whoever opens it.
 | project | `<project>/.atelier/commands/` |
 | project (read-compatible with Claude Code) | `<project>/.claude/commands/` |
 | user-global | `$XDG_CONFIG_HOME/atelier/commands/`, else `~/.config/atelier/commands/` |
+| [native plugins](plugins.md#native-plugins) | `commands/` in each installed bundle, in plugin ID order |
 
 - `fix.md` is `/fix`; a file in a subdirectory, `git/sync.md`, is `/git:sync`
   (up to four levels deep; symlinked directories are not followed).
@@ -22,6 +23,9 @@ the repository apply to whoever opens it.
   are skipped.
 - Files are re-read each time, so an edit applies to the next use. `/help`
   lists the custom commands after the built-in ones.
+- Plugin templates that run shell commands appear only after you
+  [enable that installation](plugins.md#enabling-code). Their shell
+  commands still go through the session's approval policy.
 
 ## Format
 

@@ -19,6 +19,11 @@ once the project is trusted. `/mcp add` and `/mcp remove` edit the
 project's file; one of yours is removed by editing your file. See
 [precedence](configuration.md#precedence).
 
+[Native plugins](plugins.md#enabling-code) can supply servers once you
+enable code for that installation. They run with user-global scope.
+Your own server entries take precedence even when disabled, across both
+stdio and HTTP.
+
 With the optional [sandbox](sandbox.md) enabled, each project's stdio
 server runs in its own guest for the life of the connection. This includes
 servers added with `/mcp add` and project commands handed to Claude. Install

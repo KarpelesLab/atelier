@@ -35,10 +35,12 @@ An agent is one Markdown file, `<name>.md`, directly in one of:
 | project | `<project>/.atelier/agents/`, then `<project>/.claude/agents/` |
 | user-global | `$XDG_CONFIG_HOME/atelier/agents/` (else `~/.config/atelier/agents/`) |
 
-When two agents have the same name the first found in that order is used,
-and any file beats a built-in — so a project can replace `explore` with its
-own by defining `.atelier/agents/explore.md`. The directories are re-read at
-every step, so a file you add or edit applies at once.
+When two agents have the same name the first found in that order is used.
+Both scopes take precedence over built-ins, so a project can replace
+`explore` by defining `.atelier/agents/explore.md`. [Native plugins](plugins.md#native-plugins)
+can supply additional agents in `agents/`. Atelier checks those last, in
+plugin ID order. The directories are re-read at every step, so a file you
+add or edit applies at once.
 
 ### A complete example
 

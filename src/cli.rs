@@ -41,7 +41,7 @@ usage: atelier [--continue | --resume ID | --fork ID] [--mode MODE]
        atelier oxinfer [status|models [KIND]|catalog [KIND]|requests] [--json]
        atelier permissions check [--mode MODE] -- <command...>
        atelier permissions reviewer-policy
-       atelier plugin [--backend NAME] [list|install|update|remove|marketplace] ...
+       atelier plugin [--backend NAME] [list|install|update|remove|enable|disable|marketplace] ...
        atelier stats [--days N] [--project] [--json]
        atelier trust [status|accept|revoke] [path]
        atelier mcp [--mode MODE] [--allow-all] [--tools a,b] [--no-tools x,y]

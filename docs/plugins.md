@@ -46,14 +46,28 @@ atelier plugin --backend claude marketplace list --json
 - For CLI-specific options such as a different install scope or pinned Git
   ref, use `claude plugin --help` or `codex plugin --help` directly.
 
-## Native skill bundles
+## Native plugins
 
-For OpenAI-compatible endpoints and local models, Atelier manages its own
-user-level registry. Select it explicitly with `--backend atelier`. A
-native plugin adds [skills](skills.md) to Atelier, including its tool
-relay. Directly installed and project skills take precedence on a name
-collision. Other plugin components such as hooks, MCP servers, commands
-and agents stay inactive. Installation runs no plugin code.
+Atelier manages its own user-level registry. Use `--backend atelier` to
+select it independently of the main AI. Installation copies the selected
+components into your configuration directory and runs no plugin code.
+
+| Component in the plugin directory | Available |
+|---|---|
+| [Skills](skills.md) under `skills/<name>/SKILL.md` | On installation, including through Atelier's tool relay |
+| [Prompt templates](commands.md) under `commands/` | On installation, except templates with shell substitutions |
+| [Agent definitions](agents.md) under `agents/*.md` | On installation, where the native `task` tool is available |
+| Commands with shell substitutions | After you enable code, subject to normal shell approvals |
+| [Hooks](hooks.md) and [MCP servers](mcp.md) in `atelier.toml` | After you enable code and start a new session |
+| Files in `scripts/` | Copied for use by installed components |
+
+One supported component is enough. Project files, direct user
+installations and built-ins win name collisions with plugin definitions.
+Among plugins the first in plugin ID order wins. An agent's tool list
+can restrict the tools available to it. The session's permissions still
+apply and subagents cannot run `task` themselves.
+
+### Installing a local bundle
 
 A local marketplace can be an existing checkout. The index is the first
 of `marketplace.json`, `.agents/plugins/marketplace.json` and
@@ -79,16 +93,62 @@ ASCII letters, digits, dots, dashes and underscores, with no initial dot.
 atelier plugin --backend atelier marketplace add ./team-tools
 atelier plugin --backend atelier list --available
 atelier plugin --backend atelier install formatter@team
+atelier plugin --backend atelier list --json
 ```
+
+The JSON listing includes `details` keyed by plugin ID. Check the
+installed `path`, the `components` and whether `code_enabled` is true.
+
+### Enabling code
+
+**Review the installed copy first.** Enabling hooks and servers lets them
+run with your account's permissions across projects, including untrusted
+checkouts. Hooks can read prompt and tool data and answer permission
+requests. Stdio servers run on the host. Avoid commands that run code
+from the current project.
+
+```sh
+atelier plugin --backend atelier enable formatter@team
+atelier plugin --backend atelier disable formatter@team
+```
+
+These commands control executable components. Skills, plain templates and
+agents remain available until removal. Restart active sessions after a
+change. A successful update always disables code for the new copy.
+
+For example, put this in `team-tools/plugins/formatter/atelier.toml`
+with executable files `scripts/start` and `scripts/serve` beside it.
+
+```toml
+[[hooks]]
+event = "session_start"
+command = '"$ATELIER_PLUGIN_ROOT/scripts/start"'
+
+[[mcp]]
+name = "formatter"
+command = "${ATELIER_PLUGIN_ROOT}/scripts/serve"
+args = ["--stdio"]
+```
+
+The plugin settings file accepts only `[[hooks]]`, `[[mcp]]` and
+`[[mcp_http]]`. Use Atelier's normal table formats. Plugin hooks run
+after your own hooks and before project hooks. They receive the installed
+directory as `ATELIER_PLUGIN_ROOT` in their environment. In MCP stdio
+`command` and `args` Atelier replaces the literal `${ATELIER_PLUGIN_ROOT}`
+in each argument before launching the program. A server entry in your
+own settings takes precedence even when disabled. The plugin's settings
+stay in its own copy.
+
+### Updates and storage
 
 The registry and installed copies live under
 `$XDG_CONFIG_HOME/atelier/plugins/` or `~/.config/atelier/plugins/`.
 `marketplace update` rereads the index from disk. Update the checkout
-yourself first. `update formatter@team` copies the current skills and
+yourself first. `update formatter@team` copies the current components and
 validates them before replacing the installed version. A failed update
-keeps the last working copy. Removing a marketplace leaves installed
-plugins available until you remove them individually.
+keeps the last working copy and its code setting. Removing a marketplace
+leaves installed plugins available until you remove them individually.
 
 Atelier accepts regular files and directories inside a local source.
 It rejects symlinks, paths escaping the marketplace, indexes over 4 MiB
-and skill bundles over 16 MiB, 2,048 entries or 12 directory levels.
+and bundles over 16 MiB, 2,048 entries or 12 directory levels.

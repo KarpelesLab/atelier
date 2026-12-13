@@ -136,7 +136,7 @@ first conversation, the REPL/TUI fallback).
 | [Tools](docs/tools.md) | Every built-in tool's parameters and behavior |
 | [Memory](docs/memory.md) | What the agent remembers between sessions: the `memory` tool, where notes are kept, `/memory` |
 | [Custom commands](docs/commands.md) | Your own slash commands as Markdown files: `.atelier/commands/`, `$ARGUMENTS`/`$1`, `` !`command` `` output |
-| [Plugins](docs/plugins.md) | Manage Codex and Claude Code marketplaces or install native skill bundles |
+| [Plugins](docs/plugins.md) | Manage Codex and Claude Code marketplaces, install native skills, commands and agents, and enable plugin hooks and MCP servers |
 | [Skills](docs/skills.md) | `SKILL.md` directories the agent loads on demand: `.atelier/skills/` (also `.claude/skills/`, `.agents/skills/`), the `skill` tool, `/skills` |
 | [Loops](docs/loops.md) | `/loop <interval> <prompt>`: re-send a prompt every 30s, 5m, 1h… while the session is idle; how loops stop; cron + `--print` for real schedules |
 | [Goals](docs/goals.md) | `/goal <condition>` and `--goal`: keep the agent working until a condition holds, checked by a judge at each turn's end; `[goals]` bounds |
