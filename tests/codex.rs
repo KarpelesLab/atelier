@@ -8,19 +8,16 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+mod support;
 
 struct Project(PathBuf);
 
 impl Project {
     fn new(script: &str) -> Self {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("atelier-codex-{}-{n}", std::process::id()));
+        let dir = support::home("codex");
         fs::create_dir_all(dir.join("project")).unwrap();
         let exe = dir.join("codex");
         fs::write(

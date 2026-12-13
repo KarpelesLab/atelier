@@ -7,9 +7,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+mod support;
 
 const NIXVM: &str = r#"#!/bin/sh
 set -eu
@@ -60,12 +62,7 @@ impl Drop for Server {
 
 impl Server {
     fn new(real: bool) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home =
-            std::env::temp_dir().join(format!("atelier-jobs-{}-{nonce}", std::process::id()));
+        let home = support::home("jobs");
         let repo = home.join("repo");
         fs::create_dir_all(&repo).unwrap();
         fs::write(repo.join("note"), "base\n").unwrap();

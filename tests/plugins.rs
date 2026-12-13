@@ -7,17 +7,14 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::SystemTime;
+
+mod support;
 
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let n = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home = std::env::temp_dir().join(format!("atelier-plugin-{}-{n}", std::process::id()));
+        let home = support::home("plugin");
         fs::create_dir_all(home.join("project")).unwrap();
         for path in [".npm-global/bin/codex", ".local/bin/claude"] {
             let exe = home.join(path);

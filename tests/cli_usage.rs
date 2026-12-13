@@ -7,9 +7,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+mod support;
 
 struct Project(PathBuf);
 
@@ -35,13 +36,7 @@ impl Project {
 }
 
 fn check(backend: &str, script: &str) -> Value {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let p = Project(
-        std::env::temp_dir().join(format!("atelier-cli-usage-{}-{stamp}", std::process::id())),
-    );
+    let p = Project(support::home("cli-usage"));
     fs::create_dir_all(p.0.join("work")).unwrap();
     fs::create_dir_all(p.0.join(".config/atelier")).unwrap();
     fs::write(p.0.join(".config/atelier/atelier.toml"),format!(

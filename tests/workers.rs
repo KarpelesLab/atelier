@@ -7,9 +7,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+mod support;
 
 struct Project(PathBuf);
 
@@ -26,14 +27,7 @@ fn executable(path: &Path, body: &str) {
 
 impl Project {
     fn new() -> Self {
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let p =
-            Self(std::env::temp_dir().join(format!("atelier-workers-{}-{id}", std::process::id())));
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&p.0).unwrap();
+        let p = Self(support::home("workers"));
         fs::create_dir(p.dir()).unwrap();
         fs::create_dir_all(p.0.join("bin")).unwrap();
         fs::create_dir_all(p.0.join(".codex")).unwrap();

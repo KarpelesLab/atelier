@@ -5,9 +5,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+mod support;
 
 struct Project(PathBuf);
 
@@ -19,12 +20,7 @@ impl Drop for Project {
 
 impl Project {
     fn new(script: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home =
-            std::env::temp_dir().join(format!("atelier-cli-review-{}-{stamp}", std::process::id()));
+        let home = support::home("cli-review");
         let root = home.join("project");
         fs::create_dir_all(&root).unwrap();
         for args in [

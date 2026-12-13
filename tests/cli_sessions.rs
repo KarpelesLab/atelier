@@ -8,9 +8,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+mod support;
 
 const CODEX: &str = r#"
 test "$1" = app-server
@@ -53,14 +54,7 @@ impl Drop for Project {
 
 impl Project {
     fn new(backend: &'static str, script: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home = std::env::temp_dir().join(format!(
-            "atelier-{backend}-sessions-{}-{stamp}",
-            std::process::id()
-        ));
+        let home = support::home(&format!("{backend}-sessions"));
         fs::create_dir_all(home.join("project")).unwrap();
         let cli = home.join("tool");
         fs::write(&cli, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
