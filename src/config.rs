@@ -145,6 +145,34 @@ impl Backend {
     pub fn is_cli(&self) -> bool {
         matches!(self, Self::Claude { .. } | Self::Codex { .. })
     }
+
+    /// Levels understood by the CLI. A particular model can offer a subset.
+    pub(crate) fn effort_levels(&self) -> &'static [&'static str] {
+        match self {
+            Self::Claude { .. } => &["low", "medium", "high", "xhigh", "max"],
+            Self::Codex { .. } => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Self::OpenAi => &[],
+        }
+    }
+
+    pub(crate) fn check_effort(&self, level: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            level == "off" || self.effort_levels().contains(&level),
+            "unknown effort '{level}'. Choose off or one of {}",
+            self.effort_levels().join(", ")
+        );
+        Ok(())
+    }
+
+    /// Keep CLI model ids intact except for an explicit effort suffix.
+    pub(crate) fn split_effort<'a>(&self, name: &'a str) -> (&'a str, Option<&'a str>) {
+        match name.rsplit_once('#') {
+            Some((model, level)) if !model.is_empty() && self.check_effort(level).is_ok() => {
+                (model, Some(level))
+            }
+            _ => (name, None),
+        }
+    }
 }
 
 /// What a model request is for. Each role can have its own model in
@@ -201,6 +229,9 @@ pub struct Config {
     /// (Claude backend).
     pub model: String,
     pub backend: Backend,
+    /// An explicit CLI effort, separate from the model so that the CLI can
+    /// still choose its own model. "off" resets an existing override.
+    pub(crate) cli_effort: Option<String>,
     /// The local server also uses the OpenAI-compatible conversation loop.
     pub(crate) start_local: bool,
     /// `ATELIER_MODEL` chose the model: `atelier.toml` doesn't get to.
@@ -231,6 +262,7 @@ impl Config {
     /// - `ATELIER_BASE_URL`   — endpoint base (default [`DEFAULT_BASE_URL`])
     /// - `ATELIER_MODEL`      — model (default [`DEFAULT_MODEL`]); with the
     ///   Claude backend, passed as `--model` only when set
+    /// - `ATELIER_EFFORT`     — reasoning effort for a CLI backend
     /// - `ATELIER_API_KEY`    — bearer token (optional)
     /// - `ATELIER_CLAUDE_BIN` — Claude Code executable (default
     ///   [`DEFAULT_CLAUDE_BIN`] on PATH, then `~/.local/bin/claude`)
@@ -288,7 +320,13 @@ impl Config {
                 .find(|name| cli_path(&cli_bin(name)).is_some())
                 .unwrap_or("openai")
         };
-        Ok((Self::from_env_for(Some(selected)), reason))
+        let cfg = Self::from_env_for(Some(selected));
+        if let Some(level) = &cfg.cli_effort {
+            cfg.backend
+                .check_effort(level)
+                .map_err(|e| anyhow::anyhow!("ATELIER_EFFORT: {e}"))?;
+        }
+        Ok((cfg, reason))
     }
 
     fn from_env_for(flag: Option<&str>) -> Self {
@@ -328,13 +366,33 @@ impl Config {
                 model_env.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             )
         };
-        Self {
+        let mut cfg = Self {
             backend,
             start_local: selected == Some("local"),
             // Set at all, as before providers: an empty value still keeps
             // `[defaults] model` out, leaving the built-in default.
             model_from_env: std::env::var_os("ATELIER_MODEL").is_some(),
             ..Self::single(Provider::from_env(base_url, api_key), model)
+        };
+        if cfg.backend.is_cli() {
+            let (name, suffix) = cfg.backend.split_effort(&cfg.model);
+            cfg.cli_effort = env("ATELIER_EFFORT").or_else(|| suffix.map(str::to_owned));
+            if suffix.is_some() {
+                let name = name.to_owned();
+                cfg.set_cli_model(&name);
+            }
+        }
+        cfg
+    }
+
+    pub(crate) fn set_cli_model(&mut self, name: &str) {
+        let (name, suffix) = self.backend.split_effort(name);
+        if let Some(level) = suffix {
+            self.cli_effort = Some(level.to_owned());
+        }
+        if let Backend::Claude { model, .. } | Backend::Codex { model, .. } = &mut self.backend {
+            *model = Some(name.to_owned());
+            self.model = name.to_owned();
         }
     }
 
@@ -351,6 +409,7 @@ impl Config {
         Self {
             model,
             backend: Backend::OpenAi,
+            cli_effort: None,
             start_local: false,
             model_from_env: false,
             budget: Arc::clone(&provider.budget),

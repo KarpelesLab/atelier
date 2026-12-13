@@ -59,7 +59,7 @@ Review a change, read-only, and report the defects found in it.
       --output-format FMT    text (default) or json
       --fail-on SEVERITY     exit 5 when a finding is at least this severe
                              (P0, P1, P2 or P3; P0 is the worst)
-      --max-turns N          stop after N model requests
+      --max-turns N          stop after N model requests (unsupported by Codex)
 
 exit status: 0 the review ran (with or without findings), 1 error, 2 usage,
              3 --max-turns reached, 4 the findings were not valid JSON,
@@ -248,14 +248,6 @@ pub fn run(mut session: Session, opts: Options) -> u8 {
 }
 
 fn review(session: &mut Session, opts: &Options) -> Result<u8> {
-    // claude brings its own tools, a shell and an editor among them, which
-    // atelier cannot take away: a review there would not be read-only.
-    if session.is_cli() {
-        bail!(
-            "atelier review runs on atelier's own loop, which CLI backends do not use \
-             (set ATELIER_BACKEND=openai or local)"
-        );
-    }
     let root = std::env::current_dir().context("finding the current directory")?;
     let git = Git { root: &root };
     let change = git.change(opts.target.clone())?;

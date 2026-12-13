@@ -27,13 +27,15 @@ impl Session {
     /// Narrow this session to a standalone run that speaks from `system`
     /// and keeps only the tools `keep` accepts. See the module docs.
     pub fn standalone(&mut self, system: String, keep: impl Fn(&str) -> bool) {
+        // Never resume an existing CLI process, thread, or its tool list.
+        self.leave_saved_session();
+        self.new_conversation();
+        self.set_mode(crate::permissions::Mode::Plan);
         self.tools = self.tools.filtered(keep);
         self.context =
             context::standing_providers(context::InstructionFiles::with_user(&self.settings));
         self.review_enabled = false;
         self.coord = None;
-        self.history.clear();
-        self.summary = None;
         self.standalone = Some(system);
     }
 }

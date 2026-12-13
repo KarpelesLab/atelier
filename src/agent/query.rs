@@ -278,8 +278,7 @@ impl Session {
     /// `models/list`: the model in use, the providers and what they offer
     /// (asked of each now, unless `fetch` is off), the model per role and
     /// the variants — what `/model`, `/models`, `/providers` and `/effort`
-    /// show. With the Claude backend only the model in use: claude picks
-    /// and calls its own.
+    /// show. CLI backends own the model list and report the effort override.
     pub fn models_data(&self, fetch: bool) -> Value {
         let cfg = self.config();
         let model = self.main_model();
@@ -298,7 +297,18 @@ impl Session {
             "variants": [],
         });
         if self.is_cli() {
+            if let Some(level) = cfg.cli_effort.as_deref().filter(|v| *v != "off") {
+                current["variant"] = json!(level);
+                current["options"] = json!({"reasoning_effort": level});
+            }
             data["current"] = current;
+            data["variants"] = json!(
+                cfg.backend
+                    .effort_levels()
+                    .iter()
+                    .map(|level| { json!({"name": level, "options": {"reasoning_effort": level}}) })
+                    .collect::<Vec<_>>()
+            );
             return data;
         }
         current["variant"] = json!(cfg.parse(model).variant);

@@ -124,7 +124,9 @@ impl Session {
         // (not the system message): the mode can change mid-session, and
         // the prompt cache should survive that.
         let was_told = self.last_ctx.contains_key(MODE_NOTE);
-        if let Some(note) = self.mode.note(was_told) {
+        if self.standalone.is_none()
+            && let Some(note) = self.mode.note(was_told)
+        {
             volatile.push(ContextItem::new(MODE_NOTE, note, u8::MAX));
         }
         let mut delta = context::dedup_items(&self.last_ctx, volatile);
