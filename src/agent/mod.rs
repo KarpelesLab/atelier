@@ -2433,8 +2433,10 @@ impl Session {
             self.budget_notice(ui);
             let mut completion = match result {
                 Err(e) if e.is::<crate::usage::BudgetError>() => {
-                    // The provider refused this step before sending it.
-                    self.steps -= 1;
+                    // A cancelled stream already used a step.
+                    if matches!(e.downcast_ref(), Some(crate::usage::BudgetError::Before(_))) {
+                        self.steps -= 1;
+                    }
                     self.end_turn(ui)?;
                     return Err(e);
                 }

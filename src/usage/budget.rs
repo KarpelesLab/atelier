@@ -4,7 +4,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use super::{PriceConfig, Record, cost_of, price_of};
+use super::{PriceConfig, Record, Usage, cost_of, price_of, token_cost};
 
 #[derive(Debug, Default)]
 pub(crate) struct Budget(Mutex<Option<Account>>);
@@ -23,15 +23,57 @@ struct Account {
 /// Identifies a local refusal, so the agent can save the finished steps
 /// and avoid suggesting that the endpoint could not be reached.
 #[derive(Debug)]
-pub(crate) struct BudgetError(String);
+pub(crate) enum BudgetError {
+    Before(String),
+    During(String),
+}
 
 impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Before(message) | Self::During(message) => f.write_str(message),
+        }
     }
 }
 
 impl std::error::Error for BudgetError {}
+
+/// Prices are fixed for a request. Consult the shared balance at every
+/// event, including tool arguments that never reach the text callback.
+#[derive(Default)]
+pub(crate) struct StreamLimit<'a> {
+    priced: Option<(&'a Budget, PriceConfig)>,
+    pub error: Option<BudgetError>,
+}
+
+impl StreamLimit<'_> {
+    pub fn stop(&mut self, usage: Option<&Usage>) -> bool {
+        let Some((budget, price)) = &self.priced else {
+            return false;
+        };
+        let Some((spent, limit)) = budget.progress() else {
+            return false;
+        };
+        // A provider can repeat cumulative usage. Log only the last sample
+        // when the stream closes, including an interrupted stream.
+        let pending = usage.map_or(0.0, |u| {
+            token_cost(
+                price,
+                u.prompt_tokens.into(),
+                u.cached_tokens.into(),
+                u.completion_tokens.into(),
+            )
+        });
+        if spent + pending >= limit {
+            self.error = Some(BudgetError::During(format!(
+                "session budget exhausted (limit {limit}). Stopped the stream for {}",
+                price.model
+            )));
+            return true;
+        }
+        false
+    }
+}
 
 impl Budget {
     fn account(&self) -> MutexGuard<'_, Option<Account>> {
@@ -67,7 +109,7 @@ impl Budget {
             return Ok(());
         };
         if let Some(model) = &account.invalid_cli_price {
-            return Err(BudgetError(format!(
+            return Err(BudgetError::Before(format!(
                 "invalid [[price]] for {model}. The session budget requires finite, non-negative prices"
             )));
         }
@@ -80,12 +122,12 @@ impl Budget {
             price.cached.unwrap_or(price.input),
         ];
         if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
-            return Err(BudgetError(format!(
+            return Err(BudgetError::Before(format!(
                 "invalid [[price]] for {provider}/{model}. The session budget requires finite, non-negative prices"
             )));
         }
         if account.spent >= account.limit && rates.iter().any(|&r| r > 0.0) {
-            return Err(BudgetError(format!(
+            return Err(BudgetError::Before(format!(
                 "session budget exhausted ({} spent, limit {}). No request sent to {provider}/{model}",
                 account.spent, account.limit
             )));
@@ -101,11 +143,58 @@ impl Budget {
         if let Some((spent, limit)) = self.progress()
             && spent >= limit
         {
-            return Err(BudgetError(format!(
+            return Err(BudgetError::Before(format!(
                 "session budget exhausted ({spent} spent, limit {limit}). No request sent to {provider}"
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn check_running_cli(&self, provider: &str, model: &str) -> Result<(), BudgetError> {
+        if let Some((spent, limit)) = self.progress()
+            && spent >= limit
+        {
+            return Err(BudgetError::During(format!(
+                "session budget exhausted ({spent} spent, limit {limit}). Stopped {provider}/{model}"
+            )));
+        }
+        self.check(provider, model)
+    }
+
+    /// A server-side ceiling also works when the first usage sample is the
+    /// final one. Prompt and cache cost remain unknown before the request.
+    pub(crate) fn stream_limit(
+        &self,
+        provider: &str,
+        model: &str,
+        body: &mut serde_json::Value,
+        field: &str,
+    ) -> Result<StreamLimit<'_>, BudgetError> {
+        self.check(provider, model)?;
+        let guard = self.account();
+        let Some(account) = guard.as_ref() else {
+            return Ok(StreamLimit::default());
+        };
+        let Some(price) = price_of(&account.prices, provider, model) else {
+            return Ok(StreamLimit::default());
+        };
+        if price.output > 0.0 {
+            let cap = ((account.limit - account.spent) * 1e6 / price.output).floor() as u64;
+            if cap == 0 {
+                return Err(BudgetError::Before(format!(
+                    "session budget exhausted. Cannot afford one output token for {provider}/{model}"
+                )));
+            }
+            if cap <= u64::from(u32::MAX) && body[field].as_u64().is_none_or(|max| cap < max) {
+                body[field] = cap.into();
+            }
+        } else if price.input == 0.0 && price.cached.unwrap_or_default() == 0.0 {
+            return Ok(StreamLimit::default());
+        }
+        Ok(StreamLimit {
+            priced: Some((self, price.clone())),
+            error: None,
+        })
     }
 
     pub(super) fn charge(&self, record: &Record) {
@@ -258,6 +347,44 @@ mod tests {
         assert!(budget.check("env", "test").is_err());
         assert!(budget.check_cli("claude", "unknown").is_err());
         assert!(budget.check_cli("codex", "unknown").is_err());
+    }
+
+    #[test]
+    fn limits_cover_running_requests_and_never_raise_a_smaller_cap() {
+        let budget = Budget::default();
+        let price = PriceConfig {
+            model: "test".into(),
+            input: 2000.0,
+            output: 1000.0,
+            cached: Some(0.0),
+        };
+        budget.configure(Some(1.0), &[price]);
+        budget.charge(&request(500));
+        let mut body = serde_json::json!({"max_output_tokens": 42});
+        let mut stream = budget
+            .stream_limit("chatgpt", "test", &mut body, "max_output_tokens")
+            .unwrap();
+        assert_eq!(body["max_output_tokens"], 42);
+        let mut chat = serde_json::json!({});
+        let mut other = budget
+            .stream_limit("env", "test", &mut chat, "max_tokens")
+            .unwrap();
+        assert_eq!(chat["max_tokens"], 500);
+        let mut usage = Usage {
+            prompt_tokens: 300,
+            cached_tokens: 60,
+            ..Default::default()
+        };
+        assert!(!stream.stop(Some(&usage)));
+        usage.completion_tokens = 20;
+        assert!(stream.stop(Some(&usage)));
+        assert!(matches!(stream.error, Some(BudgetError::During(_))));
+        // The final report on a different stream spends the balance.
+        assert!(!other.stop(None));
+        budget.charge(&request(500));
+        assert!(other.stop(None));
+        assert!(budget.check_running_cli("claude", "unknown").is_err());
+        assert_eq!(budget.progress(), Some((1.0, 1.0)));
     }
 
     #[test]

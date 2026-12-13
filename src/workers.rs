@@ -684,8 +684,13 @@ fn run_with_progress(
     let stderr = child.stderr.take().unwrap();
     // Bounded and lossy so a slow observer never blocks guest output.
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    let stdout = std::thread::spawn(move || match accounting {
-        Some((agent, budget)) => output::worker(stdout, tx, &agent, &budget),
+    // The model can finish just as its final report reaches the limit.
+    // Let Git package that worker's result, while stopping other AI jobs.
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reported = finished.clone();
+    let reader_accounting = accounting.clone();
+    let stdout = std::thread::spawn(move || match reader_accounting {
+        Some((agent, budget)) => output::worker(stdout, tx, &agent, &budget, &reported),
         None => tail(stdout, Some(tx)),
     });
     let stderr = std::thread::spawn(move || tail(stderr, None));
@@ -696,6 +701,14 @@ fn run_with_progress(
         }
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if let Some((agent, budget)) = &accounting
+            && let Err(err) = budget.check_running_cli(agent, "unknown")
+            && !finished.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.into());
         }
         if stop() || start.elapsed() >= timeout {
             let _ = child.kill();
@@ -714,4 +727,34 @@ fn run_with_progress(
     } else {
         report
     })
+}
+
+#[cfg(all(test, unixlike))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_job_exhausting_the_budget_stops_a_running_worker() {
+        let budget = std::sync::Arc::new(crate::usage::Budget::default());
+        budget.configure(Some(1.0), &[]);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo ready; exec sleep 30"]);
+        let err = run_with_progress(
+            cmd,
+            Duration::from_secs(5),
+            &mut || false,
+            false,
+            &mut |message| {
+                assert_eq!(message.trim(), "ready");
+                // The balance changes while the worker has no more output.
+                budget.configure(Some(0.0), &[]);
+            },
+            Some(("codex".into(), budget.clone())),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::usage::BudgetError::During(_))
+        ));
+    }
 }

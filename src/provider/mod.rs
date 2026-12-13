@@ -513,12 +513,20 @@ pub fn stream_chat(
     tools: &[ToolSpec],
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
-    target
-        .provider
-        .budget
-        .check(&target.provider.name, &target.model)?;
+    let mut body = request_body(target, messages, tools);
+    let field = if body.get("max_completion_tokens").is_some() {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let mut limit = target.provider.budget.stream_limit(
+        &target.provider.name,
+        &target.model,
+        &mut body,
+        field,
+    )?;
     let started = Instant::now();
-    let completion = chat_stream(target, messages, tools, on_event)?;
+    let completion = chat_stream(target, &body, tools, &mut limit, on_event)?;
     crate::usage::record_with_budget(
         &target.provider.name,
         &target.model,
@@ -526,18 +534,21 @@ pub fn stream_chat(
         started.elapsed(),
         Some(&target.provider.budget),
     );
+    if let Some(error) = limit.error {
+        return Err(error.into());
+    }
     Ok(completion)
 }
 
 /// [`stream_chat`] proper: the request and its stream.
 fn chat_stream(
     target: &Target,
-    messages: &[Message],
+    body: &Value,
     tools: &[ToolSpec],
+    limit: &mut crate::usage::StreamLimit<'_>,
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
-    let body = request_body(target, messages, tools);
-    let body_bytes = serde_json::to_vec(&body)?;
+    let body_bytes = serde_json::to_vec(body)?;
     // The body only: the key travels in a header, which is never printed.
     if std::env::var_os("ATELIER_DEBUG").is_some() {
         eprintln!("--> {}", String::from_utf8_lossy(&body_bytes));
@@ -552,11 +563,11 @@ fn chat_stream(
     }
 
     let text_calls = !tools.is_empty() && dialect::enabled();
-    let out = read_stream(reader, tools, text_calls, on_event)?;
+    let out = read_stream(reader, tools, text_calls, limit, on_event)?;
 
     if let Ok(path) = std::env::var(TRACE_ENV_VAR) {
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        let entry = build_trace_entry(&target.model, &body, &tool_names, &out);
+        let entry = build_trace_entry(&target.model, body, &tool_names, &out);
         trace(&path, &entry);
     }
 
@@ -570,6 +581,7 @@ fn read_stream(
     reader: impl Read,
     tools: &[ToolSpec],
     text_calls: bool,
+    limit: &mut crate::usage::StreamLimit<'_>,
     mut on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
     let mut out = Completion::default();
@@ -634,9 +646,15 @@ fn read_stream(
         if let Some(usage) = chunk.usage {
             out.usage = Some(usage.into());
         }
+        // A final, usage-only trailer may settle a completed answer. If a
+        // further delta arrives, apply the latest cumulative report first.
         let Some(choice) = chunk.choices.into_iter().next() else {
             continue;
         };
+        if limit.stop(out.usage.as_ref()) {
+            out.interrupted = true;
+            return Ok(out);
+        }
         let delta = choice.delta;
         if let Some(fr) = choice.finish_reason {
             finish_reason = Some(fr);
@@ -1710,14 +1728,20 @@ mod tests {
     /// completion, and the content and reasoning shown along the way.
     fn read_with(stream: &[u8], text_calls: bool) -> (Completion, String, String) {
         let (mut shown, mut reasoning) = (String::new(), String::new());
-        let completion = read_stream(stream, &read_tool(), text_calls, |ev| {
-            match ev {
-                StreamEvent::Content(c) => shown.push_str(c),
-                StreamEvent::Reasoning(r) => reasoning.push_str(r),
-                StreamEvent::Progress(_) => {}
-            }
-            ControlFlow::Continue(())
-        })
+        let completion = read_stream(
+            stream,
+            &read_tool(),
+            text_calls,
+            &mut Default::default(),
+            |ev| {
+                match ev {
+                    StreamEvent::Content(c) => shown.push_str(c),
+                    StreamEvent::Reasoning(r) => reasoning.push_str(r),
+                    StreamEvent::Progress(_) => {}
+                }
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         (completion, shown, reasoning)
     }
@@ -1740,14 +1764,20 @@ mod tests {
         );
         let mut stages = Vec::new();
         let mut shown = String::new();
-        let completion = read_stream(stream.as_bytes(), &[], false, |ev| {
-            match ev {
-                StreamEvent::Progress(p) => stages.push(p.stage.clone()),
-                StreamEvent::Content(c) => shown.push_str(c),
-                StreamEvent::Reasoning(_) => {}
-            }
-            ControlFlow::Continue(())
-        })
+        let completion = read_stream(
+            stream.as_bytes(),
+            &[],
+            false,
+            &mut Default::default(),
+            |ev| {
+                match ev {
+                    StreamEvent::Progress(p) => stages.push(p.stage.clone()),
+                    StreamEvent::Content(c) => shown.push_str(c),
+                    StreamEvent::Reasoning(_) => {}
+                }
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         assert_eq!(stages, ["loading", "downloading", "prompt"]);
         assert_eq!(shown, "Hi");
@@ -1853,10 +1883,16 @@ mod tests {
     fn a_stop_while_a_block_is_held_keeps_it_as_text() {
         let deltas = content(&["Ok ", "<tool_call>{\"name\"", " more"]);
         let mut seen = 0;
-        let c = read_stream(&sse(&deltas, "stop")[..], &read_tool(), true, |_| {
-            seen += 1;
-            ControlFlow::Break(())
-        })
+        let c = read_stream(
+            &sse(&deltas, "stop")[..],
+            &read_tool(),
+            true,
+            &mut Default::default(),
+            |_| {
+                seen += 1;
+                ControlFlow::Break(())
+            },
+        )
         .unwrap();
         assert_eq!(seen, 1);
         assert!(c.interrupted);
@@ -1864,14 +1900,20 @@ mod tests {
         assert!(c.tool_calls.is_empty());
 
         let mut first = true;
-        let c = read_stream(&sse(&deltas, "stop")[..], &read_tool(), true, |_| {
-            // Shown "Ok " goes on; the stop comes with the next piece shown.
-            if std::mem::take(&mut first) {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
-            }
-        })
+        let c = read_stream(
+            &sse(&deltas, "stop")[..],
+            &read_tool(),
+            true,
+            &mut Default::default(),
+            |_| {
+                // Shown "Ok " goes on; the stop comes with the next piece shown.
+                if std::mem::take(&mut first) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            },
+        )
         .unwrap();
         assert!(!c.interrupted, "nothing more was shown before the end");
         assert_eq!(c.content, "Ok <tool_call>{\"name\" more");

@@ -16,6 +16,7 @@ pub(super) fn worker(
     stream: SyncSender<String>,
     agent: &str,
     budget: &Budget,
+    finished: &std::sync::atomic::AtomicBool,
 ) -> String {
     let mut reader = BufReader::new(pipe);
     let mut output = String::new();
@@ -56,6 +57,7 @@ pub(super) fn worker(
         let model = event["model"].as_str().unwrap_or("unknown");
         match (agent, event["type"].as_str()) {
             ("codex", Some("turn.completed")) if !accounted => {
+                finished.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(report) = cli::Report::codex(&event["usage"]) {
                     report.record(agent, model, budget);
                 }
@@ -65,6 +67,7 @@ pub(super) fn worker(
                 emit(event["item"]["text"].as_str().unwrap_or_default());
             }
             ("claude", Some("result")) if !accounted => {
+                finished.store(true, std::sync::atomic::Ordering::Release);
                 for row in cli::Claude::new(false).result(&event).into_iter().take(128) {
                     row.record(agent, model, budget);
                 }

@@ -3438,6 +3438,43 @@ fn session_budget_warns_then_stops_before_sending_the_next_request() {
     assert_eq!(usage_log(&dir).len(), 2);
 }
 
+#[test]
+fn priced_stream_limits_output_and_stops_on_an_intermediate_usage_report() {
+    let mock = Mock::start(Arc::new(|_| {
+        let first = serde_json::json!({"choices":[{"index":0,"delta":{"content":"before"}}]});
+        let usage =
+            serde_json::json!({"choices":[],"usage":{"completion_tokens":8,"prompt_tokens":1}});
+        let late = serde_json::json!({"choices":[{"index":0,"delta":{"content":"AFTER-LIMIT"}}]});
+        sse_response(&[
+            &first.to_string(),
+            &usage.to_string(),
+            &usage.to_string(),
+            &late.to_string(),
+        ])
+    }));
+    let dir = unique_dir("active-budget");
+    let user = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("atelier.toml"),
+        "[budget]\nsession=1.0\n[[price]]\nmodel='env/mock'\ninput=200000.0\noutput=100000.0\n",
+    )
+    .unwrap();
+    let out = run_print(&mock.base_url(), &dir, "short answer");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("session budget exhausted"),
+        "{out:?}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("AFTER-LIMIT"));
+    assert_eq!(mock.requests(), 1);
+    let body: serde_json::Value = serde_json::from_str(&mock.body(0)).unwrap();
+    assert_eq!(body["max_tokens"], 10);
+    let log = usage_log(&dir);
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["completion_tokens"], 8);
+}
+
 /// Case 19 — the usage log and `atelier stats`. Every model request appends
 /// a line (provider, model, project, tokens, cached tokens, duration), with
 /// zeros when the endpoint reports no usage; `atelier stats --json` totals

@@ -98,17 +98,10 @@ pub(crate) fn stream_in_session(
     budget: &crate::usage::Budget,
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
-    budget.check(USAGE_PROVIDER, model)?;
+    let mut body = build_body(model, options, messages, tools);
+    let mut limit = budget.stream_limit(USAGE_PROVIDER, model, &mut body, "max_output_tokens")?;
     let started = Instant::now();
-    let completion = responses_stream(
-        base_url,
-        access_token,
-        model,
-        options,
-        messages,
-        tools,
-        on_event,
-    )?;
+    let completion = responses_stream(base_url, access_token, &body, &mut limit, on_event)?;
     crate::usage::record_with_budget(
         USAGE_PROVIDER,
         model,
@@ -116,6 +109,9 @@ pub(crate) fn stream_in_session(
         started.elapsed(),
         Some(budget),
     );
+    if let Some(error) = limit.error {
+        return Err(error.into());
+    }
     Ok(completion)
 }
 
@@ -128,14 +124,11 @@ const USAGE_PROVIDER: &str = "chatgpt";
 fn responses_stream(
     base_url: &str,
     access_token: &str,
-    model: &str,
-    options: &Map<String, Value>,
-    messages: &[Message],
-    tools: &[ToolSpec],
+    body: &Value,
+    limit: &mut crate::usage::StreamLimit<'_>,
     mut on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
-    let body = build_body(model, options, messages, tools);
-    let body_bytes = serde_json::to_vec(&body)?;
+    let body_bytes = serde_json::to_vec(body)?;
     if std::env::var_os("ATELIER_DEBUG").is_some() {
         eprintln!("--> {}", String::from_utf8_lossy(&body_bytes));
     }
@@ -180,6 +173,12 @@ fn responses_stream(
         let Ok(ev) = serde_json::from_str::<RespEvent>(data) else {
             continue;
         };
+        if limit.stop(accum.usage.as_ref()) {
+            let mut out = accum.finish();
+            out.tool_calls.clear();
+            out.interrupted = true;
+            return Ok(out);
+        }
         // As in `stream_chat`, a `Break` from the caller ends the stream:
         // partial text is kept, possibly-incomplete tool calls are not.
         let mut stop = false;

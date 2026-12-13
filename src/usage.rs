@@ -44,7 +44,7 @@ use crate::settings::{PriceConfig, Settings};
 
 mod budget;
 pub(crate) mod cli;
-pub(crate) use budget::{Budget, BudgetError};
+pub(crate) use budget::{Budget, BudgetError, StreamLimit};
 
 /// How far back `atelier stats` looks unless told.
 const DEFAULT_DAYS: u64 = 30;
@@ -212,11 +212,20 @@ fn price_of<'a>(prices: &'a [PriceConfig], provider: &str, model: &str) -> Optio
 /// What a request cost at `price` (per million tokens; cached prompt tokens
 /// at their own rate when there is one).
 fn cost_of(record: &Record, price: &PriceConfig) -> f64 {
-    let cached = record.cached_tokens.min(record.prompt_tokens);
-    let fresh = record.prompt_tokens - cached;
+    token_cost(
+        price,
+        record.prompt_tokens,
+        record.cached_tokens,
+        record.completion_tokens,
+    )
+}
+
+fn token_cost(price: &PriceConfig, input: u64, cached: u64, output: u64) -> f64 {
+    let cached = cached.min(input);
+    let fresh = input - cached;
     (fresh as f64 * price.input
         + cached as f64 * price.cached.unwrap_or(price.input)
-        + record.completion_tokens as f64 * price.output)
+        + output as f64 * price.output)
         / 1e6
 }
 
