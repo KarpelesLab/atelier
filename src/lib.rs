@@ -47,6 +47,7 @@ pub mod oauth;
 pub mod own;
 pub mod oxinfer;
 pub mod permissions;
+mod plugins;
 pub mod preflight;
 pub mod provider;
 pub mod review;

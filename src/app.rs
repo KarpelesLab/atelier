@@ -92,6 +92,10 @@ pub fn run(args: &[String]) -> Result<u8> {
     if args.first().map(String::as_str) == Some("update") {
         return update::run_command().map(|()| 0);
     }
+    // Manage extensions without opening a session or running project hooks.
+    if matches!(args.first().map(String::as_str), Some("plugin" | "plugins")) {
+        return plugins::run_command(&args[1..]);
+    }
     // The manager observes existing owners without opening a session here.
     if args.first().map(String::as_str) == Some("manager") {
         #[cfg(unixlike)]
