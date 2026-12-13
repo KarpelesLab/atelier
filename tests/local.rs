@@ -595,7 +595,39 @@ fn sessions_hear_when_their_server_dies() {
     let (replacement, count) = bench.in_use().unwrap();
     assert_ne!(server, replacement);
     assert_eq!(count, 1);
+    // Hold a polling connection through the stop, as a slow session
+    // that has not yet seen its server ready would do.
+    let mut poller = BufReader::new(
+        std::os::unix::net::UnixStream::connect(atelier::coord::socket_path(&bench.coord()))
+            .unwrap(),
+    );
+    poller
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut poll = |id| {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "local",
+            "params": {"proto": atelier::coord::PROTO, "start": true}
+        });
+        writeln!(poller.get_mut(), "{message}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(poller.read_line(&mut line).unwrap(), 0);
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == id {
+                break reply;
+            }
+        }
+    };
+    assert_eq!(poll(1)["result"]["state"], "up");
     assert!(bench.run(&["local", "stop"]).contains("stopped"));
+    assert!(
+        poll(2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stopped while connecting")
+    );
     let stopped = third.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(stopped.contains("was stopped"), "{stopped}");
     quit(a);

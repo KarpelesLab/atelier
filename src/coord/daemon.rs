@@ -175,6 +175,8 @@ struct State {
     settling: Option<Instant>,
     /// The local model's server and who uses it (see [`super::infer`]).
     local: infer::Table,
+    /// Connections still polling for a server that has already stopped.
+    retired_leases: BTreeSet<u64>,
     /// When the last instance or owner left (or the daemon started).
     last_active: Option<Instant>,
     /// Why the daemon is ending, once it is.
@@ -218,6 +220,7 @@ impl State {
         }
         self.calls.retain(|_, c| c.caller != conn);
         // Its use of the local model's server ends here too.
+        self.retired_leases.remove(&conn);
         if self.local.release(conn) {
             self.last_active = Some(Instant::now());
         }
@@ -229,6 +232,7 @@ impl State {
     fn local_ended(&mut self, unexpected: bool) {
         let event = notification("local-ended", json!({ "unexpected": unexpected }));
         for conn in self.local.leases.keys() {
+            self.retired_leases.insert(*conn);
             self.send(*conn, event.clone());
         }
         self.local = infer::Table::default();
@@ -548,6 +552,14 @@ impl Daemon {
     fn local(&self, st: &mut State, conn: u64, p: &Value) -> Reply {
         if let Some(refusal) = admit(p) {
             return refusal;
+        }
+        // A stop can arrive between a "starting" reply and the poll
+        // that would have seen "up". That poll must not restart the server.
+        // An explicit /local gets a fresh connection.
+        if st.retired_leases.contains(&conn) {
+            return fail(
+                "the local model server stopped while connecting. Run /local to reconnect",
+            );
         }
         match &st.local.phase {
             Phase::Failed(why, at) if at.elapsed() < infer::FAILED_KEEP => {
