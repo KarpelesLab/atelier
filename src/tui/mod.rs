@@ -953,16 +953,7 @@ fn apply_event(r: &mut Renderer, ev: UiEvent) {
             r.push_line(format!("{PROMPT}{t}"), false);
         }
         UiEvent::AskApproval { tool, arguments } => {
-            let args = truncate_tail_head(&arguments, 200);
-            r.emit_block(&format!("⚠ allow tool '{tool}'?  {args}"), false);
-            r.emit_block(
-                if r.reserve_lines {
-                    "   Reply from Atelier Manager or an attached terminal."
-                } else {
-                    "   [y] once   [a] always   [n] deny"
-                },
-                false,
-            );
+            r.show_approval(&tool, &arguments);
             r.approval_pending = true;
         }
         UiEvent::AskUser(question) => r.ask(question),
@@ -1460,6 +1451,24 @@ impl Renderer {
         lock(&self.queue).push_back(line);
     }
 
+    /// Preserve the line REPL's single-line prompt for pipe clients.
+    fn show_approval(&mut self, tool: &str, arguments: &str) {
+        if self.front == Front::Repl {
+            let args: String = arguments.chars().take(200).collect();
+            if self.reserve_lines {
+                println!(
+                    "allow tool '{tool}' {args}? Reply from Atelier Manager or an attached terminal."
+                );
+            } else {
+                print!("allow tool '{tool}' {args}? [y]once / [a]lways / [n]o: ");
+            }
+        } else {
+            let args = truncate_tail_head(arguments, 200);
+            self.emit_block(&format!("⚠ allow tool '{tool}'?  {args}"), false);
+            self.emit_block("   [y] once   [a] always   [n] deny", false);
+        }
+    }
+
     /// Print a question from the model — itself, its numbered options and
     /// how to answer, as ordinary scrollback lines — and wait for the answer
     /// on the input line.
@@ -1740,11 +1749,7 @@ impl Ui for TuiUi<'_> {
     /// Between turns there is no pump, so the keyboard is read here until
     /// the answer is in — from it, or from a remote (see [`host`]).
     fn ask_approval(&mut self, tool: &str, arguments: &str) -> agent::Approval {
-        let args = truncate_tail_head(arguments, 200);
-        self.r
-            .emit_block(&format!("⚠ allow tool '{tool}'?  {args}"), false);
-        self.r
-            .emit_block("   [y] once   [a] always   [n] deny", false);
+        self.r.show_approval(tool, arguments);
         let _ = self.r.refresh();
         host::ask_approval(self, tool, arguments)
     }
