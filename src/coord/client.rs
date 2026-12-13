@@ -77,6 +77,16 @@ struct Me {
     parent: Option<String>,
 }
 
+impl Me {
+    fn update_message(&self) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "update",
+            "params": { "status": self.status, "model": self.model },
+        })
+    }
+}
+
 #[derive(Default)]
 struct Link {
     /// The write half while connected.
@@ -465,20 +475,20 @@ impl Client {
     /// Tell the other instances what this one is doing (`idle`/`working`)
     /// and with which model. Best effort; also resent on reconnect.
     pub fn update(&self, status: &str, model: &str) {
-        {
+        // Serialize changes with each other and with publishing a new link.
+        let mut link = lock(&self.sh.link);
+        let line = {
             let mut me = lock(&self.sh.me);
             if me.status == status && me.model == model {
                 return;
             }
             me.status = status.to_string();
             me.model = model.to_string();
+            me.update_message()
+        };
+        if let Some(out) = link.out.as_mut() {
+            let _ = writeln!(out, "{line}");
         }
-        let line = json!({
-            "jsonrpc": "2.0",
-            "method": "update",
-            "params": { "status": status, "model": model },
-        });
-        let _ = self.sh.write(&line);
     }
 
     /// The messages received since the last call, oldest first.
@@ -663,6 +673,16 @@ impl Shared {
         *lock(&self.locks) = locks::parse(&answer["result"]["locks"], &self.id);
         {
             let mut link = lock(&self.link);
+            // A turn can start while hello is in flight. Send the latest
+            // state before any waiting requests can use this connection.
+            let refresh = {
+                let me = lock(&self.me);
+                (hello["status"] != me.status || hello["model"] != me.model)
+                    .then(|| me.update_message())
+            };
+            if let Some(line) = refresh {
+                writeln!(out, "{line}")?;
+            }
             link.coordinator = answer["result"]["coordinator"]["version"]
                 .as_str()
                 .unwrap_or("?")

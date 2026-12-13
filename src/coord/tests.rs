@@ -63,6 +63,37 @@ fn client(dir: &Path, name: &str) -> Arc<Client> {
     })
 }
 
+#[test]
+fn a_turn_started_during_hello_is_announced_on_connect() {
+    let dir = Dir::new("during-hello");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&dir.0)).unwrap();
+    let parent = client(&dir.0, "proj");
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut lines = BufReader::new(&stream).lines();
+    let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let hello = next();
+    assert_eq!(hello["method"], "hello");
+    assert_eq!(hello["params"]["status"], "idle");
+
+    // Neither change can reach the coordinator until it acknowledges hello.
+    parent.update("working", "mock");
+    parent.update("working", "other");
+    let reply = json!({"jsonrpc": "2.0", "id": hello["id"], "result": {}});
+    writeln!(&stream, "{reply}").unwrap();
+    assert!(parent.connected());
+    let update = next();
+    assert_eq!(update["method"], "update");
+    assert_eq!(
+        update["params"],
+        json!({"status": "working", "model": "other"})
+    );
+    parent.stop();
+}
+
 /// An instance that is the subagent of another says so, and `list` — the
 /// `peers` tool, `/peers` — shows it.
 #[test]
