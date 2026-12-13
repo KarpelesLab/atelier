@@ -3803,7 +3803,9 @@ mod tests {
     #[cfg(unixlike)]
     impl Peers {
         pub(super) fn start(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("atl-agent-{name}-{}", std::process::id()));
+            // scratch_session(name) clears its project before each test.
+            // Keep the live coordinator socket outside that directory.
+            let dir = std::env::temp_dir().join(format!("atl-peers-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = coord::daemon::Config {
                 dir: dir.clone(),
