@@ -1405,7 +1405,10 @@ running now. `session` is as of the last time the session was idle.
 - **What was said before**: [`session/history`](#sessionhistory). On a
   shared session it is answered at any time, also in the middle of a turn —
   from the conversation as it stood when the session was last idle, which
-  is everything before the running turn.
+  is everything before the running turn. For [managed sessions](manager.md)
+  using a CLI backend, `stored` stays false. Between turns the response can
+  include `recent` with a `prompt` excerpt and up to 64 KiB of the latest
+  `reply` from that process.
 - **The turn in progress** is sent again from its start, right behind the
   `initialize` result: its `turn/started`, then every event it produced so
   far, in order. (The last 2 MiB of them; when more than that was dropped,
@@ -1424,7 +1427,7 @@ running now. `session` is as of the last time the session was idle.
 |-|---------------------|
 | `turn/started` | A notification of its own, sent to every remote when a turn starts, whoever started it: `{"turn": 7, "text": "the prompt", "from": "terminal"}`. `from` is `terminal` (typed at the owner's terminal, or started by the session itself) or `remote-N` |
 | `turn/start` | The prompt is served at the owner's terminal as if typed there (and shown there as the remote's). `images` as usual; `max_turns` is not supported and is ignored. Turn ids are the session's: they count every turn since the owner started, not this remote's |
-| `turn/steer`, `turn/interrupt` | As usual, on the running turn whoever started it. A steering message the turn did not take is not returned in `turn/ended`: it becomes the next prompt, as a line still queued at the owner's terminal does |
+| `turn/steer`, `turn/interrupt` | As usual, on the running turn whoever started it. An optional `turn` number on `turn/steer` rejects delivery to a different turn. A steering message the turn did not take is not returned in `turn/ended`: it becomes the next prompt, as a line still queued at the owner's terminal does |
 | `turn/ended` | Sent to every remote. No `undelivered` |
 | `command/run` | The command runs **in the owner's process**, which is where the session's settings live: `/model`, `/mode`, `/mcp add`, `/compact`, `/new` change the one session for everybody. With `"start": true`, a line that is a prompt (or a command that stands for one) is sent at once, on the model the command asks for, and the result is `{"handled": true, "kind": "prompt" \| "expanded", "turn": 7}`; without it the line is handed back, as usual. `/config` and `/quit` come back as `config` and `quit`: the settings screen is the owner terminal's, and leaving is `shutdown` |
 | `event/*` between turns | `event/idle`, which also carries the output of commands typed at the owner's terminal |

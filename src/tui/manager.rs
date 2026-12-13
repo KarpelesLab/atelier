@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
@@ -267,6 +267,7 @@ impl Panel {
                 let label = match entry.state.as_str() {
                     "question" => "Question",
                     "approval" => "Approval",
+                    _ if entry.turn.is_some() => "Prompt",
                     _ => "Last prompt",
                 };
                 if !entry.preview.is_empty() {
@@ -279,7 +280,12 @@ impl Panel {
                 if !entry.error.is_empty() {
                     line(detail + 4, ATTENTION, &format!(" Error   {}", entry.error));
                 } else if !entry.reply.is_empty() {
-                    line(detail + 4, "", &format!(" Last reply   {}", entry.reply));
+                    let label = if entry.turn.is_some() {
+                        "Replying"
+                    } else {
+                        "Last reply"
+                    };
+                    line(detail + 4, "", &format!(" {label}   {}", entry.reply));
                 }
             }
         } else {
@@ -333,10 +339,11 @@ impl Panel {
 
 pub(crate) fn run() -> Result<()> {
     let mut panel = Panel::default();
+    let mut visible_since = Instant::now();
     let (send, updates) = mpsc::sync_channel(1);
     let (refresh, wake) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        while send.send(Board::read()).is_ok() {
+        while send.send((Instant::now(), Board::read())).is_ok() {
             if matches!(
                 wake.recv_timeout(REFRESH),
                 Err(mpsc::RecvTimeoutError::Disconnected)
@@ -368,8 +375,13 @@ pub(crate) fn run() -> Result<()> {
                 }
             }
             match updates.try_recv() {
-                Ok(Ok(board)) => panel.update(board),
-                Ok(Err(e)) => panel.note = format!("{e:#}"),
+                // A snapshot queued while attached may still show a
+                // question we just answered or a turn that already ended.
+                Ok((started, _)) if started < visible_since => {
+                    let _ = refresh.try_send(());
+                }
+                Ok((_, Ok(board))) => panel.update(board),
+                Ok((_, Err(e))) => panel.note = format!("{e:#}"),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => bail!("session reader stopped"),
             }
@@ -428,6 +440,7 @@ pub(crate) fn run() -> Result<()> {
             Ok(_) => "Back in Manager".into(),
             Err(e) => format!("Cannot open session · {e:#}"),
         };
+        visible_since = Instant::now();
         let _ = refresh.try_send(());
     }
 }

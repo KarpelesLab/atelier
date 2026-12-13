@@ -3417,3 +3417,56 @@ fn manager_can_leave_a_question_pending_and_answer_it_on_return() {
     next.keys(b"q");
     assert_eq!(next.exit(), 0);
 }
+
+#[test]
+fn manager_opens_a_different_project_and_recovers_its_detached_codex_reply() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = echo();
+    let dir = project("manager-codex");
+    let _guard = Managed(&dir);
+    let codex = dir.join("codex");
+    std::fs::write(
+        &codex,
+        r#"#!/bin/sh
+set -eu
+test "$1" = app-server
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line
+read -r line
+echo '{"id":2,"result":{"thread":{"id":"abc"},"model":"mock"}}'
+read -r line
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/completed","params":{"threadId":"abc","turnId":"t","item":{"type":"agentMessage","id":"a","text":"detached reply"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"completed"}}}'
+read -r line
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = atelier(&mock.base_url(), &dir, &["manager"]);
+    cmd.current_dir(dir.parent().unwrap())
+        .env("ATELIER_BACKEND", "codex")
+        .env("ATELIER_CODEX_BIN", codex);
+    let mut term = Term::spawn(cmd);
+    term.wait_for("Atelier Manager");
+    term.line(&format!("n{}", dir.display()));
+    term.wait_for("Managed session ready");
+    term.line("minspect");
+    term.wait_for("Last reply   detached reply");
+    let view = board(&mock, &dir);
+    assert_eq!(view["sessions"][0]["backend"], "codex");
+    assert_eq!(view["sessions"][0]["project"], dir.to_str().unwrap());
+    term.keys(b"\r");
+    term.wait_for("latest managed reply");
+    term.wait_for("detached reply");
+    term.keys(b"\x04");
+    term.wait_for("Back in Manager");
+    term.keys(b"xy");
+    term.wait_for("Closing managed session");
+    wait_until("Codex project released", || record(&dir).is_none());
+    term.keys(b"q");
+    assert_eq!(term.exit(), 0);
+    assert_eq!(mock.requests(), 0);
+}
