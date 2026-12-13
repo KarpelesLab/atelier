@@ -216,6 +216,7 @@ pub struct Config {
     variants: BTreeMap<String, Map<String, Value>>,
     /// `[[price]]` entries in force, the project's first.
     prices: Vec<PriceConfig>,
+    pub(crate) budget: Arc<crate::usage::Budget>,
 }
 
 impl Config {
@@ -352,6 +353,7 @@ impl Config {
             backend: Backend::OpenAi,
             start_local: false,
             model_from_env: false,
+            budget: Arc::clone(&provider.budget),
             providers: vec![Arc::new(provider)],
             default_provider: 0,
             roles: ModelRoles::default(),
@@ -364,7 +366,8 @@ impl Config {
     /// added (or replaced — the server's port and key change when it is
     /// restarted) and the main model becomes `model`, the name the server
     /// knows this session's model by.
-    pub fn use_local(&mut self, provider: Provider, model: &str) {
+    pub fn use_local(&mut self, mut provider: Provider, model: &str) {
+        provider.budget = Arc::clone(&self.budget);
         let provider = Arc::new(provider);
         match self.providers.iter_mut().find(|p| p.name == provider.name) {
             Some(slot) => *slot = provider,
@@ -395,7 +398,10 @@ impl Config {
                     ));
                     continue;
                 }
-                Ok(p) => Arc::new(p),
+                Ok(mut p) => {
+                    p.budget = Arc::clone(&self.budget);
+                    Arc::new(p)
+                }
                 Err(e) => {
                     warnings.push(format!("{e:#}"));
                     continue;
@@ -451,6 +457,9 @@ impl Config {
         }
 
         self.prices = merged_prices(project, user);
+        if let Some(warning) = self.budget.configure(user.budget.session, &self.prices) {
+            warnings.push(warning);
+        }
         crate::oxinfer::set_providers(&self.providers);
         warnings
     }

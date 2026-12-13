@@ -3393,6 +3393,45 @@ fn usage_log(cwd: &Path) -> Vec<serde_json::Value> {
     lines
 }
 
+/// A single prompt buys two requests. The first reaches the warning
+/// threshold, and the second reaches the limit. Both request a tool so
+/// the agent would normally make another request.
+#[test]
+fn session_budget_warns_then_stops_before_sending_the_next_request() {
+    let mock = Mock::start(Arc::new(|n| {
+        if n > 1 {
+            return answer_response("unwanted request");
+        }
+        let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "id": format!("ls-{n}"), "type":"function",
+            "function": {"name":"ls","arguments":"{}"}
+        }]}}]});
+        let (prompt, cached) = if n == 0 { (1000, 400) } else { (200, 0) };
+        let usage = serde_json::json!({"choices": [], "usage": {
+            "prompt_tokens": prompt, "total_tokens": prompt, "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": cached},
+        }});
+        sse_response(&[&chunk.to_string(), &usage.to_string()])
+    }));
+    let dir = unique_dir("session-budget");
+    let user = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("atelier.toml"),
+        "[budget]\nsession = 1.0\n[[price]]\nmodel = 'env/mock'\ninput = 1000.0\noutput = 0.0\ncached = 500.0\n",
+    ).unwrap();
+    // A project cannot raise the user's limit, even when trusted.
+    std::fs::write(dir.join("atelier.toml"), "[budget]\nsession = 10.0\n").unwrap();
+    trust_project(&dir);
+    let out = run_print(&mock.base_url(), &dir, "list it");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(stderr.matches("80% used").count(), 1, "{stderr}");
+    assert!(stderr.contains("session budget exhausted"), "{stderr}");
+    assert_eq!(mock.requests(), 2, "{out:?}");
+    assert_eq!(usage_log(&dir).len(), 2);
+}
+
 /// Case 19 — the usage log and `atelier stats`. Every model request appends
 /// a line (provider, model, project, tokens, cached tokens, duration), with
 /// zeros when the endpoint reports no usage; `atelier stats --json` totals

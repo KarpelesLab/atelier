@@ -513,13 +513,18 @@ pub fn stream_chat(
     tools: &[ToolSpec],
     on_event: impl FnMut(StreamEvent) -> ControlFlow<()>,
 ) -> Result<Completion> {
+    target
+        .provider
+        .budget
+        .check(&target.provider.name, &target.model)?;
     let started = Instant::now();
     let completion = chat_stream(target, messages, tools, on_event)?;
-    crate::usage::record(
+    crate::usage::record_with_budget(
         &target.provider.name,
         &target.model,
         completion.usage.as_ref(),
         started.elapsed(),
+        Some(&target.provider.budget),
     );
     Ok(completion)
 }

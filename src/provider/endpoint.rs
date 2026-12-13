@@ -38,6 +38,8 @@ const LOCAL_TIMEOUT_MS: u64 = 3_600_000;
 #[derive(Debug)]
 pub struct Provider {
     pub name: String,
+    /// Shared with all other chat endpoints of this session.
+    pub(crate) budget: Arc<crate::usage::Budget>,
     /// Base URL including the `/v1` suffix; endpoints are appended to it.
     pub base_url: String,
     key: KeySource,
@@ -94,6 +96,7 @@ impl Provider {
     pub fn from_env(base_url: String, api_key: Option<String>) -> Self {
         Self {
             name: ENV_PROVIDER.to_string(),
+            budget: Arc::default(),
             base_url,
             key: api_key.map_or(KeySource::None, KeySource::Fixed),
             headers: Vec::new(),
@@ -106,6 +109,7 @@ impl Provider {
     pub fn local(base_url: String, key: Option<String>) -> Self {
         Self {
             name: LOCAL_PROVIDER.to_string(),
+            budget: Arc::default(),
             base_url,
             key: key.map_or(KeySource::None, KeySource::Fixed),
             headers: Vec::new(),
@@ -143,6 +147,7 @@ impl Provider {
         };
         Ok(Self {
             name: name.to_string(),
+            budget: Arc::default(),
             base_url: cfg.base_url.trim().to_string(),
             key,
             headers: cfg

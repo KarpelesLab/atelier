@@ -42,6 +42,9 @@ use serde_json::{Value, json};
 use crate::provider::Usage;
 use crate::settings::{PriceConfig, Settings};
 
+mod budget;
+pub(crate) use budget::{Budget, BudgetError};
+
 /// How far back `atelier stats` looks unless told.
 const DEFAULT_DAYS: u64 = 30;
 
@@ -77,6 +80,18 @@ static SESSION: Mutex<Vec<Record>> = Mutex::new(Vec::new());
 
 /// Log a finished request and count it towards this session's totals.
 pub fn record(provider: &str, model: &str, usage: Option<&Usage>, took: Duration) {
+    record_with_budget(provider, model, usage, took, None);
+}
+
+/// Chat-completions providers share the session's spending limit. Account
+/// for a response before attempting the best-effort write to the log.
+pub(crate) fn record_with_budget(
+    provider: &str,
+    model: &str,
+    usage: Option<&Usage>,
+    took: Duration,
+    budget: Option<&Budget>,
+) {
     let usage = usage.cloned().unwrap_or_default();
     let record = Record {
         ts: now(),
@@ -90,6 +105,9 @@ pub fn record(provider: &str, model: &str, usage: Option<&Usage>, took: Duration
         cached_tokens: u64::from(usage.cached_tokens),
         duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
     };
+    if let Some(budget) = budget {
+        budget.charge(&record);
+    }
     if let Some(dir) = log_dir() {
         // Best effort, as the module docs say.
         let _ = append(&dir, &record);

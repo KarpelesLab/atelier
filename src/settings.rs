@@ -66,6 +66,9 @@ pub struct Settings {
     /// Token prices, for the cost column of `atelier stats` and `/usage`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub price: Vec<PriceConfig>,
+    /// A spending limit on priced model requests, from the user's file only.
+    #[serde(default, skip_serializing_if = "BudgetSettings::is_unset")]
+    pub budget: BudgetSettings,
     /// Bounds on the pursuit of a `/goal`.
     #[serde(default, skip_serializing_if = "GoalSettings::is_unset")]
     pub goals: GoalSettings,
@@ -375,6 +378,19 @@ pub struct PriceConfig {
     /// (default: the `input` price).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached: Option<f64>,
+}
+
+/// `[budget]`: amounts use the same currency as `[[price]]`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct BudgetSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<f64>,
+}
+
+impl BudgetSettings {
+    fn is_unset(&self) -> bool {
+        self.session.is_none()
+    }
 }
 
 /// `[search]`: the `web_search` tool's provider. Each field is overridden by
@@ -852,6 +868,7 @@ impl Settings {
             },
             variant,
             price: p.price.iter().chain(&u.price).cloned().collect(),
+            budget: u.budget,
             goals: GoalSettings {
                 max_rounds: p.goals.max_rounds.or(u.goals.max_rounds),
                 max_tokens: p.goals.max_tokens.or(u.goals.max_tokens),

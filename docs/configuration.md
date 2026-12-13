@@ -112,6 +112,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[[mcp]]`, `[[mcp_http]]` | both | by name, across both kinds; the project's once trusted | |
 | `[[provider]]`, `[variant.*]` | both | by name; a project's providers once trusted | |
 | `[[price]]` | both | the project's, then yours: the first for a model counts | |
+| `[budget] session` | yours only | | a repository cannot raise your spending limit |
 | `[[lsp]]` | both | by name, the project's first (the first entry listing an extension serves it); started only in a trusted project | a language server runs the project's code, whoever configured it |
 | `[search]` | both | whole table: the project's, when it has one | your key must not follow a project's provider or endpoint; its `url` and `key_env` count once trusted |
 | `[sandbox] enabled`, `memory_mb` | both | per key; the project's `enabled` once trusted | |
@@ -597,11 +598,34 @@ or `null` in JSON); a total that includes such requests is marked `+` and
 `priced_requests` says how many requests the cost covers. The first
 matching entry wins, a `provider/model` one before a bare one.
 
-There are no budgets or limits: this only counts.
-
 With [Claude](claude.md) or [Codex](codex.md), the CLI makes the model
-requests. They stay out of the usage log. `/usage` shows the counts the CLI reports
-(context at its latest request, output over the session).
+requests. They stay out of the usage log. `/usage` shows the counts the CLI
+reports (context at its latest request, output over the session).
+
+### Session spending limit
+
+To set an optional spending limit, put this in your **user-global**
+`~/.config/atelier/atelier.toml` alongside your prices.
+
+```toml
+[budget]
+session = 5.0
+```
+
+The limit uses the currency of `[[price]]`. Atelier warns once at 80% and
+reports when the limit is reached. It then refuses the next priced
+OpenAI-compatible chat request before sending it. `/usage` and
+[`usage/get`](protocol.md#usageget) show spending against the limit.
+Omit the setting for unlimited use, or set it to zero to block priced
+requests immediately. A new session process starts with a fresh budget.
+
+The main conversation, summaries, reviewers and subagents in that process
+share the budget. Separate processes have their own limits. Each completed
+request counts at the configured price, including the cached input rate.
+Check project price overrides as well as your own rates. Requests already
+in flight can exceed the limit. Missing usage counts as zero, and unpriced
+or zero-price models remain available. ChatGPT sign-in requests through the
+Responses API and external Claude or Codex CLI calls are outside this limit.
 
 ## `[review]`
 

@@ -357,6 +357,12 @@ pub const SPECS: &[Spec] = &[
     .both()
     .combined(),
     spec(
+        "budget",
+        Kind::Table,
+        "Session spending limit on priced chat requests, in the currency used by [[price]]",
+    )
+    .user_only(),
+    spec(
         "permissions.allow",
         Kind::List,
         "Tool calls that run without asking; a project's count once it is trusted",

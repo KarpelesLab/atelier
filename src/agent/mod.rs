@@ -575,6 +575,9 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             {
                 ui.info(&line);
             }
+            if let Some((spent, limit)) = cfg.budget.progress() {
+                ui.info(&format!("session budget: {spent} spent of {limit}"));
+            }
         }
         "/providers" => {
             for line in session.config().describe() {
@@ -2182,11 +2185,22 @@ impl Session {
             crate::own::turn(true);
         }
         let result = self.send_inner(user_input, ui);
+        // Catch spending by a reviewer, goal check or compaction after
+        // the main model's final response.
+        self.budget_notice(ui);
         self.turn_ended(result.is_ok(), ui);
         if own {
             crate::own::turn(false);
         }
         result
+    }
+
+    fn budget_notice(&self, ui: &mut dyn Ui) {
+        if self.child.is_none()
+            && let Some(notice) = self.cfg.budget.take_notice()
+        {
+            ui.notice(&notice);
+        }
     }
 
     fn send_inner(&mut self, user_input: &str, ui: &mut dyn Ui) -> Result<()> {
@@ -2324,6 +2338,7 @@ impl Session {
             self.deliver_queued(ui);
             // Surface any finished background reviews (non-blocking).
             self.drain_reviews(ui);
+            self.budget_notice(ui);
 
             let (messages, specs) = self.next_request(wrapping_up);
             // Stream into the UI, stopping early if the user asks (Ctrl-C).
@@ -2340,7 +2355,15 @@ impl Session {
                     ControlFlow::Continue(())
                 }
             };
-            let mut completion = match self.request(&messages, &specs, &mut on_event) {
+            let result = self.request(&messages, &specs, &mut on_event);
+            self.budget_notice(ui);
+            let mut completion = match result {
+                Err(e) if e.is::<crate::usage::BudgetError>() => {
+                    // The provider refused this step before sending it.
+                    self.steps -= 1;
+                    self.end_turn(ui)?;
+                    return Err(e);
+                }
                 Err(e) if !overflow_retried && provider::is_context_overflow(&e) => {
                     overflow_retried = true;
                     // The model's window is smaller than was thought: the
@@ -2522,7 +2545,11 @@ impl Session {
             let unconfigured = target.provider.name == crate::provider::endpoint::ENV_PROVIDER
                 && std::env::var_os("ATELIER_BASE_URL").is_none();
             match result {
-                Err(e) if unconfigured && e.downcast_ref::<provider::HttpError>().is_none() => {
+                Err(e)
+                    if unconfigured
+                        && !e.is::<provider::HttpError>()
+                        && !e.is::<crate::usage::BudgetError>() =>
+                {
                     Err(e.context(
                         "no model endpoint is configured and the built-in one is out of reach — \
                          /local (or `atelier --local`) runs a model on this machine; \

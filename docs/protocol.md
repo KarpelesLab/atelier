@@ -742,6 +742,7 @@ This session's model requests, tokens and cost — `/usage`.
 | `duration_ms` | Time spent waiting on the model |
 | `cost` | From the [`[[price]]`](configuration.md#usage-and-cost-price-atelier-stats-usage) tables; `null` when no request of the row has a price. With `priced_requests` < `requests` it is a lower bound |
 | `total` | The same sums over all rows |
+| `budget` | Present when the user sets a [session spending limit](configuration.md#session-spending-limit). `spent` and `limit` are numbers in the currency of `[[price]]` for priced chat requests. |
 
 With either CLI backend, `by_model` is empty and `total` holds zeros.
 `context_tokens` and `output_tokens` are the counts the CLI reported.

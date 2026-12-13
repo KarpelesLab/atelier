@@ -416,6 +416,9 @@ impl Session {
         let prices = self.config().prices();
         let mut data = crate::usage::session_data(prices, self.is_cli(), context, output);
         data["backend"] = self.backend_name().into();
+        if let Some((spent, limit)) = self.config().budget.progress() {
+            data["budget"] = json!({ "spent": spent, "limit": limit });
+        }
         data
     }
 
