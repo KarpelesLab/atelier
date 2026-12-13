@@ -5,7 +5,7 @@ OpenAI-compatible model APIs, runs tools inside a project directory, speaks
 MCP, and continuously feeds itself fresh context (git status, diagnostics,
 project layout) — from a deliberately small terminal interface.
 
-See [ROADMAP.md](ROADMAP.md) for the milestone plan and design rationale.
+The [roadmap](ROADMAP.md) lists open work and live verification still needed.
 
 ## Design in one breath
 
@@ -85,7 +85,7 @@ Linux (x86_64 or aarch64) — a static binary from the latest
 
 Both `atelier-x86_64-linux.gz` and `atelier-aarch64-linux.gz` contain static
 binaries built with [fullrust](https://github.com/KarpelesLab/fullrust).
-They need only a Linux kernel.
+Both include the optional [command sandbox](docs/sandbox.md).
 
 Release binaries **keep themselves up to date**: at most once a day, at
 startup, atelier checks for a newer release in the background, verifies the
@@ -132,7 +132,7 @@ first conversation, the REPL/TUI fallback).
 | [Editors (ACP)](docs/acp.md) | `atelier acp`: atelier as an [Agent Client Protocol](https://agentclientprotocol.com) agent for Zed and other ACP editors — setup, tool calls and diffs, permission requests, modes, slash commands, files through the editor; what is and isn't supported |
 | [Atelier Manager](docs/manager.md) | Live dashboard, pending questions and approvals, follow-ups, managed project sessions and JSON snapshots |
 | [Sessions](docs/sessions.md) | Persistence, `--continue`/`/new`, one owner per project (remote control, take over, `--attach`/`--take-over`/`--cancel`), automatic compaction |
-| [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |
+| [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log, [session budgets](docs/configuration.md#session-spending-limit) and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |
 | [Tools](docs/tools.md) | Every built-in tool's parameters and behavior |
 | [Memory](docs/memory.md) | What the agent remembers between sessions: the `memory` tool, where notes are kept, `/memory` |
 | [Custom commands](docs/commands.md) | Your own slash commands as Markdown files: `.atelier/commands/`, `$ARGUMENTS`/`$1`, `` !`command` `` output |
