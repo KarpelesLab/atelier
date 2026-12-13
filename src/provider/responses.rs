@@ -35,10 +35,8 @@
 //!   tool call (record `call_id`/`name`); `response.function_call_arguments.delta`
 //!   (`{ item_id, delta }`) appends argument fragments; the call completes at
 //!   `response.function_call_arguments.done` / `response.output_item.done`.
-//! - `response.completed` carries `response.usage` with `input_tokens`/
-//!   `output_tokens`/`total_tokens` → fill `Completion.usage`; `finish_reason`
-//!   isn't present as such — leave `None` (or set from an incomplete/`max_output_tokens`
-//!   signal if the API reports one).
+//! - `response.completed` and `response.incomplete` carry `response.usage`.
+//!   Incomplete responses cannot dispatch tools.
 //! - ignore unrecognized event types; a `response.failed`/`error` event → `Err`.
 //!
 //! Use the same connection hygiene as `stream_chat` (fresh connection per
@@ -193,7 +191,12 @@ fn responses_stream(
         }
     }
 
-    Ok(accum.finish())
+    let mut out = accum.finish();
+    if !out.tool_calls.is_empty() && limit.stop(out.usage.as_ref()) {
+        out.tool_calls.clear();
+        out.interrupted = true;
+    }
+    Ok(out)
 }
 
 /// Build the Responses request body from our shared message/tool types. Pure
@@ -327,6 +330,7 @@ struct RespToolCall {
 struct ResponsesAccum {
     content: String,
     usage: Option<Usage>,
+    incomplete: Option<String>,
     /// Tool calls in stable insertion order (i.e. output-item order).
     calls: Vec<RespToolCall>,
 }
@@ -404,7 +408,16 @@ impl ResponsesAccum {
                     }
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
+                if ev.r#type == "response.incomplete" {
+                    self.incomplete = Some(
+                        ev.response
+                            .as_ref()
+                            .and_then(|r| r.incomplete_details["reason"].as_str())
+                            .unwrap_or("incomplete")
+                            .to_owned(),
+                    );
+                }
                 if let Some(u) = ev.response.as_ref().and_then(|r| r.usage.as_ref()) {
                     self.usage = Some(Usage {
                         prompt_tokens: u.input_tokens,
@@ -444,9 +457,18 @@ impl ResponsesAccum {
         Ok(())
     }
 
-    /// Collapse the running state into the final [`Completion`]. `finish_reason`
-    /// isn't part of the Responses protocol as such, so it's left `None`.
-    fn finish(self) -> Completion {
+    /// Keep partial text and usage, but never run a truncated tool call.
+    fn finish(mut self) -> Completion {
+        let finish_reason = self.incomplete.map(|reason| {
+            self.calls.clear();
+            if reason == "max_output_tokens" {
+                self.content.push_str(super::TRUNCATION_NOTE);
+                "length".into()
+            } else {
+                self.content.push_str("\n\n[response incomplete]");
+                "incomplete".into()
+            }
+        });
         let tool_calls = self
             .calls
             .into_iter()
@@ -460,7 +482,7 @@ impl ResponsesAccum {
             content: self.content,
             tool_calls,
             usage: self.usage,
-            finish_reason: None,
+            finish_reason,
             interrupted: false,
         }
     }
@@ -506,6 +528,8 @@ struct RespItem {
 
 #[derive(Deserialize, Default)]
 struct RespResponse {
+    #[serde(default)]
+    incomplete_details: Value,
     #[serde(default)]
     usage: Option<RespUsage>,
     #[serde(default)]
@@ -772,6 +796,25 @@ mod tests {
         assert_eq!(completion.tool_calls[0].arguments, r#"{"a":1}"#);
         assert_eq!(completion.tool_calls[1].id, "call_b");
         assert_eq!(completion.tool_calls[1].arguments, r#"{"b":1}"#);
+    }
+
+    #[test]
+    fn output_limit_keeps_usage_and_drops_unfinished_calls() {
+        let mut accum = ResponsesAccum::default();
+        for raw in [
+            r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+            r#"{"type":"response.output_item.added","item":{"id":"fc_a","type":"function_call","call_id":"call_a","name":"write"}}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"output_tokens":5}}}"#,
+        ] {
+            let event = serde_json::from_str(raw).unwrap();
+            accum.handle_event(&event, &mut |_| {}).unwrap();
+        }
+        let out = accum.finish();
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert!(out.content.starts_with("partial"));
+        assert!(out.content.ends_with(super::super::TRUNCATION_NOTE));
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(out.usage.unwrap().completion_tokens, 5);
     }
 
     /// A `response.failed` frame surfaces the nested error message as an `Err`.

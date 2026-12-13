@@ -58,8 +58,7 @@ const MIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// shorter default fails fast.
 const DEFAULT_LIST_MODELS_TIMEOUT_MS: u64 = 15_000;
 /// Appended to `Completion::content` when the response was cut off by the
-/// model's output token limit (`finish_reason == "length"`, no tool calls) —
-/// see [`should_append_truncation_note`].
+/// model's output token limit (`finish_reason == "length"`).
 const TRUNCATION_NOTE: &str = "\n\n[response truncated: reached the model's output token limit]";
 
 /// Resolve the connect-timeout duration to use, honoring
@@ -260,7 +259,7 @@ impl ToolCall {
 pub struct Completion {
     /// Accumulated answer text (reasoning excluded). When the response was
     /// cut off by the model's output token limit (`finish_reason ==
-    /// "length"`, no tool calls), a truncation note is appended — see
+    /// "length"`), a truncation note is appended — see
     /// [`TRUNCATION_NOTE`].
     pub content: String,
     /// Tool calls the model requested, if any.
@@ -725,8 +724,13 @@ fn read_stream(
         }
     }
     out.finish_reason = finish_reason;
-    if should_append_truncation_note(&out.finish_reason, &out.tool_calls) {
+    if out.finish_reason.as_deref() == Some("length") {
+        // Even valid JSON can be a fragment of the intended tool batch.
+        out.tool_calls.clear();
         out.content.push_str(TRUNCATION_NOTE);
+    } else if !out.tool_calls.is_empty() && limit.stop(out.usage.as_ref()) {
+        out.tool_calls.clear();
+        out.interrupted = true;
     }
 
     Ok(out)
@@ -759,17 +763,6 @@ fn request_body(target: &Target, messages: &[Message], tools: &[ToolSpec]) -> Va
         body["stream_options"]["progress"] = json!(true);
     }
     body
-}
-
-/// Whether [`stream_chat`] should append [`TRUNCATION_NOTE`] to the
-/// accumulated content: only when the provider's last `finish_reason` was
-/// `"length"` (the response was cut off by the output token limit) and no
-/// tool calls were requested. A `"length"` finish alongside tool calls
-/// usually means the call's *arguments* were truncated mid-stream rather than
-/// the answer text, so it's left untouched here — `"stop"`, `"tool_calls"`,
-/// `"content_filter"`, and `None` are all left untouched too.
-fn should_append_truncation_note(finish_reason: &Option<String>, tool_calls: &[ToolCall]) -> bool {
-    finish_reason.as_deref() == Some("length") && tool_calls.is_empty()
 }
 
 /// Build one JSONL trace record for a [`stream_chat`] call: the request
@@ -1243,35 +1236,18 @@ mod tests {
         assert_eq!(chunk.choices[0].finish_reason, None);
     }
 
-    /// `should_append_truncation_note` is true only for `"length"` with no
-    /// tool calls; `"stop"`, `"tool_calls"`, `"length"` alongside tool calls,
-    /// and a missing finish reason must all leave content untouched.
     #[test]
-    fn truncation_note_only_for_length_without_tool_calls() {
-        let no_calls: Vec<ToolCall> = Vec::new();
-        let with_call = vec![ToolCall {
-            id: "call_1".to_string(),
-            name: "read_file".to_string(),
-            arguments: "{}".to_string(),
-        }];
-
-        assert!(should_append_truncation_note(
-            &Some("length".to_string()),
-            &no_calls
-        ));
-        assert!(!should_append_truncation_note(
-            &Some("length".to_string()),
-            &with_call
-        ));
-        assert!(!should_append_truncation_note(
-            &Some("stop".to_string()),
-            &no_calls
-        ));
-        assert!(!should_append_truncation_note(
-            &Some("tool_calls".to_string()),
-            &with_call
-        ));
-        assert!(!should_append_truncation_note(&None, &no_calls));
+    fn a_token_limit_discards_structured_calls_but_keeps_the_truncation_note() {
+        let deltas = [json!({"tool_calls": [{"index": 0, "id": "call_x",
+            "function": {"name": "read", "arguments": "{}"}}]})];
+        let (cut, _, _) = read_with(&sse(&deltas, "length"), false);
+        assert!(cut.tool_calls.is_empty());
+        assert!(cut.content.ends_with(TRUNCATION_NOTE));
+        let (full, _, _) = read_with(&sse(&deltas, "tool_calls"), false);
+        assert_eq!(full.tool_calls.len(), 1);
+        assert!(full.content.is_empty());
+        let (normal, _, _) = read_with(&sse(&content(&["ok"]), "stop"), false);
+        assert_eq!(normal.content, "ok");
     }
 
     /// Transport-level connect/send failures that are worth retrying.
