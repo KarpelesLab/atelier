@@ -38,8 +38,9 @@ case "$job" in
             export CLAUDE_CONFIG_DIR="$HOME/.claude"
             cp -R /work/config "$CLAUDE_CONFIG_DIR"
             export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-            /work/claude -p --no-session-persistence --strict-mcp-config --setting-sources user \
-                --permission-mode acceptEdits --allowedTools Bash Edit Write </work/task
+            # Azusa runs as guest root. Tell Claude it is inside the sandbox.
+            IS_SANDBOX=1 /work/claude -p --no-session-persistence \
+                --dangerously-skip-permissions </work/task
         fi
         cd "$repo"
         # Keep an otherwise successful agent's unfinished tracked/untracked edits.

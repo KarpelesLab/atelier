@@ -75,7 +75,7 @@ echo worker-report
         executable(
             &p.0.join("bin/codex"),
             r#"
-test "$1" = exec
+test "$*" = "exec --ephemeral --dangerously-bypass-approvals-and-sandbox -"
 test "$(cat "$HOME/.codex/auth.json")" = fixture
 test ! -e "$HOME/.codex/history.jsonl"
 test ! -e untracked
@@ -138,7 +138,12 @@ echo worker-report
     }
 
     fn call(&self, real: bool, name: &str, args: Value, expected: bool) -> String {
+        self.call_as("codex", real, name, args, expected)
+    }
+
+    fn call_as(&self, agent: &str, real: bool, name: &str, args: Value, expected: bool) -> String {
         let mut cmd = self.command();
+        cmd.env("ATELIER_WORKER", agent);
         if real {
             cmd.env(
                 "ATELIER_NIXVM_BIN",
@@ -161,7 +166,11 @@ echo worker-report
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name,"arguments":args}
+        });
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let response: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -247,8 +256,13 @@ fn workflow(real: bool) {
     assert_eq!(fs::read_to_string(&local).unwrap(), "private");
     assert!(git("merge", &id, false).contains("local changes"));
     if real {
-        let result=p.call(true,"vm_test",json!({"from":id,"command":"test ! -e /work/config && test ! -e /work/codex && cat note"}),true);
-        assert_eq!(result, "base\nworker\n");
+        let result = p.call(
+            true,
+            "vm_test",
+            json!({"from":id,"command":"test ! -e /work/config && test ! -e /work/codex && cat note"}),
+            true,
+        );
+        assert!(result.contains("base\nworker\n"), "{result}");
         p.commit("untracked");
         let rebased = git("rebase", &id, true);
         assert!(rebased.contains("refs/atelier/workers/"), "{rebased}");
@@ -314,6 +328,12 @@ fn the_main_agent_is_given_workers_instead_of_writers() {
             .map(|v| v["function"]["name"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
+    let diagnostic = p.command().args(["doctor", "--offline"]).output().unwrap();
+    let diagnostic = String::from_utf8(diagnostic.stdout).unwrap();
+    assert!(
+        diagnostic.contains("delegate via") && diagnostic.contains("bin/codex"),
+        "{diagnostic}"
+    );
     let names = prompt(&mut p.command());
     for name in ["read", "vm_task", "vm_test", "vm_git", "issues"] {
         assert!(names.iter().any(|s| s == name), "{names:?}");
@@ -351,4 +371,44 @@ fn invalid_guest_result_never_becomes_a_ref() {
             .contains("45")
     );
     assert_eq!(p.git(&["for-each-ref", "refs/atelier"]), "");
+}
+
+#[test]
+#[ignore = "requires ATELIER_NIXVM_BIN with Azusa and its Git package"]
+fn real_azusa_claude_has_unrestricted_tools_and_only_its_own_profile() {
+    let p = Project::new();
+    fs::write(
+        p.dir().join("atelier.toml"),
+        "[permissions]\nallow=['vm_task']\n",
+    )
+    .unwrap();
+    fs::create_dir(p.0.join(".claude")).unwrap();
+    fs::write(p.0.join(".claude/.credentials.json"), "claude-fixture").unwrap();
+    executable(
+        &p.0.join("bin/claude"),
+        r#"
+test "$*" = "-p --no-session-persistence --dangerously-skip-permissions"
+test "$IS_SANDBOX" = 1
+test ! -e /work/codex
+test ! -e /work/config/auth.json
+test ! -e "$HOME/.codex"
+test "$(cat "$CLAUDE_CONFIG_DIR/.credentials.json")" = claude-fixture
+echo updated > "$CLAUDE_CONFIG_DIR/.credentials.json"
+echo "claude" >> note
+git commit -am "Claude worker change"
+"#,
+    );
+    let report = p.call_as(
+        "claude",
+        true,
+        "vm_task",
+        json!({"prompt":"Update note"}),
+        true,
+    );
+    assert!(report.contains("refs/atelier/workers/"), "{report}");
+    assert_eq!(fs::read_to_string(p.dir().join("note")).unwrap(), "base\n");
+    assert_eq!(
+        fs::read_to_string(p.0.join(".claude/.credentials.json")).unwrap(),
+        "claude-fixture"
+    );
 }

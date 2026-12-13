@@ -221,10 +221,26 @@ fn examine(root: &Path, opts: &Options) -> Report {
         check_endpoint(&mut report, &cfg, opts.offline);
     }
     check_instructions(&mut report, root);
-    check_extensions(&mut report, root, &settings);
+    let trust = Trust::load(root, &settings, crate::trust::Store::from_env());
+    check_extensions(&mut report, root, &settings, &trust);
     // The servers of both files (a project's server replacing the user's
     // of the same name), as a session would have them once trusted.
     let user = Settings::load_user().unwrap_or_default();
+    let defaults = trust.layered(&settings, &user).defaults;
+    use crate::permissions::Mode;
+    match Mode::from_env() {
+        Err(why) => report.add("permissions", Status::Fail, why),
+        Ok(mode) => {
+            let mode = mode.unwrap_or_else(|| Mode::for_project(&defaults, root));
+            report.ok("permissions", mode.to_string());
+            if mode == Mode::Delegate {
+                match crate::workers::describe(&cfg.backend) {
+                    Ok(detail) => report.ok("VM worker", detail),
+                    Err(e) => report.add("VM worker", Status::Warn, format!("{e:#}")),
+                }
+            }
+        }
+    }
     check_mcp(
         &mut report,
         &Settings::layered(&user, &settings),
@@ -580,7 +596,7 @@ fn check_instructions(report: &mut Report, root: &Path) {
 
 /// What extends the agent here: memory, skills, commands, agents, hooks.
 /// Counts when all is well; a warning naming each file that was skipped.
-fn check_extensions(report: &mut Report, root: &Path, settings: &Settings) {
+fn check_extensions(report: &mut Report, root: &Path, settings: &Settings, trust: &Trust) {
     let store = memory::Store::new(root, memory::global_dir());
     let notes = store.list();
     let global = notes
@@ -603,7 +619,6 @@ fn check_extensions(report: &mut Report, root: &Path, settings: &Settings) {
 
     // Whether the project's hooks run is part of whether the project is
     // trusted (see `trust`).
-    let trust = Trust::load(root, settings, crate::trust::Store::from_env());
     let user_config = Settings::user_dir().map(|d| d.join(crate::settings::FILE_NAME));
     let hooks = Hooks::load(
         root,

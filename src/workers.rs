@@ -30,7 +30,7 @@ fn home() -> Option<PathBuf> {
 
 fn nixvm() -> Option<PathBuf> {
     if let Some(bin) = env("ATELIER_NIXVM_BIN") {
-        return config::cli_path(&bin);
+        return config::cli_path(&bin)?.canonicalize().ok();
     }
     config::cli_path("nixvm")
         .filter(|p| p.is_absolute())
@@ -51,7 +51,10 @@ pub(crate) fn offered(tool: &dyn Tool) -> bool {
 }
 
 pub(crate) fn available(root: &Path) -> bool {
-    nixvm().is_some() && root.ancestors().any(|p| p.join(".git").exists())
+    // An explicitly selected VM that vanished should fail at launch.
+    // Never silently re-enable host writes because that path is broken.
+    root.ancestors().any(|p| p.join(".git").exists())
+        && (env("ATELIER_NIXVM_BIN").is_some() || nixvm().is_some())
 }
 
 #[derive(Clone, Copy)]
@@ -64,25 +67,14 @@ enum ToolKind {
 
 struct WorkerTool {
     kind: ToolKind,
-    default_agent: &'static str,
+    agent: String,
 }
 
 pub(crate) fn register(tools: &mut ToolRegistry, backend: &Backend) {
     if tools.get("vm_task").is_some() {
         return;
     }
-    let default_agent = match backend {
-        Backend::Claude { .. } => "claude",
-        Backend::OpenAi
-            if config::cli_path(
-                &env("ATELIER_CODEX_BIN").unwrap_or_else(config::default_codex_bin),
-            )
-            .is_none() =>
-        {
-            "claude"
-        }
-        _ => "codex",
-    };
+    let agent = selected_agent(backend);
     for kind in [
         ToolKind::Task,
         ToolKind::Test,
@@ -91,9 +83,41 @@ pub(crate) fn register(tools: &mut ToolRegistry, backend: &Backend) {
     ] {
         tools.register(Box::new(WorkerTool {
             kind,
-            default_agent,
+            agent: agent.clone(),
         }));
     }
+}
+
+fn selected_agent(backend: &Backend) -> String {
+    env("ATELIER_WORKER").unwrap_or_else(|| {
+        match backend {
+            Backend::Claude { .. } => "claude",
+            Backend::Codex { .. } => "codex",
+            Backend::OpenAi => {
+                let bin = env("ATELIER_CODEX_BIN").unwrap_or_else(config::default_codex_bin);
+                if config::cli_path(&bin).is_some() {
+                    "codex"
+                } else {
+                    "claude"
+                }
+            }
+        }
+        .to_owned()
+    })
+}
+
+pub(crate) fn describe(backend: &Backend) -> Result<String> {
+    let vm = nixvm().context("install nixvm with Azusa support or set ATELIER_NIXVM_BIN")?;
+    let agent = selected_agent(backend);
+    let bin = agent_binary(
+        &agent,
+        &home().context("VM workers require an absolute HOME")?,
+    )?;
+    Ok(format!(
+        "delegate via {} with {agent} at {}",
+        vm.display(),
+        bin.display()
+    ))
 }
 
 impl Tool for WorkerTool {
@@ -137,7 +161,14 @@ impl Tool for WorkerTool {
         };
         ToolSpec {
             name: self.name().into(),
-            description: description.into(),
+            description: if matches!(self.kind, ToolKind::Task) {
+                format!(
+                    "{description} Uses a disposable copy of the {} configuration and credentials. Model usage may incur charges.",
+                    self.agent
+                )
+            } else {
+                description.into()
+            },
             parameters: json!({
                 "type":"object","properties":properties,"required":required,"additionalProperties":false
             }),
@@ -189,10 +220,9 @@ impl WorkerTool {
                 .with_context(|| format!("expected nonempty {key}"))
         };
         let from = args.get("from").map(|_| text("from")).transpose()?;
-        let agent = env("ATELIER_WORKER");
         let (job, task, from) = match self.kind {
             ToolKind::Task => {
-                let agent = agent.as_deref().unwrap_or(self.default_agent);
+                let agent = self.agent.as_str();
                 ensure!(
                     matches!(agent, "codex" | "claude"),
                     "ATELIER_WORKER must be codex or claude"
@@ -228,7 +258,7 @@ impl WorkerTool {
                 } else {
                     cmd.arg("list");
                 }
-                return run(cmd, Duration::from_secs(60), stop);
+                return run(cmd, Duration::from_secs(60), stop, false);
             }
         };
         let bin = nixvm().context("install nixvm with Azusa support or set ATELIER_NIXVM_BIN")?;
@@ -287,12 +317,14 @@ impl WorkerTool {
             .arg(&root)
             .arg(&project)
             .args([&input.head, &input.start, job]);
-        let report = run(cmd, Duration::from_secs(3600), stop)?;
-        if job == "test"
-            || share
-                .join("unchanged")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
+        let report = run(cmd, Duration::from_secs(3600), stop, job == "test")?;
+        if job == "test" {
+            return Ok(format!("[exit status: 0]\n{report}"));
+        }
+        if share
+            .join("unchanged")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
         {
             return Ok(report);
         }
@@ -333,28 +365,42 @@ fn codex_native(path: PathBuf) -> Result<PathBuf> {
     bail!("no Linux Codex binary in npm package, set ATELIER_WORKER_BIN")
 }
 
+fn agent_binary(job: &str, home: &Path) -> Result<PathBuf> {
+    match job {
+        "codex" => {
+            let bin = env("ATELIER_WORKER_BIN")
+                .or_else(|| env("ATELIER_CODEX_BIN"))
+                .unwrap_or_else(config::default_codex_bin);
+            codex_native(config::cli_path(&bin).context("Codex not found, set ATELIER_WORKER_BIN")?)
+        }
+        "claude" => {
+            let bin = env("ATELIER_WORKER_BIN")
+                .or_else(|| env("ATELIER_CLAUDE_BIN"))
+                .unwrap_or_else(|| "claude".into());
+            config::cli_path(&bin)
+                .or_else(|| {
+                    if bin != "claude" {
+                        return None;
+                    }
+                    config::cli_path(home.join(".local/bin/claude").to_str()?)
+                })
+                .context("Claude not found, set ATELIER_WORKER_BIN")
+        }
+        _ => bail!("ATELIER_WORKER must be codex or claude"),
+    }
+}
+
 fn stage_agent(job: &str, home: &Path, share: &Path) -> Result<()> {
-    let (bin, source, files) = if job == "codex" {
-        let bin = env("ATELIER_WORKER_BIN")
-            .or_else(|| env("ATELIER_CODEX_BIN"))
-            .unwrap_or_else(config::default_codex_bin);
-        let bin = config::cli_path(&bin).context("Codex not found, set ATELIER_WORKER_BIN")?;
+    let bin = agent_binary(job, home)?;
+    let (source, files) = if job == "codex" {
         (
-            codex_native(bin)?,
             env("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
             ["auth.json", "config.toml"],
         )
     } else {
-        let bin = env("ATELIER_WORKER_BIN")
-            .or_else(|| env("ATELIER_CLAUDE_BIN"))
-            .unwrap_or_else(|| "claude".into());
-        let path = config::cli_path(&bin)
-            .or_else(|| (bin == "claude").then(|| home.join(".local/bin/claude")))
-            .context("Claude not found, set ATELIER_WORKER_BIN")?;
         (
-            path,
             env("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".claude")),
@@ -421,7 +467,12 @@ fn tail(mut pipe: impl Read) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn run(mut cmd: Command, timeout: Duration, stop: &mut dyn FnMut() -> bool) -> Result<String> {
+fn run(
+    mut cmd: Command,
+    timeout: Duration,
+    stop: &mut dyn FnMut() -> bool,
+    include_stderr: bool,
+) -> Result<String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -447,7 +498,9 @@ fn run(mut cmd: Command, timeout: Duration, stop: &mut dyn FnMut() -> bool) -> R
     let report = stdout.join().unwrap_or_default();
     let diagnostic = stderr.join().unwrap_or_default();
     ensure!(status.success(), "{status}\n{diagnostic}\n{report}");
-    Ok(if report.is_empty() {
+    Ok(if include_stderr && !diagnostic.is_empty() {
+        format!("{report}\n[stderr]\n{diagnostic}")
+    } else if report.is_empty() {
         diagnostic
     } else {
         report
