@@ -22,6 +22,9 @@
 //! makes the connection a user of the server, and it stops being one when
 //! it ends, however the process went. The server is stopped once nobody has
 //! held a lease for a minute. Nothing is written for a lease.
+//! `local-model {id}` identifies a lease's model once chosen. While another
+//! session stays, an unused model can be unloaded. A `local-ended` notice
+//! goes only to the leases of the server that ended.
 //!
 //! **The server outlives the coordinator.** It is started detached, and
 //! what it takes to find it again — port, key, pid and when that process
@@ -39,7 +42,7 @@
 //! The key travels over the coordinator's socket only (mode 0600, in a
 //! directory of mode 0700): it reaches the user's own processes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -148,8 +151,12 @@ pub(super) enum Phase {
 #[derive(Debug)]
 pub(super) struct Table {
     pub phase: Phase,
-    /// The connections that use the server, with what each said of itself.
-    pub leases: BTreeMap<u64, Value>,
+    /// A session has a lease even while it is still choosing its model.
+    pub leases: BTreeMap<u64, Option<String>>,
+    /// Models whose last user left while another session stayed.
+    pub unused_models: BTreeSet<String>,
+    /// Hold new leases until this bounded management request finishes.
+    pub unloading: bool,
     /// Since when nobody has held a lease.
     pub unused_since: Instant,
 }
@@ -159,12 +166,41 @@ impl Default for Table {
         Self {
             phase: Phase::Down,
             leases: BTreeMap::new(),
+            unused_models: BTreeSet::new(),
+            unloading: false,
             unused_since: Instant::now(),
         }
     }
 }
 
 impl Table {
+    pub(super) fn release(&mut self, conn: u64) -> bool {
+        let Some(model) = self.leases.remove(&conn) else {
+            return false;
+        };
+        self.unused_since = Instant::now();
+        if self.leases.is_empty() {
+            // Keep the last model warm for the server's idle minute.
+            self.unused_models.clear();
+        } else if let Some(model) = model
+            && !self.leases.values().flatten().any(|id| *id == model)
+        {
+            self.unused_models.insert(model);
+        }
+        true
+    }
+
+    /// Never guess which model a session still choosing (or an older
+    /// client that does not say) will need.
+    pub(super) fn next_unused(&mut self) -> Option<String> {
+        if self.unloading || self.leases.is_empty() || self.leases.values().any(Option::is_none) {
+            return None;
+        }
+        let id = self.unused_models.pop_first()?;
+        self.unloading = true;
+        Some(id)
+    }
+
     /// Whether there is nothing here to stay for: no server, none on its
     /// way, nobody waiting for one.
     pub(super) fn idle(&self) -> bool {
@@ -398,15 +434,60 @@ pub struct Lease {
 
 struct Held {
     stop: AtomicBool,
-    /// The connection the lease is on, to close it from another thread.
-    stream: Mutex<Option<UnixStream>>,
+    /// The connection and the model to announce on every replacement.
+    link: Mutex<Link>,
+    /// Read once, by the session that owns this lease.
+    notice: Mutex<Option<String>>,
+}
+
+struct Link {
+    stream: Option<UnixStream>,
+    model: Option<String>,
+}
+
+impl Link {
+    fn announce(&mut self) {
+        if let (Some(stream), Some(id)) = (&mut self.stream, &self.model) {
+            let msg = json!({"jsonrpc": "2.0", "method": "local-model", "params": {"id": id}});
+            // A closed connection is replaced by keep(), which replays
+            // the selection. An unannounced lease inhibits unloading.
+            let _ = writeln!(stream, "{msg}");
+        }
+    }
+}
+
+impl Lease {
+    pub(crate) fn use_model(&self, id: &str) {
+        let mut link = self.shared.link.lock().unwrap_or_else(|p| p.into_inner());
+        link.model = Some(id.into());
+        link.announce();
+    }
+
+    pub(crate) fn take_notice(&self) -> Option<String> {
+        self.shared
+            .notice
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+impl Held {
+    fn ended(&self, reason: &str, dir: &Path) {
+        let message = format!(
+            "The local model server (oxinfer) {reason}. Run /local to reconnect. See {} for details.",
+            dir.join(LOG_FILE).display()
+        );
+        *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        self.link.lock().unwrap_or_else(|p| p.into_inner()).stream = None;
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        let stream = self.shared.stream.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(stream) = stream.as_ref() {
+        let link = self.shared.link.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(stream) = link.stream.as_ref() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -500,11 +581,16 @@ pub fn acquire(
     let endpoint = endpoint.expect("asked to start one");
     let shared = Arc::new(Held {
         stop: AtomicBool::new(false),
-        stream: Mutex::new(conn.out.try_clone().ok()),
+        link: Mutex::new(Link {
+            stream: Some(conn.out.try_clone()?),
+            model: None,
+        }),
+        notice: Mutex::new(None),
     });
     let keeper = Arc::clone(&shared);
     let (dir, exe, ask) = (dir.to_path_buf(), exe.map(Path::to_path_buf), ask.clone());
-    std::thread::spawn(move || keep(&keeper, conn, &dir, exe.as_deref(), &ask));
+    let expected = endpoint.clone();
+    std::thread::spawn(move || keep(&keeper, conn, &dir, exe.as_deref(), &ask, &expected));
     Ok((Lease { shared }, endpoint))
 }
 
@@ -513,15 +599,28 @@ pub fn acquire(
 /// find the next coordinator (starting it, as instances do) and say again
 /// that the server is in use. That coordinator found the server by itself;
 /// it is not asked to start another.
-fn keep(held: &Held, mut conn: Conn, dir: &Path, exe: Option<&Path>, ask: &Ask) {
+fn keep(
+    held: &Held,
+    mut conn: Conn,
+    dir: &Path,
+    exe: Option<&Path>,
+    ask: &Ask,
+    expected: &Endpoint,
+) {
     let stopped = || held.stop.load(Ordering::Relaxed);
     loop {
         while !stopped() {
-            if conn
-                .read(Instant::now() + Duration::from_secs(3600))
-                .is_err()
-            {
-                break;
+            match conn.read(Instant::now() + Duration::from_secs(3600)) {
+                Ok(Some(msg)) if msg["method"] == "local-ended" => {
+                    let reason = if msg["params"]["unexpected"] == true {
+                        "exited unexpectedly"
+                    } else {
+                        "was stopped"
+                    };
+                    return held.ended(reason, dir);
+                }
+                Err(_) => break,
+                _ => {}
             }
         }
         let mut delay = RETRY_MIN;
@@ -530,17 +629,22 @@ fn keep(held: &Held, mut conn: Conn, dir: &Path, exe: Option<&Path>, ask: &Ask) 
                 return;
             }
             match take(dir, exe, ask, false, Duration::from_secs(15), &mut |_| {}) {
-                Ok((conn, _)) => break conn,
+                Ok((conn, Some(endpoint))) if endpoint == *expected => break conn,
+                // A new process would have another port or key. This
+                // session still points at the old one and cannot use it.
+                Ok(_) => return held.ended("is no longer running", dir),
                 Err(_) => {
                     std::thread::sleep(delay);
                     delay = (delay * 2).min(RETRY_MAX);
                 }
             }
         };
-        *held.stream.lock().unwrap_or_else(|p| p.into_inner()) = conn.out.try_clone().ok();
+        let mut link = held.link.lock().unwrap_or_else(|p| p.into_inner());
         if stopped() {
             return;
         }
+        link.stream = conn.out.try_clone().ok();
+        link.announce();
     }
 }
 

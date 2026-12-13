@@ -1288,10 +1288,18 @@ impl Session {
 
     /// Show the messages other instances sent since the last look; they
     /// are kept for the model's next turn. Returns whether any arrived.
-    /// Background jobs and agents that ended are shown on the same occasion
-    /// (see `jobs`).
+    /// Background jobs and agents that ended, and the loss of this
+    /// session's local server, are shown on the same occasion.
     pub fn poll_peers(&mut self, ui: &mut dyn Ui) -> bool {
-        let ended = jobs::announce(&self.roster(), &self.root, ui);
+        let mut ended = jobs::announce(&self.roster(), &self.root, ui);
+        if let Some(notice) = self
+            .local
+            .as_ref()
+            .and_then(crate::local::Local::take_notice)
+        {
+            ui.notice(&notice);
+            ended = true;
+        }
         let Some(coord) = &self.coord else {
             return ended;
         };

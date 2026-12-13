@@ -467,7 +467,20 @@ pub struct Local {
     /// What tells the coordinator the server has a user (none for a server
     /// it did not start).
     #[cfg(unixlike)]
-    _lease: Option<crate::coord::infer::Lease>,
+    lease: Option<crate::coord::infer::Lease>,
+}
+
+impl Local {
+    /// A server loss belongs to this session, even in a process hosting
+    /// several ACP sessions.
+    pub(crate) fn take_notice(&self) -> Option<String> {
+        #[cfg(unixlike)]
+        {
+            self.lease.as_ref()?.take_notice()
+        }
+        #[cfg(not(unixlike))]
+        None
+    }
 }
 
 /// `$XDG_DATA_HOME/atelier/oxinfer` (else `~/.local/share/…`): the program.
@@ -959,6 +972,33 @@ pub(crate) fn answers(port: u16, key: &str) -> bool {
     .is_ok()
 }
 
+/// Release one model on the coordinator's server. The API leaves it
+/// listed for the next request and refuses busy models. It can cancel
+/// an in-progress load, so only ask to unload a ready model.
+#[cfg(unixlike)]
+pub(crate) fn unload_idle(port: u16, key: &str, id: &str) -> Result<()> {
+    let api = Api {
+        root: format!("http://127.0.0.1:{port}"),
+        key: Some(key.to_string()),
+    };
+    let wait = Duration::from_secs(2);
+    let listing = api.request("GET", "/api/web/models", None, wait)?;
+    let ready = listing["data"].as_array().is_some_and(|models| {
+        models.iter().any(|m| {
+            m["id"] == id && m["state"] == "ready" && m["requests"].as_u64().unwrap_or(0) == 0
+        })
+    });
+    if ready {
+        api.request(
+            "POST",
+            "/api/web/models/unload",
+            Some(json!({"id": id})),
+            wait,
+        )?;
+    }
+    Ok(())
+}
+
 /// The server's HTTP interface: oxinfer's management API (`/api/web/…`),
 /// which lists, fetches and loads models. The coordinator's server is on
 /// loopback and takes the key only the user's own ateliers are given; one
@@ -974,13 +1014,23 @@ pub struct Api {
 impl Api {
     /// One request; the answer's JSON, or the error oxinfer gave.
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        // The plan of a download lists a repository over the network.
+        self.request(method, path, body, Duration::from_secs(120))
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let url = format!("{}{path}", self.root);
         let mut req = rsurl::Request::new(method, &url)
             .with_context(|| format!("building request for {url}"))?
             .header("accept", "application/json")
-            .connect_timeout(Duration::from_secs(5))
-            // The plan of a download lists a repository over the network.
-            .max_time(Duration::from_secs(120));
+            .connect_timeout(timeout.min(Duration::from_secs(5)))
+            .max_time(timeout);
         if let Some(key) = &self.key {
             req = req.header("authorization", &format!("Bearer {key}"));
         }
@@ -1296,6 +1346,10 @@ impl Server {
     /// repository, files that are no model — fails here, with why.
     pub fn load(self, model: &Model, say: &mut dyn FnMut(&str)) -> Result<Local> {
         let id = model.id();
+        #[cfg(unixlike)]
+        if let Some(lease) = &self.lease {
+            lease.use_model(&id);
+        }
         let state = |listed: &Value| listed["state"].as_str().unwrap_or_default().to_string();
         let listed = self.api.model(&id);
         if !listed.as_ref().is_some_and(usable) {
@@ -1313,7 +1367,9 @@ impl Server {
                 })),
             )?;
         }
-        if !listed.is_some_and(|m| matches!(state(&m).as_str(), "ready" | "busy")) {
+        // An unloaded model stays listed and loads on the first request.
+        // Polling for a load that hasn't started would just delay it.
+        if !listed.is_some_and(|m| matches!(state(&m).as_str(), "ready" | "busy" | "unloaded")) {
             let deadline = Instant::now() + Duration::from_secs(2);
             while let Some(now) = self.api.model(&id) {
                 match state(&now).as_str() {
@@ -1336,7 +1392,7 @@ impl Server {
             base_url: format!("{}/v1", self.api.root),
             key: self.api.key,
             #[cfg(unixlike)]
-            _lease: self.lease,
+            lease: self.lease,
         })
     }
 }
@@ -1947,6 +2003,24 @@ mod tests {
             }
         });
         (base, hits)
+    }
+
+    #[cfg(unixlike)]
+    #[test]
+    fn release_leaves_active_and_loading_models_alone() {
+        let models = json!({"data": [
+            {"id":"waiting", "state":"loading"},
+            {"id":"busy", "state":"busy"},
+            {"id":"active", "state":"ready", "requests":1},
+            {"id":"other", "state":"ready"}
+        ]});
+        let (base, requests) =
+            serve(|_| vec![("/api/web/models".into(), models.to_string().into_bytes())]);
+        let port = base.rsplit_once(':').unwrap().1.parse().unwrap();
+        for id in ["waiting", "busy", "active", "unknown"] {
+            unload_idle(port, "test", id).unwrap();
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
     /// A stand-in oxinfer: says its version (or, like the oldest ones, that

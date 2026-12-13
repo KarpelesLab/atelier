@@ -183,6 +183,18 @@ fn answer(
                     json(&serde_json::json!({"id": id, "load": {"state": "queued"}})),
                 )
             }
+            ("POST", "/api/web/models/unload") => {
+                let id = text(&body["id"]);
+                assert_eq!(body, serde_json::json!({"id": id}));
+                let mut models = models.lock().unwrap();
+                let entry = models.iter_mut().find(|m| m[0] == id).unwrap();
+                entry[3] = "unloaded".to_string();
+                note(format!("unload {id}"));
+                (
+                    "200 OK",
+                    json(&serde_json::json!({"id": id, "unloaded": true})),
+                )
+            }
             ("POST", "/v1/chat/completions") => {
                 let model = text(&body["model"]);
                 note(format!("chat {model}"));
@@ -302,7 +314,7 @@ impl Bench {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn atelier")
     }
@@ -524,8 +536,72 @@ fn ateliers_share_one_server_and_each_has_its_model() {
     // not print it.
     assert!(!bench.run(&["coordinator", "status"]).contains(key));
 
+    // Neither short-lived run unloaded a model its peer still uses.
+    assert!(bench.asked("unload ").is_empty());
+    quit(a);
+    wait_for("only the model no longer in use to be unloaded", || {
+        (!bench.asked("unload ").is_empty()).then_some(())
+    });
+    assert_eq!(bench.asked("unload "), [format!("unload {one}")]);
+    assert_eq!(bench.in_use(), Some((server, 1)));
+    let (out, err) = text(&bench.print("epsilon", "org/two", &[]));
+    assert_eq!(
+        out.trim(),
+        format!("answer from {two} by {server}"),
+        "{err}"
+    );
+    quit(b);
+}
+
+/// A server crash reaches every waiting REPL. Old sessions don't hold a
+/// lease on a replacement they can't use.
+#[test]
+fn sessions_hear_when_their_server_dies() {
+    let bench = Bench::new("crash");
+    let listen = |mut child: Child| {
+        let err = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (started, ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if line.contains("type a message") {
+                    let _ = started.send(());
+                }
+                if line.contains("model server (oxinfer)") {
+                    let _ = tx.send(line);
+                }
+            }
+        });
+        // Don't kill the server while this session is still loading.
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        (child, rx)
+    };
+    let (a, first) = listen(bench.session("alpha", "org/one"));
+    bench.loaded(1);
+    let (b, second) = listen(bench.session("beta", "org/two"));
+    bench.loaded(2);
+    let (server, _) = wait_for("two users", || bench.in_use().filter(|(_, n)| *n == 2));
+    kill(server);
+    for rx in [&first, &second] {
+        let line = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(line.contains("exited unexpectedly"), "{line}");
+        assert!(
+            line.contains("/local") && line.contains("oxinfer.log"),
+            "{line}"
+        );
+    }
+    let (c, third) = listen(bench.session("gamma", "org/one"));
+    bench.loaded(3);
+    let (replacement, count) = bench.in_use().unwrap();
+    assert_ne!(server, replacement);
+    assert_eq!(count, 1);
+    assert!(bench.run(&["local", "stop"]).contains("stopped"));
+    let stopped = third.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(stopped.contains("was stopped"), "{stopped}");
     quit(a);
     quit(b);
+    quit(c);
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
 }
 
 /// The server is stopped once nobody uses it — a session that ended, and
@@ -555,6 +631,7 @@ fn the_server_stops_after_its_last_user_and_a_crash_counts_as_gone() {
     std::thread::sleep(Duration::from_millis(2500));
     assert!(alive(server));
     assert_eq!(bench.in_use(), Some((server, 1)));
+    assert!(bench.asked("unload ").is_empty());
 
     quit(a);
     wait_for("the server to be stopped", || {
@@ -618,6 +695,15 @@ fn the_server_survives_the_coordinator_and_is_adopted() {
     );
     assert_eq!(bench.servers(), [server]);
     assert_eq!(bench.asked("load ").len(), 1);
+
+    // Reconnecting restores the choice of model, too. A lease with
+    // unknown model would prevent the coordinator unloading this one.
+    assert!(bench.print("gamma", "org/two", &[]).status.success());
+    let two = id_of(&bench, "org/two");
+    wait_for("the other model to be released after adoption", || {
+        (!bench.asked("unload ").is_empty()).then_some(())
+    });
+    assert_eq!(bench.asked("unload "), [format!("unload {two}")]);
 
     // The coordinator and the last user both killed: nobody is left to say
     // the server is unused. The next coordinator there is — any atelier

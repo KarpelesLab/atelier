@@ -162,6 +162,12 @@ the coordinator start it; the others are given its address and key.
   it is loaded again by the next request that names it, which waits. So two
   large models on a machine that holds one work, slowly, each request
   paying for a load.
+- **Unused models can leave memory while the server stays up.** When the
+  last session using one model exits and others stay, the coordinator asks
+  oxinfer to unload that model if it is ready and idle. The files stay
+  on disk and the next request can load it again. Shared models stay in
+  use. If any session has yet to identify its model, the coordinator waits.
+  It leaves busy or loading models to oxinfer's own memory management.
 - **It stops by itself a minute after the last session using it exits**,
   freeing its memory. A session that crashes counts as gone: what tells the
   coordinator a session uses the server is a connection, which ends with
@@ -185,9 +191,11 @@ atelier local stop       # end the server now
 atelier coordinator status   # among the rest: the server, and how many ateliers use it
 ```
 
-If oxinfer itself dies, the coordinator notices and forgets it; the
-sessions that used it get errors from their requests, and `/local` in each
-starts over on a new server.
+If oxinfer exits unexpectedly, each affected session gets a notice at
+its next check for messages, including while it waits for input. The
+notice points to `oxinfer.log` and distinguishes a crash from an explicit
+`atelier local stop`. A request in progress can still fail. Run `/local`
+in each affected session to start or join a replacement server.
 
 ## An oxinfer that is already running
 

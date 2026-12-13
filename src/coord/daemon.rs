@@ -218,11 +218,21 @@ impl State {
         }
         self.calls.retain(|_, c| c.caller != conn);
         // Its use of the local model's server ends here too.
-        if self.local.leases.remove(&conn).is_some() {
-            self.local.unused_since = Instant::now();
+        if self.local.release(conn) {
             self.last_active = Some(Instant::now());
         }
         self.drop_claims(conn, None);
+    }
+
+    /// A session talking to the old port and key cannot use a replacement
+    /// server. Retire its lease and notify only those affected.
+    fn local_ended(&mut self, unexpected: bool) {
+        let event = notification("local-ended", json!({ "unexpected": unexpected }));
+        for conn in self.local.leases.keys() {
+            self.send(*conn, event.clone());
+        }
+        self.local = infer::Table::default();
+        self.last_active = Some(Instant::now());
     }
 
     /// The connection `conn` is gone, or lets go of `only` (of everything
@@ -546,9 +556,12 @@ impl Daemon {
             _ => {}
         }
         if p["lease"] != false {
-            st.local
-                .leases
-                .insert(conn, json!({ "pid": p["pid"].clone() }));
+            // The management API can cancel a load. Don't start another
+            // lease between deciding a model is unused and unloading it.
+            if st.local.unloading {
+                return Reply::Now(Ok(json!({ "state": "starting" })));
+            }
+            st.local.leases.entry(conn).or_default();
             st.local.unused_since = Instant::now();
         }
         if matches!(st.local.phase, Phase::Down | Phase::Failed(..)) && p["start"] != false {
@@ -588,16 +601,41 @@ impl Daemon {
             infer::end(&self.dir, &server);
             return;
         }
+        let pending = !st.local.unused_models.is_empty();
         drop(st);
         if look && !server.running() {
             let mut st = self.lock();
             if matches!(&st.local.phase, Phase::Up(now) if *now == server) {
-                st.local.phase = Phase::Down;
-                st.last_active = Some(Instant::now());
+                st.local_ended(true);
                 drop(st);
                 log("the local model's server ended on its own");
                 infer::end(&self.dir, &server);
             }
+            return;
+        }
+        if !pending {
+            return;
+        }
+
+        // Don't hold the coordinator lock or its timer while oxinfer
+        // answers. On adoption give returning leases time to reconnect.
+        let mut st = self.lock();
+        if matches!(&st.local.phase, Phase::Up(now) if *now == server)
+            && st.settling.is_none_or(|until| Instant::now() >= until)
+            && let Some(me) = self.me.upgrade()
+            && let Some(id) = st.local.next_unused()
+        {
+            std::thread::spawn(move || {
+                if server.running()
+                    && let Err(e) = crate::local::unload_idle(server.port, &server.key, &id)
+                {
+                    log(&format!("leaving local model {id} to oxinfer: {e:#}"));
+                }
+                let mut st = me.lock();
+                if matches!(&st.local.phase, Phase::Up(now) if *now == server) {
+                    st.local.unloading = false;
+                }
+            });
         }
     }
 
@@ -773,6 +811,17 @@ impl Daemon {
             "claim" => return claim(st, conn, p),
             // The local model's server (see `super::infer`).
             "local" => return self.local(st, conn, p),
+            "local-model" => {
+                let Some(model) = st.local.leases.get_mut(&conn) else {
+                    return fail("local-model: no lease");
+                };
+                let Some(id) = p["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return fail("local-model: an id is required");
+                };
+                st.local.unused_models.remove(id);
+                *model = Some(id.to_string());
+                return Reply::Now(Ok(json!({})));
+            }
             "local-status" => return Reply::Now(Ok(st.local.describe(true))),
             "local-stop" => {
                 let Phase::Up(server) = &st.local.phase else {
@@ -780,7 +829,7 @@ impl Daemon {
                     return Reply::Now(Ok(json!({ "stopped": false })));
                 };
                 let (dir, server) = (self.dir.clone(), server.clone());
-                st.local.phase = Phase::Down;
+                st.local_ended(false);
                 log("stopping the local model's server: asked to");
                 std::thread::spawn(move || infer::end(&dir, &server));
                 return Reply::Now(Ok(json!({ "stopped": true })));
