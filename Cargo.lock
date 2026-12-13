@@ -42,7 +42,7 @@ name = "atelier"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "compcol 0.8.0",
+ "compcol 0.8.3",
  "globset",
  "ignore",
  "kataan",
@@ -186,9 +186,9 @@ checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
 
 [[package]]
 name = "compcol"
-version = "0.8.0"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4be160df80e77bdf4902bb026c6a0f6c700ec7793379c26305d45e293e17b8c"
+checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
 
 [[package]]
 name = "const-oid"
@@ -479,11 +479,11 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fstool"
-version = "0.5.4"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3d7c7d42941820c9bd638a04ad817d77c72dd3ec864c20452872e134aad79e6"
+checksum = "918145fae45e574d1a02726a88388ff568831a2e88de432ded1ac738e187a7ab"
 dependencies = [
- "compcol 0.7.9",
+ "compcol 0.8.3",
  "uuid",
 ]
 
@@ -737,12 +737,13 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "nixvm"
-version = "0.0.9"
+version = "0.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2da55ba0b85f81b9075a9d4147c92b2572c63bc80d630f448f217162532c748"
+checksum = "0d73eb8f9e716ec7084d8222c5115bf455d350971fceb13d6fdee7e17d132aec"
 dependencies = [
  "compcol 0.7.9",
  "fstool",
+ "oscall",
  "purecrypto 0.10.6",
  "rsurl",
 ]
@@ -797,6 +798,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "oscall"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4023699aa8b4d78291105d39a63348a67d9dc71c2327250100a8c4090aace76d"
 
 [[package]]
 name = "oxideav-core"
@@ -1040,7 +1047,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36f943243cf00add6222fc0decfc3a17f37942bd82e8465a9d354eeb13822263"
 dependencies = [
  "cacrt",
- "compcol 0.8.0",
+ "compcol 0.8.3",
 ]
 
 [[package]]

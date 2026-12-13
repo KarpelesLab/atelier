@@ -1,32 +1,14 @@
 //! The guest's network, by host name: `[sandbox] network = ["crates.io"]`.
 //!
-//! nixvm hands every outside connection of the guest to an `Egress`, by IP
-//! address: `connect_tcp(ip, port)`, `open_udp()`. A list of *names* is made
-//! exact on top of that by answering the guest's DNS here:
+//! Atelier answers DNS locally and remembers only public addresses for
+//! allowed names. nixvm's `NameAllowlist` watches those same DNS replies
+//! and checks the TLS server name or HTTP/1 Host against the names that
+//! led to each address. A literal public IP is an independent grant to
+//! that endpoint, including protocols without a host name.
 //!
-//! - The guest's `/etc/resolv.conf` names one server, [`RESOLVER`] — an
-//!   address that is nobody's. UDP never leaves the host: a datagram to that
-//!   address, port 53, is a question this module answers; any other datagram
-//!   is dropped.
-//! - A question for a name on the list is resolved by the host's own
-//!   resolver, and the addresses in the answer are **remembered**
-//!   ([`Policy::admit`]). A name that is not on the list does not exist
-//!   (`NXDOMAIN`) and is never looked up, so a name cannot carry data out
-//!   through the host's resolver either.
-//! - `connect_tcp` goes through only to a remembered address
-//!   ([`Policy::may_connect`]). An address typed into a command, another
-//!   resolver, DNS over TCP, DNS over HTTPS to a host that is not on the
-//!   list: all are connections to an address no allowed name resolved to.
-//! - An allowed name that resolves to a loopback, private, link-local or
-//!   otherwise non-public address ([`public`]) is not answered with it: the
-//!   name's owner would otherwise choose what of the user's own network the
-//!   guest reaches. Such an address is reachable only when the list names
-//!   the address itself.
-//!
-//! What this cannot do, since the filter is by address in the end: tell two
-//! names on one address apart. Whatever shares an address with an allowed
-//! name — the other sites of its CDN — can be reached by connecting to that
-//! address and asking for the other site. `docs/sandbox.md` says so.
+//! No UDP reaches the network. The resolver at [`RESOLVER`] is emulated
+//! here, so even an allowed lookup runs through the host's own resolver.
+//! All other datagrams are refused, as are unlisted names. No ICMP.
 //!
 //! The memory lasts as long as the guest, which is one command.
 //!
@@ -69,10 +51,8 @@ enum Pattern {
 /// `[sandbox] network`, parsed.
 ///
 /// An entry is a host name (`crates.io`), a name with a leading `*.` for
-/// everything under it (`*.crates.io`; it does not cover `crates.io`), or an
-/// IP address, which allows connecting to that very address — the only way
-/// to a private one. Names are compared without regard to case. There are no
-/// ports: an allowed host is allowed on all of them.
+/// everything under it (`*.crates.io`; it does not cover `crates.io`), or a
+/// public IP address. Names are compared without regard to case.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Allowlist {
     patterns: Vec<Pattern>,
@@ -90,9 +70,9 @@ impl Allowlist {
             let text = lower.strip_suffix('.').unwrap_or(&lower);
             if let Ok(address) = text.parse::<IpAddr>() {
                 let address = address.to_canonical();
-                if address.is_loopback() || address.is_unspecified() || address.is_multicast() {
+                if !public(address) {
                     rejected.push(format!(
-                        "`{entry}`: the guest's own loopback, or not a host's address"
+                        "`{entry}`: the sandbox only allows public unicast IP addresses"
                     ));
                 } else if !list.addresses.contains(&address) {
                     list.addresses.push(address);
@@ -124,14 +104,17 @@ impl Allowlist {
         self.patterns.is_empty() && self.addresses.is_empty()
     }
 
+    fn names(&self) -> impl Iterator<Item = String> {
+        self.patterns.iter().map(|p| match p {
+            Pattern::Exact(name) => name.clone(),
+            Pattern::Under(suffix) => format!("*{suffix}"),
+        })
+    }
+
     /// The entries as they are understood: lower case, each once. What
     /// `atelier sandbox status` shows and the helper process is given.
     pub fn entries(&self) -> Vec<String> {
-        let names = self.patterns.iter().map(|p| match p {
-            Pattern::Exact(name) => name.clone(),
-            Pattern::Under(suffix) => format!("*{suffix}"),
-        });
-        names
+        self.names()
             .chain(self.addresses.iter().map(IpAddr::to_string))
             .collect()
     }
@@ -254,21 +237,19 @@ impl Policy {
 
     /// The addresses of `found` — what the host resolved the allowed `name`
     /// to — that the guest is told, and may from now on connect to. An
-    /// address that is not [`public`] is left out, unless the list names it.
+    /// address that is not [`public`] is left out.
     pub fn admit(&mut self, name: &str, found: &[IpAddr]) -> Vec<IpAddr> {
         let mut kept = Vec::new();
         for address in found.iter().map(IpAddr::to_canonical) {
             if kept.contains(&address) {
                 continue;
             }
-            if public(address) || self.list.allows_address(address) {
+            if public(address) {
                 self.handed.insert(address);
                 kept.push(address);
             } else {
                 self.note(format!(
-                    "the name `{name}` resolves to {address}, which is not a public address \
-                     (a private or local address is reached only if `[sandbox] network` lists \
-                     the address itself)"
+                    "the name `{name}` resolves to {address}, which is not a public address"
                 ));
             }
         }
@@ -511,7 +492,10 @@ mod egress {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use nixvm::kernel::egress::{Datagram, Egress, HostConn, HostDgram, HostEgress};
+    use nixvm::kernel::egress::{
+        Allowlisted, ConnOption, Datagram, Egress, HostConn, HostDgram, HostEgress, NameAllowlist,
+        Resolution,
+    };
 
     use super::{Allowlist, Policy, RESOLVER, Step, answer, question};
 
@@ -519,21 +503,39 @@ mod egress {
     /// that is dropped, and asked again by the guest's resolver.
     const LOOKUPS: usize = 16;
 
-    /// The guest's way out: TCP to the addresses its allowed names resolved
-    /// to, and DNS answered here. No other UDP, no ICMP (nixvm's default for
-    /// `open_icmp` is "unsupported", and it stays).
+    /// Only literal IP rules can use the direct transport. Host names and
+    /// the local resolver go through the same per-guest nixvm allowlist.
     #[derive(Debug)]
     pub struct Filter {
         policy: Arc<Mutex<Policy>>,
-        lookups: Arc<AtomicUsize>,
+        names: Allowlisted,
+        direct: Box<dyn Egress>,
     }
 
     impl Filter {
-        pub fn new(list: Allowlist) -> Self {
-            Self {
-                policy: Arc::new(Mutex::new(Policy::new(list))),
-                lookups: Arc::new(AtomicUsize::new(0)),
+        pub fn new(list: Allowlist) -> Result<Self, String> {
+            Self::with_transport(list, || Box::new(HostEgress))
+        }
+
+        fn with_transport(
+            list: Allowlist,
+            transport: impl Fn() -> Box<dyn Egress>,
+        ) -> Result<Self, String> {
+            let mut names = NameAllowlist::new();
+            for name in list.names() {
+                names = names.allow(name).map_err(|e| e.to_string())?;
             }
+            let policy = Arc::new(Mutex::new(Policy::new(list)));
+            let backend = Backend {
+                transport: transport(),
+                policy: policy.clone(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            };
+            Ok(Self {
+                policy,
+                names: names.wrap(Box::new(backend)),
+                direct: transport(),
+            })
         }
 
         /// The policy, to read what was refused once the guest has ended.
@@ -557,14 +559,117 @@ mod egress {
 
     impl Egress for Filter {
         fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
-            if !lock(&self.policy).may_connect(address(ip, v6), port) {
-                // The guest sees ENETUNREACH, as it does with no network.
-                return Err(io::Error::new(
-                    io::ErrorKind::NetworkUnreachable,
-                    "not an address of an allowed host",
+            let to = address(ip, v6).to_canonical();
+            let mut policy = lock(&self.policy);
+            if policy.list.allows_address(to) {
+                drop(policy);
+                return self.direct.connect_tcp(ip, v6, port);
+            }
+            if !policy.may_connect(to, port) {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+            // nixvm treats TCP/53 as a DNS transport, not a named stream.
+            // DNS only goes to the in-process resolver below.
+            if port == 53 {
+                policy.note(format!("DNS over TCP to {to}"));
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+            drop(policy);
+            let inner = self.names.connect_tcp(ip, v6, port)?;
+            Ok(Box::new(Reporting {
+                inner,
+                to,
+                port,
+                policy: self.policy.clone(),
+            }))
+        }
+
+        fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
+            self.names.open_udp()
+        }
+
+        // nixvm offers us questions first, even on TCP. Return NXDOMAIN
+        // for other names without involving the host's resolver. Allowed
+        // queries still go through the asynchronous resolver below.
+        fn resolve(&self, name: &str, qtype: u16) -> Resolution {
+            let mut policy = lock(&self.policy);
+            if policy.list.allows_name(name) {
+                return Resolution::Pass;
+            }
+            if matches!(qtype, super::TYPE_A | super::TYPE_AAAA) {
+                policy.note(format!(
+                    "the name `{}`, which is not on the allowlist",
+                    super::printable(name)
                 ));
             }
-            HostEgress.connect_tcp(ip, v6, port)
+            Resolution::NxDomain
+        }
+
+        fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
+            let to = address(ip, v6).to_canonical();
+            if to == IpAddr::V4(RESOLVER) && port == 53 {
+                return true;
+            }
+            lock(&self.policy).refuse_datagram(to, port);
+            false
+        }
+    }
+
+    /// A hostname check can fail on a write, after TCP has connected.
+    /// Report it without retaining the client's request or headers.
+    #[derive(Debug)]
+    struct Reporting {
+        inner: Box<dyn HostConn>,
+        to: IpAddr,
+        port: u16,
+        policy: Arc<Mutex<Policy>>,
+    }
+
+    impl HostConn for Reporting {
+        fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let result = self.inner.send(buf);
+            if matches!(&result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+                lock(&self.policy).note(format!(
+                    "a connection to {} port {} without a matching allowed TLS server name or HTTP Host",
+                    self.to, self.port
+                ));
+            }
+            result
+        }
+
+        fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.recv(buf)
+        }
+        fn shutdown_write(&mut self) {
+            self.inner.shutdown_write();
+        }
+        fn poll_readable(&mut self) -> bool {
+            self.inner.poll_readable()
+        }
+        fn readable_len(&mut self) -> usize {
+            self.inner.readable_len()
+        }
+        fn poll_connect(&mut self) -> io::Result<bool> {
+            self.inner.poll_connect()
+        }
+        fn set_option(&mut self, opt: ConnOption) {
+            self.inner.set_option(opt);
+        }
+        fn unsent(&mut self) -> Option<usize> {
+            self.inner.unsent()
+        }
+    }
+
+    #[derive(Debug)]
+    struct Backend {
+        transport: Box<dyn Egress>,
+        policy: Arc<Mutex<Policy>>,
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl Egress for Backend {
+        fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
+            self.transport.connect_tcp(ip, v6, port)
         }
 
         fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
@@ -687,6 +792,112 @@ mod egress {
             }
         }
 
+        /// An in-memory endpoint shared by the HTTP and TLS tests.
+        #[derive(Clone, Debug, Default)]
+        struct Wire(Arc<Mutex<Vec<u8>>>);
+
+        impl Egress for Wire {
+            fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> io::Result<Box<dyn HostConn>> {
+                Ok(Box::new(self.clone()))
+            }
+
+            fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
+                panic!("no UDP should get to the transport")
+            }
+        }
+
+        impl HostConn for Wire {
+            fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn shutdown_write(&mut self) {}
+            fn poll_readable(&mut self) -> bool {
+                false
+            }
+        }
+
+        #[test]
+        fn a_host_must_match_the_dns_answer_even_when_an_address_is_shared() {
+            use purecrypto::tls::{Config, Connection};
+            let (list, _) = Allowlist::parse(&["*.test", "1.1.1.1"]);
+            let wire = Wire::default();
+            let filter = Filter::with_transport(list, || Box::new(wire.clone())).unwrap();
+            let addr: IpAddr = "93.184.216.34".parse().unwrap();
+            let (ip, v6) = bytes(addr);
+            let connect = |port| filter.connect_tcp(ip, v6, port);
+            // Seed the host resolver's cache. nixvm must still see the
+            // answer on the guest's DNS socket before a connection works.
+            lock(&filter.policy).admit("good.test", &[addr]);
+            assert!(connect(443).is_err());
+            let mut dns = filter.open_udp().unwrap();
+            let (server, family) = bytes(IpAddr::V4(RESOLVER));
+            dns.send_to(
+                &crate::sandbox::net::tests::query(1, "good.test", 1),
+                server,
+                family,
+                53,
+            )
+            .unwrap();
+            assert!(dns.recv_from().unwrap().is_some());
+            assert!(connect(53).is_err());
+
+            // Check each request on a reused HTTP/1 connection.
+            let mut http = connect(80).unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: good.test\r\n\r\n";
+            assert_eq!(http.send(request).unwrap(), request.len());
+            assert!(
+                http.send(b"GET / HTTP/1.1\r\nHost: off.example\r\n\r\n")
+                    .is_err()
+            );
+            assert_eq!(*wire.0.lock().unwrap(), request);
+            wire.0.lock().unwrap().clear();
+
+            // Another allowed pattern match cannot borrow this name's
+            // address. No part of a fragmented hello goes out unchecked.
+            for name in ["off.example", "other.test", "good.test"] {
+                let config = Config::builder()
+                    .rng(Arc::new(purecrypto::rng::OsRng))
+                    .tls_only()
+                    .server_name(name)
+                    .build();
+                let hello = Connection::client(&config).unwrap().pop().unwrap();
+                let mut tls = connect(443).unwrap();
+                tls.send(&hello[..8]).unwrap();
+                assert!(wire.0.lock().unwrap().is_empty());
+                let sent = tls.send(&hello[8..]);
+                if name == "good.test" {
+                    assert_eq!(sent.unwrap(), hello.len() - 8);
+                    assert_eq!(*wire.0.lock().unwrap(), hello);
+                    wire.0.lock().unwrap().clear();
+                } else {
+                    assert!(sent.is_err());
+                    assert!(wire.0.lock().unwrap().is_empty());
+                }
+            }
+            assert!(
+                lock(&filter.policy)
+                    .refused()
+                    .iter()
+                    .any(|r| r.contains("TLS server name"))
+            );
+
+            // An IP rule grants only that address, including other
+            // protocols. No global fallback for unnamed connections.
+            let payload = b"plain bytes";
+            assert!(connect(1234).unwrap().send(payload).is_err());
+            let (ip, v6) = bytes("1.1.1.1".parse().unwrap());
+            filter
+                .connect_tcp(ip, v6, 1234)
+                .unwrap()
+                .send(payload)
+                .unwrap();
+            assert_eq!(*wire.0.lock().unwrap(), payload);
+        }
+
         /// Through nixvm's own trait, as its kernel calls it: a connection
         /// to an address nobody handed out is unreachable (and no socket is
         /// opened for it), a datagram to a real resolver goes nowhere, and a
@@ -695,7 +906,7 @@ mod egress {
         #[test]
         fn the_egress_refuses_what_the_policy_does() {
             let (list, _) = Allowlist::parse(&["allowed.example"]);
-            let filter = Filter::new(list);
+            let filter = Filter::new(list).unwrap();
             for address in ["1.1.1.1", "127.0.0.1", "192.168.1.1", "2606:4700::1111"] {
                 let (ip, v6) = bytes(address.parse().unwrap());
                 let refused = filter.connect_tcp(ip, v6, 443).unwrap_err();
@@ -703,22 +914,19 @@ mod egress {
             }
             assert!(filter.open_icmp(false).is_err());
 
-            let mut udp = filter.open_udp().unwrap();
-            let query = crate::sandbox::net::tests::query(7, "other.example", 1);
-            // To a resolver that is not ours: dropped.
             let (ip, v6) = bytes("8.8.8.8".parse().unwrap());
-            assert_eq!(udp.send_to(&query, ip, v6, 53).unwrap(), query.len());
-            assert!(udp.recv_from().unwrap().is_none());
-            // To ours, on another port: dropped.
+            assert!(!filter.udp_allowed(ip, v6, 53));
             let (ip, v6) = bytes(IpAddr::V4(RESOLVER));
-            udp.send_to(&query, ip, v6, 5353).unwrap();
-            assert!(udp.recv_from().unwrap().is_none());
-            // To ours: answered from here.
-            udp.send_to(&query, ip, v6, 53).unwrap();
-            let (from, from_v6, port, reply) = udp.recv_from().unwrap().unwrap();
-            assert_eq!((from, from_v6, port), (ip, false, 53));
-            assert_eq!(reply[3] & 0x0f, 3, "NXDOMAIN");
-            assert!(udp.recv_from().unwrap().is_none());
+            assert!(!filter.udp_allowed(ip, v6, 5353));
+            assert!(filter.udp_allowed(ip, v6, 53));
+            assert!(matches!(
+                filter.resolve("other.example", 1),
+                Resolution::NxDomain
+            ));
+            assert!(matches!(
+                filter.resolve("allowed.example", 1),
+                Resolution::Pass
+            ));
 
             let policy = filter.policy();
             let refused = lock(&policy).refused().join("\n");
@@ -801,12 +1009,17 @@ pub(crate) mod tests {
             "Crates.IO.",
             "*.crates.io",
             "crates.io",
-            "192.168.0.50",
-            "2001:db8::1",
+            "93.184.216.34",
+            "2606:4700::1111",
         ]);
         assert_eq!(
             list.entries(),
-            ["crates.io", "*.crates.io", "192.168.0.50", "2001:db8::1"]
+            [
+                "crates.io",
+                "*.crates.io",
+                "93.184.216.34",
+                "2606:4700::1111"
+            ]
         );
         for name in ["crates.io", "static.crates.io", "a.b.crates.io"] {
             assert!(list.allows_name(name), "{name}");
@@ -839,13 +1052,16 @@ pub(crate) mod tests {
             "::1",
             "0.0.0.0",
             "224.0.0.1",
+            "192.168.0.50",
+            "2001:db8::1",
+            "::ffff:192.168.0.50",
             "*.1",
             "10.1",
             "0x7f.1",
             "",
         ]);
         assert!(list.is_empty(), "{:?}", list.entries());
-        assert_eq!(rejected.len(), 14, "{rejected:?}");
+        assert_eq!(rejected.len(), 17, "{rejected:?}");
     }
 
     /// What `getaddrinfo` would read as an address is never a name, however
@@ -1013,7 +1229,7 @@ pub(crate) mod tests {
     /// inside the user's network. It is not passed on, and stays closed.
     #[test]
     fn an_allowed_name_does_not_lead_to_a_private_address() {
-        let mut policy = Policy::new(list(&["rebind.example", "192.168.0.50"]));
+        let mut policy = Policy::new(list(&["rebind.example"]));
         let host = [
             ip("127.0.0.1"),
             ip("10.0.0.5"),
@@ -1026,14 +1242,13 @@ pub(crate) mod tests {
             ip("192.168.0.50"),
         ];
         let (_, v4) = ask(&mut policy, "rebind.example", TYPE_A, Some(&host));
-        // The public one, and the private one the list names itself.
-        assert_eq!(v4, [ip("93.184.216.34"), ip("192.168.0.50")]);
+        assert_eq!(v4, [ip("93.184.216.34")]);
         let (_, v6) = ask(&mut policy, "rebind.example", TYPE_AAAA, Some(&host));
         assert!(v6.is_empty(), "{v6:?}");
         for address in &host[..7] {
             assert!(!policy.may_connect(*address, 80), "{address}");
         }
-        assert!(policy.may_connect(ip("192.168.0.50"), 11400));
+        assert!(!policy.may_connect(ip("192.168.0.50"), 11400));
         let refused = policy.refused().join("\n");
         assert!(
             refused.contains("`rebind.example` resolves to 169.254.169.254"),
@@ -1041,9 +1256,9 @@ pub(crate) mod tests {
         );
 
         // An address on the list needs no name.
-        let mut policy = Policy::new(list(&["192.168.0.50"]));
-        assert!(policy.may_connect(ip("192.168.0.50"), 11400));
-        assert!(!policy.may_connect(ip("192.168.0.51"), 11400));
+        let mut policy = Policy::new(list(&["93.184.216.34"]));
+        assert!(policy.may_connect(ip("93.184.216.34"), 11400));
+        assert!(!policy.may_connect(ip("93.184.216.35"), 11400));
     }
 
     #[test]

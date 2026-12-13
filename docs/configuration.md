@@ -955,7 +955,7 @@ network = ["crates.io", "*.crates.io"]
 | `enabled`   | bool    | Route foreground `bash` commands through the sandbox. The project's file wins over the user-global one — once the project is [trusted](trust.md), not before; `ATELIER_SANDBOX` wins over both |
 | `root`      | string  | The guest's root filesystem. **User-global file only** — in a project's `atelier.toml` it is ignored, since it decides what of the host the guest can read. Default `$XDG_DATA_HOME/atelier/sandbox/rootfs` if there is one, else the [image atelier fetches](sandbox.md#turning-it-on); `ATELIER_SANDBOX_ROOT` wins |
 | `memory_mb` | integer | Guest RAM ceiling in MiB (default 4096) |
-| `network`   | array   | The hosts the guest may reach, over TCP; none when empty. An entry is a name (`crates.io`), `*.` and a name for everything under it (`*.crates.io`, which does not cover `crates.io`), or an IP address. The user-global list and the project's add up — the project's once the project is [trusted](trust.md), not before. What it holds against and what it does not: [the network](sandbox.md#the-network) |
+| `network`   | array   | An empty list disables external connections. An entry is a name (`crates.io`), `*.` and a name for everything under it (`*.crates.io`, which does not cover `crates.io`), or a public IP address. Names require TLS SNI or plain HTTP/1 Host. A public IP grants TCP access to all services at that address. The user-global list and the project's add up — the project's once the project is [trusted](trust.md), not before. What it holds against and what it does not: [the network](sandbox.md#the-network) |
 
 ## `/config`
 

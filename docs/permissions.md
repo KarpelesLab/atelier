@@ -655,6 +655,7 @@ nor when the approval reviewer has already decided the call.
   unexamined: atelier does not check that they only read.
 - The approval reviewer's verdicts for a background subagent are shown as
   its activity lines, not as `approval` events.
-- The [sandbox](sandbox.md)'s network list filters by address, not by
-  name: what shares an address with an allowed host can be reached
-  ([the network](sandbox.md#the-network)).
+- The [sandbox network list](sandbox.md#the-network) checks TLS server
+  names and plain HTTP/1 hosts. Encrypted traffic after the handshake and
+  traffic after an HTTP upgrade request are opaque. A public IP rule
+  grants access to all TCP services on that address.

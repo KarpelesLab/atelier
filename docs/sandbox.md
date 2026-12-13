@@ -42,7 +42,7 @@ and [what nixvm needs next](#what-nixvm-needs-next) for where this is going.
    That image is busybox and `apk`, nothing else. **Add the tools your
    projects use** with the two switches that exist for this and only for
    this — `--rw-root`, which keeps what the command changes in the root,
-   and `--net`, the host's network:
+   and `--net`, access to the public internet.
 
    ```sh
    atelier sandbox run --net --rw-root -- apk add git make python3 ripgrep
@@ -384,22 +384,21 @@ None, unless you name hosts:
 network = ["dl-cdn.alpinelinux.org", "crates.io", "*.crates.io"]
 ```
 
-Then the guest can open TCP connections to those hosts, and to nothing else.
-With the list above, `apk add`, `cargo fetch` and `cargo build` of a project
-with dependencies run in the sandbox, unasked.
-
-**An entry** is one of:
+The guest can use HTTPS and plain HTTP/1 with the listed hosts. The
+example covers Alpine's package mirror and the crates.io registry.
 
 | Entry | Allows |
 |---|---|
-| `crates.io` | that name |
-| `*.crates.io` | every name under it, at any depth (`static.crates.io`, `a.b.crates.io`) — not `crates.io` itself: list both if you mean both |
-| `192.168.0.50`, `2001:db8::5` | connecting to that address — the only way to a private one (see below) |
+| `crates.io` | The exact name, matched without regard to case |
+| `*.crates.io` | Names below it at any depth, including `static.crates.io`. List `crates.io` separately for the domain itself. |
+| A public IPv4 or IPv6 address | TCP to that address on any port, including protocols without a hostname |
 
-Names are compared without regard to case. There are no ports and no
-protocols in an entry: an allowed host is allowed on every TCP port. A URL,
-a name with a port, a bare `*`, the loopback address: not understood, allow
-nothing, and `atelier sandbox status` says which.
+**Upgrading from the 0.0.9 sandbox.** The embedded nixvm 0.0.16 blocks
+private, loopback, link-local and reserved destinations even if you list
+an address explicitly. `atelier sandbox status` reports ignored entries.
+Names now require a visible TLS server name or plain HTTP/1 `Host`.
+Clients using other protocols need a public IP rule, which gives access
+to every service at that address. A URL, a port or a bare `*` is invalid.
 
 **Where the list comes from.** Your user-global `atelier.toml` and the
 project's, together. The project's entries are a [gated
@@ -413,56 +412,26 @@ list is somewhere they can send whatever they can read — the project — with
 nobody looking. List what the project's tools fetch from; think twice about
 hosts anyone can upload to.
 
-**How it works, and what it holds against.** nixvm passes every connection
-the guest makes to atelier, by IP address. atelier makes a list of names
-exact on top of that by being the guest's DNS (`src/sandbox/net.rs`):
+**How names are checked.** Each guest has its own DNS resolver at
+`192.0.2.53`. Atelier answers unlisted names locally with `NXDOMAIN`.
+For listed names it asks the host's resolver for the absolute name and
+returns only public addresses in families the host can route. It serves
+`A` and `AAAA` records. No UDP or ICMP leaves the guest.
 
-- The guest's `/etc/resolv.conf` names one server, `192.0.2.53` — an address
-  that belongs to nobody. A question sent there is answered by atelier:
-  for a name on the list, with what your machine's resolver says, and those
-  addresses are remembered; for any other name, with "no such name", at
-  once, and nothing is asked of anyone — so a name cannot be used to carry
-  data out through your resolver either.
-- A TCP connection goes through only to a remembered address (or one the
-  list names). Typing an address (`curl https://1.1.1.1/`), using another
-  resolver, DNS over TCP, DNS over HTTPS to a host that is not on the list:
-  each is a connection to an address no allowed name resolved to, and fails
-  with "Network unreachable".
-- No UDP leaves the machine: not other resolvers, not QUIC (clients fall
-  back to TCP), not NTP. No ICMP either: `ping` does not work.
-- An allowed name that resolves to a loopback, private (`10/8`, `172.16/12`,
-  `192.168/16`, `100.64/10`), link-local (`169.254/16`, where a cloud's
-  metadata service lives; `fe80::/10`), unique-local (`fc00::/7`) or
-  otherwise non-public address is **not** answered with it. Whoever runs an
-  allowed name's DNS would otherwise decide what of *your* network the guest
-  reaches (DNS rebinding). To reach a private server, list its address:
-  then that address, and a name that resolves to it, work. IPv4 addresses
-  wrapped in IPv6 ones (mapped, NAT64, 6to4) are judged as the IPv4 address.
-- IPv6 works where your machine has a route for it; where it has none, the
-  guest is not given `AAAA` answers.
-- The memory lasts one guest, which is one command.
+For a name rule, nixvm checks that the TLS server name (SNI) or plain
+HTTP/1 `Host` matches an allowed name that resolved to the destination
+in this guest. The check also covers later requests on a plain HTTP/1
+connection. Two names can share a CDN address without granting access
+to both. A client that hides the name with encrypted ClientHello, omits
+it or uses another protocol cannot use the name rule. TCP port 53 is
+reserved for DNS and a name rule cannot open it. An explicit public IP
+rule is independent and applies even when a listed name resolves there.
 
-**What it does not hold against**, said plainly because it is a filter by
-address in the end:
-
-- *Hosts that share an address.* A name on a CDN resolves to addresses that
-  serve thousands of other sites; a program in the guest can connect to
-  that address and ask it for another site (another `Host:` header, another
-  TLS server name). Allowing `dl-cdn.alpinelinux.org` allows, to someone who
-  tries, whatever else Fastly serves from those addresses. Telling them
-  apart would take reading the TLS handshake of every connection, which
-  atelier does not do.
-- *What an allowed host does with what it is sent.* A host that accepts
-  uploads, or logs requests for someone to read, is a way out for data.
-  `*.github.com` or a paste site on the list is the network, in effect.
-- *Everything of a name is allowed*: every port, and every address the name
-  resolves to while the command runs.
-
-Also not there: record types other than `A` and `AAAA` (an allowed name has
-no `TXT`, `SRV` or `HTTPS` records in the guest), names only your
-`/etc/hosts` knows (the question goes to the resolver as an absolute name,
-without your search domains: `crates.io.corp.example` is not what was
-allowed), and listening for connections from outside.
+**Limits.** The check covers the visible TLS handshake. It cannot inspect
+requests inside encrypted traffic or traffic after an HTTP upgrade request.
+An allowed service can log or forward what a command sends it. Wildcards
+and public IP rules deserve particular care when several customers share
+a host. The list has no port-specific rules.
 
 **When a command wanted more.** A failed command's result names what was
 refused, so the agent can tell you which host to add rather than guess:
@@ -484,12 +453,14 @@ that does not resolve. A command that succeeds says nothing, whatever it
 was refused on the way. A background job and `atelier sandbox run` print
 the line on stderr.
 
-`atelier sandbox run --net` is something else: the host's whole network,
-unfiltered, for preparing the root filesystem by hand.
+For manual setup, `atelier sandbox run --net` grants access to the public
+internet without the host list. nixvm still blocks private destinations.
+The guest uses the public name servers in the host's `/etc/resolv.conf`,
+falling back to `1.1.1.1` if there are none.
 
 ## What works in the guest, and what doesn't
 
-Measured with nixvm 0.0.7 (this is now built on nixvm 0.0.9, where the tests pass; the figures here and under [Speed](#speed) were not taken again) and Alpine 3.22
+Measured with nixvm 0.0.7 (the embedded library is now 0.0.16; the figures here and under [Speed](#speed) were not taken again) and Alpine 3.22
 x86-64 on KVM.
 
 | | |
@@ -570,12 +541,9 @@ sandbox tests. The arm64 build omits the feature.
 
 ## What is not done
 
-- **The network list is by address in the end** ([the
-  network](#the-network)): two names on one address cannot be told apart,
-  an entry has no port, and names have only addresses (no `SRV`, `TXT` or
-  `HTTPS` records). Telling names apart needs the name at connection time —
-  the TLS server name, or nixvm passing along what the guest resolved (see
-  below).
+- **[Network](#the-network) rules** have no port selection and the resolver
+  serves only address records. Encrypted traffic is opaque after the TLS
+  handshake.
 - **`[sandbox] root` from a project file** is ignored on purpose: the root is
   what the guest can read, and a cloned repository naming `/` would hand it
   the machine.
@@ -640,26 +608,9 @@ In the order that unblocks atelier, with what atelier does once each lands.
    a read-only mount at `.git/hooks` is defeated by `mv .git g` (tested);
    atelier wraps `Passthrough` in a filter of its own instead. A
    `Passthrough::protect(paths)` would do.
-7. *(Done in atelier, as far as addresses go: it answers the guest's DNS
-   through `Egress::open_udp` and lets `connect_tcp` through to the
-   addresses it gave out.)* **Egress by name.** What the `Egress` trait of
-   0.0.7 does not give, and what each would buy:
-   - `connect_tcp(ip, v6, port)` knows no name. If the kernel kept, per
-     guest, which answer of the embedder's resolver an address came from and
-     passed that name along — or let the embedder peek at the first bytes a
-     connection sends before it is opened — a list could tell two names on
-     one CDN address apart (by the TLS server name) and carry ports per
-     name. Today whatever shares an address with an allowed name is
-     reachable.
-   - The resolver is reached by pretending to be a UDP peer: atelier writes
-     a `resolv.conf` naming an address nobody has and answers datagrams
-     sent to it. A resolver hook proper (`Kernel::set_resolver`, called
-     with the question) would spare the wire format and the fake address.
-   - `Egress::connect_tcp` has no way to say *why* it refused: every error
-     but a timeout and "unreachable" becomes `ECONNREFUSED`. atelier
-     answers "Network unreachable" and reports the refusal out of band.
-
-   *Then:* an allowlist exact by name rather than by address.
+7. **Egress by name.** The embedded nixvm 0.0.16 checks TLS server names
+   and plain HTTP/1 host headers against the guest's DNS replies. See
+   [the network](#the-network) for the remaining protocol limits.
 8. *(Done in nixvm 0.0.9, nixvm #16: `image::pull` and `Overlay::persistent`. Left over: a persistent layer in a directory of a user who is not root cannot record ownership — atelier papers over it, see [turning it on](#turning-it-on) — and the layer has one writer and no way to be read safely while written.)* **A released root image and a fetch that needs no C**: today the image is
    the user's to download and unpack. A pinned, digest-verified Alpine (plus
    a "dev" variant with git, make, a C compiler) that nixvm or atelier can

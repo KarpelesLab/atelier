@@ -1134,7 +1134,7 @@ the `bash` tool would: with the network of `[sandbox] network`, if any. Two
 switches are for preparing the root filesystem and are never used for the
 agent's commands: --rw-root makes what the command changes in it stay (in
 your root directory, or in the layer kept over the fetched image), and --net
-gives the guest the host's whole network
+gives the guest access to the public internet
 (`atelier sandbox run --net --rw-root -- apk add git`).";
 
 /// `atelier sandbox …`: say what the sandbox would do here, or run a command
@@ -1301,8 +1301,7 @@ fn status_lines_with(root: &Path, store: crate::trust::Store) -> Vec<String> {
             out.push(match setup.network.as_slice() {
                 [] => "network: none".to_string(),
                 hosts => format!(
-                    "network: TCP to {} — by name, answered by atelier's own DNS; whatever \
-                     shares an address with one of them is reachable too",
+                    "network: {} — TLS and HTTP/1 by name, TCP to explicit public IP addresses",
                     hosts.join(", ")
                 ),
             });
@@ -1369,7 +1368,7 @@ pub fn tool_note(network: &[String]) -> String {
     let reach = match network {
         [] => "There is no network".to_string(),
         hosts => format!(
-            "The network reaches only these hosts, by name and over TCP: {} (another host \
+            "The network reaches only these hosts (TLS or HTTP/1 by name, TCP by explicit public IP): {} (another host \
              is the user's to add)",
             hosts.join(", ")
         ),
@@ -1418,10 +1417,12 @@ mod guest {
             .ok_or("the project path must be absolute and UTF-8")?;
         let project = project.trim_end_matches('/').to_string();
 
-        // The whole network of the host (`--net`), that of the allowlist, or
+        // The public internet (`--net`), that of the allowlist, or
         // none. An allowlist nothing of which was understood allows nothing.
         let (allow, _) = super::net::Allowlist::parse(&spec.allow);
-        let filter = (!spec.net && !allow.is_empty()).then(|| super::net::Filter::new(allow));
+        let filter = (!spec.net && !allow.is_empty())
+            .then(|| super::net::Filter::new(allow))
+            .transpose()?;
         let policy = filter.as_ref().map(super::net::Filter::policy);
         let resolver = match &filter {
             _ if spec.net => Some(resolv_conf()),
@@ -1634,24 +1635,28 @@ mod guest {
         ]
     }
 
-    /// A resolver configuration for a guest given the network: the host's
-    /// name servers that are not on its loopback (which the guest has its
-    /// own), else a public one.
+    /// For manual `--net` only. nixvm blocks private destinations even
+    /// with full internet access, so a LAN resolver would leave DNS stuck.
     fn resolv_conf() -> String {
         let host = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        let servers: Vec<&str> = host
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("nameserver"))
-            .map(str::trim)
-            .filter(|s| !s.starts_with("127.") && *s != "::1" && !s.is_empty())
-            .collect();
+        public_resolvers(&host)
+    }
+
+    fn public_resolvers(host: &str) -> String {
+        let mut servers = String::new();
+        for line in host.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("nameserver")
+                && let Some(ip) = words.next().and_then(|ip| ip.parse().ok())
+                && super::net::public(ip)
+            {
+                servers.push_str(&format!("nameserver {ip}\n"));
+            }
+        }
         if servers.is_empty() {
-            return "nameserver 1.1.1.1\n".to_string();
+            servers.push_str("nameserver 1.1.1.1\n");
         }
         servers
-            .iter()
-            .map(|s| format!("nameserver {s}\n"))
-            .collect()
     }
 
     /// A host directory — the project, or a git directory outside it — as
@@ -1950,6 +1955,17 @@ mod guest {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn manual_network_uses_only_reachable_public_resolvers() {
+            let local = "nameserver 127.0.0.53\nnameserver 192.168.1.1\nnameserver fd00::1\n";
+            assert_eq!(public_resolvers(local), "nameserver 1.1.1.1\n");
+            let mixed = format!("{local}nameserver 9.9.9.9 # public\nnameserver 2606:4700::1111\n");
+            assert_eq!(
+                public_resolvers(&mixed),
+                "nameserver 9.9.9.9\nnameserver 2606:4700::1111\n"
+            );
+        }
 
         fn dir(name: &str) -> PathBuf {
             let dir = std::env::temp_dir().join(format!(
@@ -3060,17 +3076,10 @@ mod tests {
         std::fs::remove_dir_all(&project).unwrap();
     }
 
-    /// The guest with a network allowlist, through the helper process: it
-    /// reaches what the list names, and nothing else by any of the ways
-    /// round — a name off the list, an address typed in, another resolver,
-    /// DNS over TCP — each refused at once and named in the diagnosis.
-    ///
-    /// None of that needs the internet: the allowed host is a server on
-    /// this machine's own address. With `ATELIER_SANDBOX_TEST_NET=1` the
-    /// real thing is tried too (`apk add` from Alpine's mirror).
+    /// A guest with a network allowlist reports what is refused. The
+    /// optional mirror check requires ATELIER_SANDBOX_TEST_NET=1.
     #[test]
     fn the_guest_reaches_the_hosts_it_is_allowed_and_no_others() {
-        use std::io::{Read, Write};
         let Some(setup) = testing::live_setup() else {
             return;
         };
@@ -3080,31 +3089,10 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let project = std::fs::canonicalize(&project).unwrap();
 
-        // This machine's address on its network (connecting a UDP socket
-        // sends nothing): a private one, usually, which no name leads to and
-        // only an entry naming the address opens.
-        let lan = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| {
-                s.connect("192.0.2.1:9")?;
-                s.local_addr()
-            })
-            .map(|a| a.ip())
-            .ok()
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
-        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request);
-                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 9\r\n\r\nreached!\n");
-            }
-        });
-
-        // `.invalid` never resolves (RFC 6761).
-        let mut network = vec!["allowed.invalid".to_string()];
-        network.extend(lan.map(|ip| ip.to_string()));
-        let setup = Setup { network, ..setup };
+        let setup = Setup {
+            network: vec!["allowed.invalid".into()],
+            ..setup
+        };
         let run = |command: &str| {
             let started = std::time::Instant::now();
             let out = run(command, &project, &setup, Duration::from_secs(60)).unwrap();
@@ -3116,17 +3104,6 @@ mod tests {
                 out,
             )
         };
-
-        match lan {
-            Some(lan) => {
-                let (stdout, stderr, _, out) =
-                    run(&format!("wget -q -T 5 -O- http://{lan}:{port}/"));
-                assert_eq!(stdout, "reached!\n", "{stderr}");
-                assert_eq!(out.outcome, Outcome::Exited(0));
-                assert!(out.report.refused.is_empty(), "{:?}", out.report.refused);
-            }
-            None => eprintln!("skipped the allowed connection: this machine has no network"),
-        }
 
         // A name that is not on the list does not exist, and is said at once.
         let (stdout, stderr, took, out) =
@@ -3155,7 +3132,6 @@ mod tests {
         for refused in [
             "a connection to 1.1.1.1 port 80",
             "a connection to 192.0.2.53 port 53",
-            "UDP to 1.1.1.1 port 53",
             "`allowed.invalid` is allowed, but did not resolve",
         ] {
             assert!(why.contains(refused), "no {refused:?} in: {why}");

@@ -33,7 +33,7 @@ globset = "0.4"
 # the `sandbox` feature. No default features (they are nixvm's command line);
 # `images` is its registry client and squashfs reader, for the root image
 # atelier fetches (docs/sandbox.md, "Builds", says what that links).
-nixvm = { version = "0.0.9", default-features = false, features = ["images"], optional = true }
+nixvm = { version = "0.0.16", default-features = false, features = ["images"], optional = true }
 
 [features]
 default = ["tui"]
