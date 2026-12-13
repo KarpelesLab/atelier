@@ -13,11 +13,10 @@ at `/pkg/main/app-emulation.nixvm.core/bin/nixvm`. Set `ATELIER_NIXVM_BIN`
 to override that path. If the launcher is unavailable, worker calls fail
 and the host checkout stays read-only.
 
-You need Git and the Linux CLI for your worker. The packaged nixvm 0.0.16
-and a 0.0.17 source build with the `apkg` feature have both been tested
-on Linux x86-64. The first boot can download Azusa packages into nixvm's
-cache. Atelier's optional Rust `sandbox` feature is independent of this
-workflow.
+You need nixvm 0.0.17 or later with Azusa support, Git and the Linux CLI
+for your worker. If building nixvm from source, enable its `apkg` feature.
+The first boot can download Azusa packages into nixvm's cache. Atelier's
+optional Rust `sandbox` feature is independent of this workflow.
 
 ```sh
 atelier doctor --offline --codex
@@ -106,7 +105,7 @@ memories and token refreshes, are discarded. Host keychains, SSH agents,
 ambient API keys and other agents' state are unavailable. Use a dedicated
 CLI profile for sensitive accounts. **Code in a coding guest can read the
 copied credentials.** Review the profile and the project before approving
-a worker. Tests run via `vm_test` and rebases use `NIXVM_NET=none` and
+a worker. Tests run via `vm_test` and rebases use `--no-network` and
 receive no agent configuration. Projects that need external dependency
 downloads may need an offline build setup.
 

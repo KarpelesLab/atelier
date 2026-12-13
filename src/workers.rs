@@ -296,9 +296,7 @@ impl WorkerTool {
         }
         match job {
             "test" | "rebase" => {
-                // The packaged nixvm 0.0.16 has no --no-network option.
-                // Only NIXVM_NET=host enables egress without --allow-host.
-                cmd.env("NIXVM_NET", "none");
+                cmd.arg("--no-network");
             }
             _ => {
                 stage_agent(job, &home, &share)?;

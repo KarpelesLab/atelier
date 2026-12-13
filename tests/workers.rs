@@ -41,7 +41,7 @@ impl Project {
             &p.0.join("bin/nixvm"),
             r#"
 test "$1" = run && test "$2" = --azusa
-test "${NIXVM_NET:-}" != host
+test -z "${NIXVM_NET:-}"
 test -z "${ATELIER_API_KEY:-}"
 case "$*" in
     *--allow-host*)
@@ -50,7 +50,15 @@ case "$*" in
         test -x codex
         test ! -e claude
         ;;
-    *) test "$NIXVM_NET" = none; test ! -e config; test ! -e codex ;;
+    *--no-network*)
+        test ! -e config
+        test ! -e codex
+        test ! -e claude
+        : > unchanged
+        echo offline
+        exit 0
+        ;;
+    *) exit 70 ;;
 esac
 test -f input.bundle
 test ! -e .git
@@ -303,6 +311,20 @@ fn workflow(real: bool) {
 #[test]
 fn worker_returns_a_reviewable_ref_without_touching_the_checkout() {
     workflow(false);
+}
+
+#[test]
+fn tests_and_rebases_request_offline_guests() {
+    let p = Project::new();
+    let id = "0123456789abcdef0123456789abcdef";
+    p.git(&["update-ref", &format!("refs/atelier/workers/{id}"), "HEAD"]);
+    for (tool, args) in [
+        ("vm_test", json!({"command":"make test"})),
+        ("vm_git", json!({"action":"rebase","id":id})),
+    ] {
+        let report = p.call(false, tool, args, true);
+        assert!(report.contains("offline"), "{report}");
+    }
 }
 
 #[test]
