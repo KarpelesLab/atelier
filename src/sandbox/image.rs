@@ -103,6 +103,16 @@ pub(super) fn project_layer(shared: &Path, project: &Path) -> Result<PathBuf, St
     Ok(store.join("projects").join(image).join(key))
 }
 
+/// Release explicitly. A concurrent fork can keep a copy of a descriptor
+/// alive until exec, so closing our copy alone can leave a spurious lock.
+pub(super) struct LayerLock(File);
+
+impl Drop for LayerLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Lock the directory itself, outside the guest's merged filesystem.
 /// A missing layer is skipped without probing again, even if another
 /// process creates it during this run. Readers can coexist. Writers
@@ -111,7 +121,7 @@ pub(super) fn layer(
     lower: Box<dyn MountFs>,
     path: &Path,
     write: bool,
-    locks: &mut Vec<File>,
+    locks: &mut Vec<LayerLock>,
 ) -> Result<Box<dyn MountFs>, String> {
     let error = |e: io::Error| format!("sandbox packages at {}: {e}", path.display());
     if write {
@@ -131,7 +141,7 @@ pub(super) fn layer(
         std::fs::TryLockError::WouldBlock => "sandbox packages are in use by another command or service. Stop it or retry after it exits".to_string(),
         std::fs::TryLockError::Error(e) => error(e),
     })?;
-    locks.push(file);
+    locks.push(LayerLock(file));
     if write {
         with_layer_kept(lower, path).map_err(error)
     } else {

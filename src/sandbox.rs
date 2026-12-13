@@ -1625,7 +1625,7 @@ mod guest {
     fn root(
         spec: &Spec,
         resolver: Option<&str>,
-        locks: &mut Vec<std::fs::File>,
+        locks: &mut Vec<super::image::LayerLock>,
     ) -> Result<Box<dyn MountFs>, String> {
         if spec.persist_packages && (!spec.image || spec.net || spec.rw_root) {
             return Err("persist_packages requires the project's fetched sandbox image".into());
