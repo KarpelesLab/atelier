@@ -45,3 +45,50 @@ atelier plugin --backend claude marketplace list --json
   directory. Name a marketplace when using `marketplace update --json`.
 - For CLI-specific options such as a different install scope or pinned Git
   ref, use `claude plugin --help` or `codex plugin --help` directly.
+
+## Native skill bundles
+
+For OpenAI-compatible endpoints and local models, Atelier manages its own
+user-level registry. Select it explicitly with `--backend atelier`. A
+native plugin adds [skills](skills.md) to Atelier, including its tool
+relay. Directly installed and project skills take precedence on a name
+collision. Other plugin components such as hooks, MCP servers, commands
+and agents stay inactive. Installation runs no plugin code.
+
+A local marketplace can be an existing checkout. The index is the first
+of `marketplace.json`, `.agents/plugins/marketplace.json` and
+`.claude-plugin/marketplace.json` in the selected directory. A minimal
+`team-tools/marketplace.json` looks like this.
+
+```json
+{
+  "name": "team",
+  "plugins": [
+    {"name": "formatter", "source": "./plugins/formatter"}
+  ]
+}
+```
+
+Put each skill in a directory of its own under
+`team-tools/plugins/formatter/skills/`, such as `format/SKILL.md`.
+The local source form `{"source":"local","path":"./plugins/formatter"}`
+also works. Remote and command sources are skipped. Names are up to 80
+ASCII letters, digits, dots, dashes and underscores, with no initial dot.
+
+```sh
+atelier plugin --backend atelier marketplace add ./team-tools
+atelier plugin --backend atelier list --available
+atelier plugin --backend atelier install formatter@team
+```
+
+The registry and installed copies live under
+`$XDG_CONFIG_HOME/atelier/plugins/` or `~/.config/atelier/plugins/`.
+`marketplace update` rereads the index from disk. Update the checkout
+yourself first. `update formatter@team` copies the current skills and
+validates them before replacing the installed version. A failed update
+keeps the last working copy. Removing a marketplace leaves installed
+plugins available until you remove them individually.
+
+Atelier accepts regular files and directories inside a local source.
+It rejects symlinks, paths escaping the marketplace, indexes over 4 MiB
+and skill bundles over 16 MiB, 2,048 entries or 12 directory levels.

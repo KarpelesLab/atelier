@@ -17,6 +17,7 @@ A skill is a directory containing a `SKILL.md`, directly under one of:
 |-------|-----------------------|
 | project | `<project>/.atelier/skills/`, `<project>/.claude/skills/`, `<project>/.agents/skills/` |
 | user-global | `$XDG_CONFIG_HOME/atelier/skills/` (else `~/.config/atelier/skills/`), `~/.claude/skills/`, `~/.agents/skills/` |
+| installed [plugins](plugins.md) | Each native plugin’s copy under `$XDG_CONFIG_HOME/atelier/plugins/` or `~/.config/atelier/plugins/` |
 
 When two skills have the same name, the first one found in that order is
 used: the project's before your global ones. The directories are re-read

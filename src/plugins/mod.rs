@@ -2,6 +2,10 @@
 //! backends own their catalogs, installation paths, prompts and credentials.
 //! No plugin command is registered as a tool or delegated to a shell.
 
+mod native;
+
+pub(super) use native::skill_dirs;
+
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +14,7 @@ use crate::config::{Backend, Config, cli_bin};
 use crate::{Settings, headless, trust};
 
 const HELP: &str = "\
-usage: atelier plugin [--backend codex|claude] [--json] COMMAND
+usage: atelier plugin [--backend codex|claude|atelier] [--json] COMMAND
 
   list [--available]           list plugins (default), include available ones as JSON
   install NAME@MARKET          install from a registered marketplace
@@ -22,6 +26,7 @@ usage: atelier plugin [--backend codex|claude] [--json] COMMAND
   marketplace remove MARKET    unregister a marketplace
 
 The configured main AI selects the backend unless you pass --backend.
+The atelier backend installs skill bundles from local marketplaces.
 Only install plugins you trust. Restart the session to pick up changes.
 Use --json for the selected backend's own output format.";
 
@@ -29,6 +34,7 @@ Use --json for the selected backend's own output format.";
 enum Manager {
     Codex,
     Claude,
+    Atelier,
 }
 
 impl Manager {
@@ -47,9 +53,7 @@ impl Manager {
         match cfg.backend {
             Backend::Codex { .. } => Ok(Self::Codex),
             Backend::Claude { .. } => Ok(Self::Claude),
-            Backend::OpenAi => {
-                bail!("select a plugin manager with --backend codex or --backend claude")
-            }
+            Backend::OpenAi => Ok(Self::Atelier),
         }
     }
 }
@@ -87,7 +91,8 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
                 backend = Some(match name {
                     Some("codex") => Manager::Codex,
                     Some("claude") => Manager::Claude,
-                    _ => bail!("--backend requires codex or claude"),
+                    Some("atelier") => Manager::Atelier,
+                    _ => bail!("--backend requires codex, claude or atelier"),
                 });
             }
             _ if arg.starts_with('-') => bail!("unknown option {arg:?}"),
@@ -177,6 +182,7 @@ pub(super) fn run_command(args: &[String]) -> Result<u8> {
     let name = match manager {
         Manager::Codex => "codex",
         Manager::Claude => "claude",
+        Manager::Atelier => return native::run(request.action, request.json),
     };
     let bin = cli_bin(name);
     let status = Command::new(&bin)

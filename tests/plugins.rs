@@ -147,3 +147,85 @@ fn bad_arguments_and_help_never_launch_provider() {
     }
     assert!(f.run(&["--help"]).starts_with("usage: atelier plugin"));
 }
+
+#[test]
+fn native_install_uses_validated_snapshots_and_preserves_the_last_working_copy() {
+    let f = Fixture::new();
+    let market = f.0.join("project/market");
+    let skill = market.join("formatter/skills/fmt");
+    fs::create_dir_all(&skill).unwrap();
+    fs::create_dir_all(market.join(".agents/plugins")).unwrap();
+    let index = market.join(".agents/plugins/marketplace.json");
+    fs::write(&index, r#"{"name":"team","plugins":[{"name":"fmt","source":{"source":"local","path":"./formatter"}},{"name":"remote","source":{"source":"url","url":"https://example.invalid/"}}]}"#).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: fmt\ndescription: format files\n---\nOne",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        f.cmd()
+            .env("ATELIER_BACKEND", "openai")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = || success(run(&["list", "--available"]));
+    let doctor = || {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_atelier"))
+                .env_clear()
+                .env("HOME", &f.0)
+                .env("ATELIER_BACKEND", "openai")
+                .env("ATELIER_NO_COORDINATOR", "1")
+                .current_dir(f.0.join("project"))
+                .args(["doctor", "--offline"])
+                .output()
+                .unwrap(),
+        )
+    };
+    success(run(&["marketplace", "add", "./market"]));
+    assert!(list().contains(r#""available":["fmt@team"]"#));
+    assert!(!list().contains("remote"));
+    success(run(&["install", "fmt@team"]));
+    assert!(list().contains(r#""installed":["fmt@team"]"#));
+    assert!(doctor().contains("skills: 1 found"));
+    let path = || {
+        fs::read_dir(f.0.join(".config/atelier/plugins"))
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_type().unwrap().is_dir())
+            .unwrap()
+            .path()
+            .join("fmt/SKILL.md")
+    };
+    let snapshot = path();
+    fs::write(skill.join("SKILL.md"), "invalid").unwrap();
+    assert!(!run(&["update", "fmt@team"]).status.success());
+    assert!(fs::read_to_string(&snapshot).unwrap().ends_with("One"));
+
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: fmt\ndescription: new\n---\nTwo",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../other", skill.join("link")).unwrap();
+    assert!(!run(&["update", "fmt@team"]).status.success());
+    assert!(snapshot.exists());
+    fs::remove_file(skill.join("link")).unwrap();
+    success(run(&["update", "fmt@team"]));
+    assert!(!snapshot.exists());
+    assert!(fs::read_to_string(path()).unwrap().ends_with("Two"));
+
+    fs::write(
+        index,
+        r#"{"name":"team","plugins":[{"name":"evil","source":"./../outside"}]}"#,
+    )
+    .unwrap();
+    assert!(!run(&["marketplace", "update"]).status.success());
+    assert!(!run(&["remove", "fmt/../../bad@team"]).status.success());
+    success(run(&["marketplace", "remove", "team"]));
+    assert!(path().exists());
+    success(run(&["remove", "fmt@team"]));
+    assert!(list().contains(r#""installed":[]"#));
+    assert!(doctor().contains("skills: 0 found"));
+}

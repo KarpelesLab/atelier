@@ -15,7 +15,7 @@
 //!    `<project>/.agents/skills/` — the latter two are where other harnesses
 //!    keep theirs, read as they are
 //! 2. the user-global ones ([`global_dirs`]): `~/.config/atelier/skills`,
-//!    `~/.claude/skills`, `~/.agents/skills`
+//!    `~/.claude/skills`, `~/.agents/skills`, then installed plugin skills
 //!
 //! Nothing is cached; the directories are re-read whenever skills are listed
 //! or loaded, so an edited or newly installed skill is seen at once.
@@ -79,6 +79,7 @@ pub fn global_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".claude").join("skills"));
         dirs.push(home.join(".agents").join("skills"));
     }
+    dirs.extend(crate::plugins::skill_dirs());
     dirs
 }
 
@@ -99,7 +100,7 @@ pub fn discover(root: &Path, global: &[PathBuf]) -> Found {
 }
 
 /// Add the skills directly under `dir` to `found`.
-fn scan(dir: &Path, global: bool, root: &Path, found: &mut Found) {
+pub(crate) fn scan(dir: &Path, global: bool, root: &Path, found: &mut Found) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
