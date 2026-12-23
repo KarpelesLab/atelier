@@ -77,9 +77,14 @@ impl TaskCall {
                 available()
             )
         })?;
-        let agent = found
-            .get(name)
-            .ok_or_else(|| format!("error: no agent named {name:?}; available: {}", available()))?;
+        let agent = found.get(name).ok_or_else(|| match found.skipped(name) {
+            // Defined, and not usable as it is written: say what is wrong.
+            Some(why) => format!(
+                "error: the agent {name:?} cannot be run — {why}. Available: {}",
+                available()
+            ),
+            None => format!("error: no agent named {name:?}; available: {}", available()),
+        })?;
         let prompt = text("prompt").ok_or("error: missing required argument 'prompt'")?;
         let description = match text("description") {
             Some(d) => d.to_string(),

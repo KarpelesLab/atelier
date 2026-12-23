@@ -32,6 +32,8 @@
 //! - `name` — defaults to the file's stem
 //! - `description` — required; it is what the calling model chooses by
 //! - `model` — optional; the model that serves this agent's requests
+//! - `effort` — optional; the reasoning effort of those requests, as
+//!   `/effort` takes it: `off`, or the name of a variant (see [`Effort`])
 //! - `tools` — optional; tool names, `*` wildcards allowed, as a comma list
 //!   (`read, grep, mcp__docs__*`), a bracketed one, or `- item` lines.
 //!   Default: every tool the session has
@@ -49,8 +51,9 @@
 //!
 //! Files under `.claude/agents` name Claude Code's tools (`Read`, `WebFetch`)
 //! and Claude models (`sonnet`, `inherit`). The tool names are matched to
-//! atelier's ignoring case and underscores; `model` is ignored there, since
-//! it does not name a model of atelier's endpoint.
+//! atelier's ignoring case and underscores; `model` and `effort` are ignored
+//! there, since they name a model and a level of Claude's, not of atelier's
+//! endpoint.
 
 use std::path::{Path, PathBuf};
 
@@ -88,6 +91,46 @@ impl Isolation {
                 "`isolation` must be \"worktree\" (or \"none\"), not {other:?}"
             )),
         }
+    }
+}
+
+/// The reasoning effort an agent's definition asks for: what `/effort`
+/// takes in a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effort {
+    /// `off` (or `none`): the agent's model is addressed without a variant.
+    Off,
+    /// A variant by name: `low`, `medium`, `high`, or a `[variant.<name>]`
+    /// of the configuration. Whether the name is one is the configuration's
+    /// to say (see [`Found::check_efforts`]).
+    Variant(String),
+}
+
+impl Effort {
+    /// Read the value of an `effort` key.
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "off" | "none" => Ok(Effort::Off),
+            // What no variant can be called (see `Config::apply_settings`).
+            v if v.contains(['/', '#']) || v.chars().any(char::is_whitespace) => Err(format!(
+                "`effort` must be off or the name of a variant (low, medium, high, or a \
+                 [variant.<name>] of yours), not {v:?}"
+            )),
+            v => Ok(Effort::Variant(v.to_string())),
+        }
+    }
+
+    /// The variant to address the agent's model with; `None` for none.
+    pub fn variant(&self) -> Option<&str> {
+        match self {
+            Effort::Off => None,
+            Effort::Variant(name) => Some(name),
+        }
+    }
+
+    /// As the front matter spells it.
+    pub fn name(&self) -> &str {
+        self.variant().unwrap_or("off")
     }
 }
 
@@ -142,8 +185,20 @@ pub enum Source {
     Builtin,
     /// A file in the user-global directory.
     Global(PathBuf),
+    /// A file of an installed native plugin.
+    Plugin(PathBuf),
     /// A file in the project.
     Project(PathBuf),
+}
+
+impl Source {
+    /// The file the definition was read from; `None` for a built-in.
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Source::Builtin => None,
+            Source::Global(p) | Source::Plugin(p) | Source::Project(p) => Some(p),
+        }
+    }
 }
 
 /// One agent definition.
@@ -154,6 +209,9 @@ pub struct Agent {
     pub description: String,
     /// The model for its requests; `None` means the session's.
     pub model: Option<String>,
+    /// The reasoning effort of its requests; `None` means as its model is
+    /// addressed.
+    pub effort: Option<Effort>,
     /// Tool-name patterns it may call; `None` means every tool (but `task`).
     pub tools: Option<Vec<String>>,
     /// Model requests it may make before tools are withdrawn.
@@ -197,11 +255,50 @@ pub struct Found {
     pub agents: Vec<Agent>,
     /// One line per agent file that was skipped, saying why.
     pub invalid: Vec<String>,
+    /// The agents among the skipped whose name is known, with the line
+    /// that says why: a call that names one can be told.
+    unusable: Vec<(String, String)>,
 }
 
 impl Found {
     pub fn get(&self, name: &str) -> Option<&Agent> {
         self.agents.iter().find(|a| a.name == name)
+    }
+
+    /// Why the agent called `name` was skipped, if it was for a reason
+    /// found after its file had been read (see
+    /// [`check_efforts`](Self::check_efforts)).
+    pub fn skipped(&self, name: &str) -> Option<&str> {
+        let found = self.unusable.iter().find(|(agent, _)| agent == name);
+        found.map(|(_, why)| why.as_str())
+    }
+
+    /// Skip the agents whose `effort` names no variant among `known` — the
+    /// configuration's variants, which a scan does not know. They are
+    /// reported like any other file that cannot be used, and a session
+    /// applies this wherever it lists or runs agents.
+    pub fn check_efforts(&mut self, known: &[&str]) {
+        let unknown = |agent: &Agent| match &agent.effort {
+            Some(Effort::Variant(name)) => !known.contains(&name.as_str()),
+            Some(Effort::Off) | None => false,
+        };
+        let (bad, good) = std::mem::take(&mut self.agents)
+            .into_iter()
+            .partition(unknown);
+        self.agents = good;
+        for agent in bad {
+            let effort = agent.effort.as_ref().map_or("", Effort::name);
+            let file = match agent.source.file() {
+                Some(file) => file.display().to_string(),
+                None => agent.name.clone(),
+            };
+            let line = format!(
+                "{file}: `effort` names no variant: {effort:?} — use off, {}",
+                known.join(", ")
+            );
+            self.invalid.push(line.clone());
+            self.unusable.push((agent.name, line));
+        }
     }
 }
 
@@ -230,7 +327,7 @@ pub fn discover(root: &Path, global: Option<&Path>) -> Found {
     }
     if let Some(dir) = global {
         for path in crate::plugins::agent_dirs(dir) {
-            scan(&path, Source::Global, false, &mut found);
+            scan(&path, Source::Plugin, false, &mut found);
         }
     }
     found.agents.sort_by(|a, b| a.name.cmp(&b.name));
@@ -247,6 +344,7 @@ fn builtins() -> Vec<Agent> {
                 anything. Use it for questions that would take many file reads to answer."
                 .to_string(),
             model: None,
+            effort: None,
             tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
             max_steps: DEFAULT_MAX_STEPS,
             isolation: Isolation::Shared,
@@ -261,6 +359,7 @@ fn builtins() -> Vec<Agent> {
                 fixing something) and reports what it did."
                 .to_string(),
             model: None,
+            effort: None,
             tools: None,
             max_steps: DEFAULT_MAX_STEPS,
             isolation: Isolation::Shared,
@@ -352,10 +451,16 @@ fn parse(stem: &str, text: &str, claude_compat: bool) -> Result<Agent> {
     let model = field("model")
         .filter(|m| !claude_compat && *m != "inherit")
         .map(str::to_string);
+    // Claude Code's levels are Claude's, like its model names.
+    let effort = match field("effort").filter(|_| !claude_compat) {
+        None => None,
+        Some(value) => Some(Effort::parse(value).map_err(anyhow::Error::msg)?),
+    };
     Ok(Agent {
         name: name.to_string(),
         description: description.to_string(),
         model,
+        effort,
         tools: field("tools").map(tool_list),
         max_steps,
         isolation,
@@ -382,9 +487,10 @@ fn tool_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// `/agents`: the agents, where each comes from and what it may do.
-pub fn command(root: &Path, global: Option<&Path>) -> Vec<String> {
-    let found = discover(root, global);
+/// `/agents`: the agents in `found`, where each comes from and what it may
+/// do. `root` is the project's, which its own agents' files are shown
+/// relative to.
+pub fn command(found: &Found, root: &Path) -> Vec<String> {
     let mut out = vec![format!("{} agent(s):", found.agents.len())];
     for a in &found.agents {
         out.push(format!("  {} — {}", a.name, a.description));
@@ -392,7 +498,7 @@ pub fn command(root: &Path, global: Option<&Path>) -> Vec<String> {
             Source::Builtin => "built-in".to_string(),
             // Project agents by their path in the project, global ones in full.
             Source::Project(p) => p.strip_prefix(root).unwrap_or(p).display().to_string(),
-            Source::Global(p) => p.display().to_string(),
+            Source::Global(p) | Source::Plugin(p) => p.display().to_string(),
         };
         let tools = match &a.tools {
             None => "all".to_string(),
@@ -403,13 +509,18 @@ pub fn command(root: &Path, global: Option<&Path>) -> Vec<String> {
             .as_ref()
             .map(|m| format!(" · model: {m}"))
             .unwrap_or_default();
+        let effort = a
+            .effort
+            .as_ref()
+            .map(|e| format!(" · effort: {}", e.name()))
+            .unwrap_or_default();
         let isolation = match a.isolation {
             Isolation::Shared => "",
             Isolation::Worktree => " · isolation: worktree",
         };
         let process = if a.process { " · process" } else { "" };
         out.push(format!(
-            "      {source} · tools: {tools} · max {} steps{model}{isolation}{process}",
+            "      {source} · tools: {tools} · max {} steps{model}{effort}{isolation}{process}",
             a.max_steps
         ));
     }
@@ -419,7 +530,7 @@ pub fn command(root: &Path, global: Option<&Path>) -> Vec<String> {
     }
     out.push(
         "  define one in .atelier/agents/<name>.md (front matter: description, tools, model, \
-         max_steps, isolation, process; the body is its system prompt)"
+         effort, max_steps, isolation, process; the body is its system prompt)"
             .to_string(),
     );
     out
@@ -507,7 +618,7 @@ mod tests {
             root.join(".atelier/agents/writer.md"),
             "---\ndescription: d\nisolation: worktree\n---\nBody",
         );
-        let listing = command(&root, Some(&global)).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
         assert!(
             listing.contains(
                 ".atelier/agents/writer.md · tools: all · max 40 steps · isolation: worktree"
@@ -537,11 +648,62 @@ mod tests {
             root.join(".atelier/agents/talker.md"),
             "---\ndescription: d\nprocess: true\n---\nBody",
         );
-        let listing = command(&root, Some(&global)).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
         assert!(
             listing.contains(".atelier/agents/talker.md · tools: all · max 40 steps · process"),
             "{listing}"
         );
+    }
+
+    #[test]
+    fn effort_is_off_or_a_variants_name() {
+        let with = |value: &str, claude: bool| {
+            let text = format!("---\ndescription: d\neffort: {value}\n---\nBody");
+            parse("thinker", &text, claude)
+        };
+        let effort = |value: &str| with(value, false).unwrap().effort;
+        assert_eq!(effort("high"), Some(Effort::Variant("high".into())));
+        assert_eq!(effort("careful"), Some(Effort::Variant("careful".into())));
+        assert_eq!(effort("off"), Some(Effort::Off));
+        assert_eq!(effort("none"), Some(Effort::Off));
+        let plain = parse("p", "---\ndescription: d\n---\nBody", false).unwrap();
+        assert_eq!(plain.effort, None);
+        // What cannot name a variant is an error of the file.
+        for bad in ["very high", "m#high", "a/b"] {
+            let err = with(bad, false).unwrap_err().to_string();
+            assert!(err.contains("`effort` must be off or the name"), "{err}");
+        }
+        // Claude Code's levels are not atelier's variants.
+        assert_eq!(with("max", true).unwrap().effort, None);
+
+        // Whether a name is a variant is the configuration's to say: the
+        // session's check skips the file and says why, like any other.
+        let (root, global) = dirs("effort");
+        let file = |effort: &str| format!("---\ndescription: d\neffort: {effort}\n---\nBody");
+        write(root.join(".atelier/agents/deep.md"), &file("high"));
+        write(root.join(".atelier/agents/mine.md"), &file("careful"));
+        write(root.join(".atelier/agents/typo.md"), &file("hihg"));
+        let mut found = discover(&root, Some(&global));
+        assert_eq!(found.agents.len(), 5);
+        found.check_efforts(&["careful", "high", "low", "medium"]);
+        let names: Vec<&str> = found.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["deep", "explore", "general", "mine"]);
+        assert_eq!(found.invalid.len(), 1, "{:?}", found.invalid);
+        assert!(
+            found.invalid[0].ends_with(
+                "typo.md: `effort` names no variant: \"hihg\" — use off, careful, high, low, medium"
+            ),
+            "{}",
+            found.invalid[0]
+        );
+        assert_eq!(found.skipped("typo"), Some(found.invalid[0].as_str()));
+        assert_eq!(found.skipped("deep"), None);
+        let listing = command(&found, &root).join("\n");
+        assert!(
+            listing.contains(".atelier/agents/deep.md · tools: all · max 40 steps · effort: high"),
+            "{listing}"
+        );
+        assert!(listing.contains("skipped:\n  ") && listing.contains("typo.md"));
     }
 
     #[test]
@@ -629,7 +791,7 @@ mod tests {
             Source::Builtin
         ));
 
-        let listing = command(&root, Some(&global)).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
         assert!(listing.contains("4 agent(s):"), "{listing}");
         assert!(listing.contains(".atelier/agents/other.md · tools: all · max 40 steps"));
         assert!(listing.contains("built-in · tools: all"));

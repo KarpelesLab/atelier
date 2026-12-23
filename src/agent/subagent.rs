@@ -462,7 +462,7 @@ impl Session {
     /// results in call order.
     pub(super) fn run_tasks(&mut self, calls: &[ToolCall], ui: &mut dyn Ui) -> VecDeque<String> {
         let batch = calls.iter().take_while(|c| self.runs_task(c)).count();
-        let found = agents::discover(&self.root, agents::global_dir().as_deref());
+        let found = self.agents();
         let (events, inbox) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -729,8 +729,7 @@ impl Session {
                         "The CLI runs its own subagents. The following agents are unavailable on this backend.",
                     );
                 }
-                let global = agents::global_dir();
-                for line in agents::command(&self.root, global.as_deref()) {
+                for line in agents::command(&self.agents(), &self.root) {
                     ui.info(&line);
                 }
                 let running = roster.listing();
@@ -750,6 +749,14 @@ impl Session {
             }
             _ => ui.info("usage: /agents [stop <id> | clean [<id>]]"),
         }
+    }
+
+    /// The agents this session can run: the ones defined, less those whose
+    /// `effort` names no variant of its configuration.
+    fn agents(&self) -> agents::Found {
+        let mut found = agents::discover(&self.root, agents::global_dir().as_deref());
+        found.check_efforts(&self.cfg.variant_names());
+        found
     }
 
     /// How many background agents are running.
@@ -786,8 +793,20 @@ impl Session {
         // The agent's own `model:` wins; else `[models] subagent`, if set;
         // else the parent's model, which the cloned config already names.
         let role = self.cfg.own_model(crate::config::Role::Subagent);
-        if let Some(model) = agent.model.as_deref().or(role) {
-            child.set_model(model);
+        let model = agent.model.as_deref().or(role);
+        match &agent.effort {
+            None => {
+                if let Some(model) = model {
+                    child.set_model(model);
+                }
+            }
+            // The agent's own `effort:` is the variant that model is
+            // addressed with, in place of the one its address carries
+            // (`/effort` for the parent's, a `#variant` in a role's).
+            Some(effort) => {
+                let model = model.unwrap_or(self.main_model());
+                child.set_model(&self.cfg.with_variant(model, effort.variant()));
+            }
         }
         child.review_enabled = false;
         // The parent's mode as it is now (`/mode`, `--mode`), not the
@@ -1134,6 +1153,80 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("f.txt")).unwrap(),
             "three\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An agent file as `agents::discover` reads it, for the project at
+    /// `root`.
+    fn agent_file(root: &std::path::Path, name: &str, front: &str) -> Agent {
+        let dir = root.join(".atelier/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\ndescription: d\n{front}\n---\nPROMPT of {name}");
+        std::fs::write(dir.join(format!("{name}.md")), text).unwrap();
+        let found = agents::discover(root, None);
+        found.get(name).cloned().expect("the agent file is valid")
+    }
+
+    /// A link to nobody: what a child built for a test is given.
+    fn loose_link() -> Link {
+        let (events, _) = mpsc::channel();
+        Link {
+            stop: Arc::new(AtomicBool::new(false)),
+            to: Parent::Waiting { index: 0, events },
+        }
+    }
+
+    /// An agent's `effort:` is the variant its model is addressed with —
+    /// its own model's, the `subagent` role's, or the session's as `/effort`
+    /// left it — and without one the address stands as it is.
+    #[test]
+    fn an_agents_effort_readdresses_its_model() {
+        let root = scratch("effort");
+        let mut session = session(&root);
+        session.set_model("main#low");
+        let child = |session: &Session, front: &str| {
+            let agent = agent_file(&root, "thinker", front);
+            let child = session.child(&agent, loose_link(), None);
+            child.main_model().to_string()
+        };
+        // None: the parent's model as the parent addresses it.
+        assert_eq!(child(&session, "tools: read"), "main#low");
+        assert_eq!(child(&session, "effort: high"), "main#high");
+        assert_eq!(child(&session, "effort: off"), "main");
+        // Its own model, with and without a variant in the address.
+        assert_eq!(
+            child(&session, "model: other\neffort: medium"),
+            "other#medium"
+        );
+        assert_eq!(
+            child(&session, "model: other#low\neffort: high"),
+            "other#high"
+        );
+        assert_eq!(child(&session, "model: other#low\neffort: off"), "other");
+        assert_eq!(child(&session, "model: other#low"), "other#low");
+
+        // A name that is no variant here: `/agents` skips the file and says
+        // why, and a `task` call for it is told the same.
+        agent_file(&root, "thinker", "effort: hihg");
+        let found = session.agents();
+        assert!(found.get("thinker").is_none());
+        let call = TaskCall::parse(r#"{"agent":"thinker","prompt":"x"}"#, &found);
+        let refused = call.err().expect("not runnable");
+        assert!(
+            refused.starts_with("error: the agent \"thinker\" cannot be run — ")
+                && refused.contains(
+                    "thinker.md: `effort` names no variant: \"hihg\" — use off, high, low, medium"
+                ),
+            "{refused}"
+        );
+        let mut ui = Lines::default();
+        dispatch(&mut session, "/agents", &mut ui);
+        let at = ui.0.iter().position(|l| l == "skipped:").expect("a list");
+        assert!(
+            ui.0[at + 1].contains("`effort` names no variant"),
+            "{:?}",
+            ui.0
         );
         let _ = std::fs::remove_dir_all(&root);
     }

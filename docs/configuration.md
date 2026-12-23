@@ -541,7 +541,8 @@ low|medium|high|off`** (or any variant's name) changes only the variant of
 the current main model, from the next request on; `/effort` alone shows it.
 Options travel as body fields, never in the messages, so changing them
 mid-session rewrites nothing that was already sent (see [the shape of a
-request](sessions.md#the-shape-of-a-request)).
+request](sessions.md#the-shape-of-a-request)). A [subagent](agents.md#reasoning-effort)
+takes the same values in its file's `effort:` key.
 
 With the ChatGPT backend (the Responses API) `reasoning_effort` is sent as
 `reasoning.effort` and `max_tokens` as `max_output_tokens`; the other

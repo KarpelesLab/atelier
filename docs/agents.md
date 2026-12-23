@@ -13,7 +13,8 @@ paragraph for what would otherwise have been forty file reads.
 
 The model starts one with the [`task` tool](tools.md#task), naming an
 **agent**: a system prompt plus limits (which tools, how many steps, which
-model). Two are built in; you define more as Markdown files.
+model and how hard it thinks). Two are built in; you define more as Markdown
+files.
 
 ## Built-in agents
 
@@ -51,6 +52,7 @@ add or edit applies at once.
 name: test-fixer
 description: Runs the test suite, finds why a test fails and fixes the code (not the test). Use when a test is failing and the cause is not yet known.
 model: qwen3-coder:30b
+effort: high
 tools: read, grep, glob, edit, multiedit, bash, bash_output
 max_steps: 30
 ---
@@ -76,6 +78,7 @@ lines, not full YAML); the text after it is the agent's **system prompt**.
 | `description` | yes | What the agent does **and when to use it**. It is all the calling model knows about the agent, so it decides whether the agent is ever used |
 | `name` | no | One word, at most 64 characters. Default: the file's name without `.md` |
 | `model` | no | The model that serves this agent's requests — a model of your endpoint (or of your ChatGPT plan when signed in). Default: the session's model. `inherit` means the same |
+| `effort` | no | The [reasoning effort](#reasoning-effort) of this agent's requests, as `/effort` takes it: `off`, `low`, `medium`, `high`, or the name of a `[variant.<name>]` of yours. Default: as its model is addressed. Any other value makes the file invalid |
 | `tools` | no | The tools it may call: names, with `*` as a wildcard (`mcp__docs__*`). A comma list, a bracketed one (`[read, grep]`), or `- item` lines. Default: every tool the session has |
 | `max_steps` | no | Model requests it may make before it is told to wrap up (see below). Default 40 |
 | `isolation` | no | `worktree`: every run of this agent works in a [git worktree of its own](#worktree-isolation) instead of the project directory. Default: none. Any other value makes the file invalid |
@@ -87,13 +90,37 @@ skipped; `/agents` says which and why.
 **No agent gets `task`**, whatever `tools` says: subagents do not start
 subagents.
 
+### Reasoning effort
+
+`effort` names the [variant](configuration.md#variantname--reasoning-effort-and-sampling)
+the agent's model is addressed with — the value `/effort` takes in a
+session. `low`, `medium` and `high` send `reasoning_effort` with that word;
+the name of a `[variant.<name>]` table sends that table's options; `off`
+(or `none`) sends none.
+
+It applies to whichever model serves the agent: its own `model`, else
+`[models] subagent`, else the session's. A variant that model's address
+already carries is replaced, so `model: big#low` with `effort: high` runs
+as `big#high`, and an agent on the session's model does not follow
+`/effort` once it has an `effort` of its own. Without the key nothing
+changes: the model is addressed as written, and an agent on the session's
+model thinks as hard as the session does at the moment it starts.
+
+A name that is no variant of your configuration makes the file invalid like
+any other mistake in it: `/agents` lists it under `skipped:` with the names
+it could have used, and a `task` call for that agent is an error result
+saying the same. (Whether a name is a variant depends on your
+`atelier.toml`, so this is checked by the session, not when the file is
+read: `atelier doctor` does not report it.)
+
 ### `.claude/agents`
 
 Claude Code's agent files are read as they are. Their `tools` name Claude's
 tools (`Read`, `WebFetch`, `NotebookEdit`); these are matched to atelier's
 (`read`, `web_fetch`, `notebook_edit`) ignoring case and underscores — a name
 with no counterpart simply grants nothing. Their `model` (`sonnet`, `opus`,
-`inherit`) is ignored: it does not name a model of atelier's endpoint.
+`inherit`) is ignored: it does not name a model of atelier's endpoint. So is
+their `effort`, whose levels are Claude's.
 
 ## What a subagent has
 
@@ -103,7 +130,7 @@ with no counterpart simply grants nothing. Their `model` (`sonnet`, `opus`,
 | System prompt | The agent's, plus the project's instruction files (`AGENTS.md`) — the project's rules apply to it too. Not the per-turn snapshot (git status, diagnostics, layout): what matters of it belongs in the task's prompt |
 | Tools | The parent's, filtered to the agent's `tools`. MCP servers are shared, not reconnected (a child that runs [as a process](#as-a-process) connects its own) |
 | Files | The same project directory — unless it is [isolated in a worktree](#worktree-isolation) — with its own read tracking: it must read a file before editing it, whatever the parent has read |
-| Model | The agent's `model`, else the session's |
+| Model | The agent's `model`, else `[models] subagent`, else the session's — addressed with the agent's [`effort`](#reasoning-effort), if it has one |
 | Persistence | None. A subagent is never saved or resumed, and the [reviewer](review.md) does not watch it |
 
 Some state is the project's, not the conversation's, and is therefore shared:
@@ -506,5 +533,5 @@ still lists what Atelier would run.
 
 ## Not yet
 
-- Per-agent reasoning effort and permission rules in the front matter.
+- Per-agent permission rules in the front matter.
 - Hook events around a subagent's start and stop.

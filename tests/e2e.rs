@@ -2663,6 +2663,95 @@ fn a_project_agent_overrides_the_builtin_and_wraps_up_at_its_step_cap() {
     assert!(stderr.contains("wrapped up at its step cap"), "{stderr}");
 }
 
+/// Subagents — an agent's own reasoning effort. `effort:` in the agent's
+/// file is the variant its requests are sent with — a built-in level, or a
+/// `[variant.<name>]` of the configuration — whatever the session's own is;
+/// an agent without the key follows the session. A name that is no variant
+/// makes the agent unusable, and the `task` call for it says why.
+#[test]
+fn an_agents_effort_is_the_variant_of_its_requests() {
+    let mock = Mock::by_body(Arc::new(|body| {
+        let system = system_message(body);
+        let results = messages_of(&request(body), "tool").len();
+        let task = |agent: &str| {
+            let args = serde_json::json!({"agent": agent, "prompt": format!("task for {agent}")});
+            json_tool_call(&format!("call_{agent}"), "task", args)
+        };
+        match (system.contains("-PROMPT"), results) {
+            (true, _) => text_response("child report"),
+            (false, 0) => task("deep"),
+            (false, 1) => task("mine"),
+            (false, 2) => task("plain"),
+            (false, 3) => task("typo"),
+            (false, _) => text_response("parent done"),
+        }
+    }));
+    let dir = unique_dir("task-effort");
+    std::fs::write(
+        dir.join("atelier.toml"),
+        "[variant.careful]\nreasoning_effort = \"high\"\ntemperature = 0.2\n",
+    )
+    .unwrap();
+    let agents = dir.join(".atelier").join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for (name, front) in [
+        ("deep", "effort: high\n"),
+        ("mine", "effort: careful\n"),
+        ("plain", ""),
+        ("typo", "effort: hihg\n"),
+    ] {
+        let text = format!(
+            "---\ndescription: the {name} one\n{front}---\n{}-PROMPT\n",
+            name.to_uppercase()
+        );
+        std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+    }
+
+    let out = run_atelier_env(
+        &mock.base_url(),
+        &dir,
+        &["--print", "go"],
+        None,
+        &[("ATELIER_MODEL", "mock#low")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+
+    let child = |marker: &str| {
+        let requests = requests_with_system(&mock, marker);
+        assert_eq!(requests.len(), 1, "{marker}: stderr: {stderr}");
+        requests[0].clone()
+    };
+    let parent = requests_with_system(&mock, PARENT_MARKER);
+    assert_eq!(parent[0]["reasoning_effort"], "low");
+    // Its own level, in place of the session's.
+    let deep = child("DEEP-PROMPT");
+    assert_eq!(
+        (&deep["model"], &deep["reasoning_effort"]),
+        (&"mock".into(), &"high".into())
+    );
+    assert!(deep.get("temperature").is_none());
+    // A variant of the configuration brings all of its options.
+    let mine = child("MINE-PROMPT");
+    assert_eq!(mine["reasoning_effort"], "high");
+    assert_eq!(mine["temperature"], 0.2);
+    // Without the key: as the session's model is addressed.
+    assert_eq!(child("PLAIN-PROMPT")["reasoning_effort"], "low");
+
+    // The misspelt one never ran, and the model was told why.
+    assert!(requests_with_system(&mock, "TYPO-PROMPT").is_empty());
+    let results = messages_of(parent.last().unwrap(), "tool");
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(
+        results[3].starts_with("error: the agent \"typo\" cannot be run — ")
+            && results[3].contains(
+                "typo.md: `effort` names no variant: \"hihg\" — use off, careful, high, low, medium"
+            ),
+        "{}",
+        results[3]
+    );
+}
+
 /// Subagents — several `task` calls in one step. Both children run (at the
 /// same time: the mock answers by what a request says, not by its order),
 /// each result goes to its own call, in call order; and a child that asks

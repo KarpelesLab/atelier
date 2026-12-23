@@ -758,6 +758,7 @@ fn job(mut session: Session, told: &Value, link: Link) -> Result<Job> {
             name,
             description: String::new(),
             model: None,
+            effort: None,
             tools: None,
             max_steps,
             isolation: Isolation::Shared,
