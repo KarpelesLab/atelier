@@ -24,10 +24,16 @@ serde_json = "1"
 tomlproc = { version = "0.1", features = ["serde"] }
 kataan = { version = "0.0.9", default-features = false, features = ["std", "host"] }
 anyhow = "1"
-# Pre-declared for the parallel work streams so module authors need not touch
-# this file: tools (grep/glob/walking), context.
+# Regular expressions: the `grep` tool and symbol search, the output filters
+# of `bash`, hook matchers, the secret check on memory notes, and the scans
+# behind the project context (TODOs, diagnostics).
 regex = "1"
+# Directory walks that honour `.gitignore`: the `glob`, `grep` and `tree`
+# tools, the project context, and the views of the project that show what a
+# shell command changed in it.
 ignore = "0.4"
+# Glob patterns: the `glob` tool, `grep`'s file filter, permission rules,
+# the instruction files a project names, when a diagnostics checker re-runs.
 globset = "0.4"
 # The sandbox the `bash` tool can run commands in (see `src/sandbox.rs`), with
 # the `sandbox` feature. No default features (they are nixvm's command line);
