@@ -20,7 +20,7 @@ commands make the selected conversation current. A fork shares the
 working directory and project memory with its source. Use
 [Azusa workers](workers.md) for isolated code changes.
 
-From a terminal or a Manager remote, `/sessions` and `/resume` list the
+From any terminal on the session, `/sessions` and `/resume` list the
 IDs, backend, turn count and title. An asterisk marks the current entry.
 Use `/rename Parser cleanup`, `/resume ID`, `/fork ID` or just `/fork`
 to branch the current conversation. To change backends, open the saved
@@ -178,11 +178,103 @@ Run [`atelier manager`](manager.md) from any directory to see running
 sessions, answer pending requests or open a project in the background.
 
 One process at a time owns a project’s active conversation. The
-first to start **owns** it for as long as it runs; one started in the same
-directory while it does is told so, and chooses. (Which atelier that is,
+first to start **owns** it for as long as it runs. (Which atelier that is,
 the [coordinator](coordinator.md) knows; nothing is written in the project
 for it — see [How it is recorded](#how-it-is-recorded) and [Without the
 coordinator](#without-the-coordinator).)
+
+### A session in the background
+
+At a terminal, the owner is not the terminal's own process. `atelier`
+starts the directory's session in a **background process** and attaches
+this terminal to it as a [remote](#remote-control): the session belongs to
+the directory, and every terminal on it is a front end.
+
+```text
+$ atelier
+atelier — remote control of the session of pid 4021
+/help for commands · Ctrl-D leaves, and the session goes on · /stop ends it
+```
+
+- **Leaving ends nothing.** Ctrl-D, `/quit`, `/exit`, `/detach`, a closed
+  terminal, a dropped SSH connection: the session, the turn in progress,
+  its background jobs and its subagents go on. The last line on the
+  terminal says so, and how to come back and how to end it:
+  `atelier: left. The session keeps running in the background (pid 4021):
+  `atelier` in this directory comes back to it, and `/stop` there ends it
+  (or x in `atelier manager`, once it is idle).`
+- **`atelier` in the same directory comes back to it**, from this terminal
+  or another, without a question: it shows the conversation so far, then
+  what happens. Several terminals may be on it at once. `atelier manager`
+  lists it from any directory, and **Enter** there opens it.
+- **`/stop` ends it**, from any terminal on it and at once, in the middle
+  of a turn too. The turn, the command it is running, its background jobs,
+  its subagents and its servers stop; the session is saved as on a quit;
+  the process exits; and every terminal on it says who stopped it and
+  exits (`the session was stopped at remote 2: it has ended, with what it
+  was running`). A session that cannot stop within two seconds — a model
+  that has not answered, a command that will not end — ends where it is,
+  and the saved session is the one of its last finished turn. `atelier
+  --continue` carries the saved conversation on in a new session. `/stop`
+  does not ask twice, whatever is running: leaving is what `/quit` is for.
+- **Only one runs per directory.** Two terminals started in a directory at
+  the same moment end up on one session.
+- **The session is shaped by the terminal that starts it.** `--claude`,
+  `--codex`, `--local`, `--mode`, `--continue`, `--resume ID` and `--fork
+  ID` are handed to the background process, which also has that
+  terminal's environment and working directory. A terminal that joins a
+  session already running changes nothing of it, and says so when it was
+  given such a flag (`joining the session already running here (pid 4021):
+  `--mode plan` applies to a session that starts, not to this one`):
+  `/mode`, `/model` and `/resume` change it from inside. Given `--resume
+  ID` or `--fork ID`, a terminal is not joined to a conversation it did not
+  ask for: it is [asked](#a-session-another-run-owns) instead.
+- **What a session has to say as it starts is said at the terminal that
+  started it**, before the interface comes up, as it would have been by a
+  session in that terminal: the project settings that wait to be
+  [trusted](trust.md), what `session_start` [hooks](hooks.md) report, the
+  conversation that was resumed, a server that would not connect, the
+  [local model](local.md)'s progress — and its question before a download,
+  which is answered there. A session that cannot start says why there, in
+  its own words, and nothing is left running. A terminal that is closed or
+  interrupted before its session is up takes the starting session with it.
+- **Nothing ends it but you.** It does not exit when the last terminal
+  leaves or after a time without one, and it does not come back after a
+  reboot. An idle one costs a process, its language and MCP servers, and
+  the CLI of a Claude or Codex backend.
+
+After an update, a session that is running goes on as the version it was
+started as; `/stop`, then `atelier --continue`, restarts it as the new one.
+
+### In the terminal's own process: `--foreground`
+
+`atelier --foreground` runs the session in the terminal's own process:
+quitting it (`/quit`, Ctrl-D, `/stop`) or closing the terminal ends the
+session, and its first line is `atelier — /help for commands, /quit to
+exit`. `ATELIER_FOREGROUND=1` does the same for every start in that
+environment. Other terminals can still join it, when they are told to:
+[Remote control](#remote-control).
+
+The session also runs in the terminal's process, without being asked to,
+where a background one cannot be had:
+
+| | |
+|---|---|
+| `ATELIER_NO_COORDINATOR` is set, or there is no directory for the coordinator | Nothing is said: there is nobody to say whose a session is, and nowhere to find one ([Without the coordinator](#without-the-coordinator)) |
+| The coordinator cannot be reached or started | The terminal says so (`no background session can be started here (…): the session runs in this terminal, and ends with it.`) |
+| A build without the terminal interface, or not on Unix | The session runs where it is started, as before |
+| Input or output is not a terminal | The line REPL, which owns the session in its own process |
+
+`--print`, `serve`, `acp`, `review`, `mcp` and `debug` are processes of
+their own already, and are not affected.
+
+### A session another run owns
+
+A background session is joined. Any other owner — a terminal with
+`--foreground`, the line REPL, `serve`, `acp`, a `--print --continue` run,
+or a background session when `--resume ID` or `--fork ID` was given — is
+somebody else's: an atelier started in the same directory is told so, and
+chooses.
 
 ```text
 A session is already running in this directory:
@@ -206,11 +298,15 @@ there is nothing left to ask, and this one starts as on any other day
 This terminal becomes a second front end of the session that is running.
 Nothing is started here — no session, no instance among the
 [coordinator](coordinator.md)'s (the session keeps its one name in
-`/peers`), no hook — and nothing is stopped there.
+`/peers`), no hook — and nothing is stopped there. It is what every
+terminal on a [background session](#a-session-in-the-background) is, and
+what the first choice at the question makes of this one. "The owner's
+terminal" below is the terminal of an owner that has one; a background
+session has none, and every terminal on it is a remote.
 
 ```text
 atelier — remote control of the session of pid 4021 on /dev/pts/3
-/help for commands · Ctrl-D leaves this remote, and the session goes on
+/help for commands · Ctrl-D leaves, and the session goes on · /stop ends it
 ── the conversation so far ──
 › now fix the off-by-one
 ⚙ edit {"path":"src/parser.rs","old_string":"depth > 8","new_string":"depth >= 8"}
@@ -246,20 +342,27 @@ Fixed the off-by-one in `parser::nested`.
   live: `/model`, `/mode`, `/compact`, `/new`, `/mcp add`, `/agents`, a
   custom command — each changes the one session, for both terminals. Three
   are the terminal's own: `/quit` (also `/exit`, `/detach`, Ctrl-D) leaves
-  the remote and nothing else, and `/config` says that the settings screen
-  is the owner terminal's.
+  the remote and nothing else, `/stop` ends the session, and `/config`
+  says that the settings screen is the owner terminal's.
 - **Leaving ends nothing**: quit, Ctrl-D, a closed terminal, a killed
   remote — the session, the turn in progress and everything it runs go on,
-  and the owner's transcript notes `· remote 2 detached`.
+  and the owner's transcript notes `· remote 2 detached`. The last line on
+  the terminal that left says where the session runs and how to come back.
+- **`/stop` ends the session for everybody**, whoever owns it: what
+  quitting at the owner's own terminal does, from any terminal on it and
+  in the middle of a turn too (see [A session in the
+  background](#a-session-in-the-background)). An owner with a terminal of
+  its own is left a line there: `this session was stopped (/stop at remote
+  2); it has ended.`
 - **When the owner ends, the remote says how and exits**: it quit, it was
-  taken over (by whom), or it is gone without a word (killed). It does not
-  carry the session on by itself; `atelier --continue` in the same
-  directory does, from what was saved.
+  stopped (at which terminal), it was taken over (by whom), or it is gone
+  without a word (killed). It does not carry the session on by itself;
+  `atelier --continue` in the same directory does, from what was saved.
 
 Several remotes may be attached at once; each is numbered, and they see
 one another's lines as they see the owner's.
 
-Terminal, managed and line REPL sessions accept remotes in a build
+Terminal, background and line REPL sessions accept remotes in a build
 with the terminal interface. On a piped REPL, prompts started by a remote
 receive answers through remotes. EOF on the owning pipe ends the REPL.
 Programs can route approvals and questions through
@@ -278,7 +381,11 @@ A program attaches the same way, through `atelier serve --attach`: see
 turn in progress, the command it is running, its background jobs, its
 subagents (those on threads and those that are processes of their own, with
 what they run), its language and MCP servers — and then continues its
-session here, from what was saved, as `--continue` does. In order:
+session here, from what was saved, as `--continue` does. At a terminal,
+"here" is a [background session](#a-session-in-the-background) this
+terminal is then on (the new owner's line names that process, which has no
+terminal: `another atelier (pid 4188) took this session over`); with
+`--foreground` it is the terminal's own process. In order:
 
 1. The owner is **asked** to stop, save and exit, over its own socket. It
    interrupts its turn, saves the session and leaves as on a quit, with a
@@ -340,9 +447,12 @@ exits with **status 7**, having changed nothing. Say beforehand what to do:
 | `--cancel` | Leave it alone and exit (status 8) |
 
 The flags also answer the question beforehand at a terminal: `atelier
---attach` joins without asking. With no session running they change
-nothing: the run starts as it would without them (`--take-over` does not by
-itself resume a saved session; `--continue` does). `atelier serve` puts the
+--attach` joins without asking (a background session is joined without the
+flag), `atelier --take-over` replaces whatever session is running — a
+background one included — with a new one that continues it, and `atelier
+--cancel` leaves even a background session alone. With no session running
+they change nothing: the run starts as it would without them (`--take-over`
+does not by itself resume a saved session; `--continue` does). `atelier serve` puts the
 question to its client instead of exiting ([A session that is in
 use](protocol.md#a-session-that-is-in-use)); `atelier acp` refuses the
 editor's `session/new` with the same message unless it was started with
@@ -354,7 +464,9 @@ Those that work on the project's saved session:
 
 | Run | Owns the session |
 |-----|------------------|
-| `atelier` (the terminal interface, or the line REPL when input is not a terminal) | yes |
+| `atelier` at a terminal | the background process it starts, or joins — itself only with `--foreground`, or where [no background session can be had](#in-the-terminals-own-process---foreground) |
+| `atelier` when input or output is not a terminal (the line REPL) | yes |
+| A session [Manager](manager.md) opens (**n**, **h**) | the background process Manager starts: the same kind of session as a terminal's |
 | `atelier --print` with `--continue`, `--resume`, `--fork` or `--manager-requests` | yes, for as long as it runs |
 | `atelier serve`, and a connection of `serve --listen --continue` | yes |
 | `atelier acp` | yes, from each of the editor's `session/new`, in the directory it names — one in another directory than the first is run, and owned, by an `atelier acp` of its own ([acp](acp.md#sessions-and-directories)) |
@@ -393,12 +505,15 @@ whoever finds the directory claimed:
 
 `started` is when that process started as the system counts it, which tells
 it from a later process with the same pid; `kind` is `terminal`, `repl`,
-`print`, `serve` or `acp`. The pid is checked against `started` before
-anything is done to it. `atelier coordinator status` lists the sessions
+`print`, `serve`, `acp` or `managed`. `managed` is a [background
+session](#a-session-in-the-background), whoever started it — the name is
+from when only [Manager](manager.md) did — and has no `tty`. The pid is
+checked against `started` before anything is done to it. `atelier coordinator status` lists the sessions
 that are owned, after the instances.
 
 `socket` is where the owner answers: what it is doing (for the question),
-the request to yield, and — when the owner is the terminal interface — the
+the request to yield, and — when the owner is the terminal interface, the
+line REPL or a background session — the
 [session itself, shared](protocol.md#a-session-shared-with-its-terminal)
 with the front ends that attach to it. It is a Unix socket in the directory
 the coordinator's is in (`$ATELIER_COORDINATOR_DIR`, else
@@ -421,8 +536,8 @@ none, nothing is detected:
 
 | | What happens |
 |---|---|
-| `ATELIER_NO_COORDINATOR` is set | Nobody is asked. Every start proceeds as it did before sessions had owners — no question, no refusal, `--attach`, `--take-over` and `--cancel` change nothing — and two ateliers in one directory both write the saved session, the last to finish a turn winning. This is the one switch: there is no setting that keeps the detection and drops the rest |
-| No coordinator can be reached or started (its directory cannot be written, the socket path is too long, the one running is of a newer atelier than this one) | The run says so (`the coordinator cannot be reached (…): whether another atelier is running in this directory is not known. Starting.`) and starts. It keeps looking, and claims its session when a coordinator answers |
+| `ATELIER_NO_COORDINATOR` is set | Nobody is asked. Every start proceeds as it did before sessions had owners — no question, no refusal, `--attach`, `--take-over` and `--cancel` change nothing — and two ateliers in one directory both write the saved session, the last to finish a turn winning. No session runs in the background: each runs in the process it was started in, and ends with its terminal. This is the one switch: there is no setting that keeps the detection and drops the rest |
+| No coordinator can be reached or started (its directory cannot be written, the socket path is too long, the one running is of a newer atelier than this one) | The run says so (`the coordinator cannot be reached (…): whether another atelier is running in this directory is not known. Starting.`) and starts. It keeps looking, and claims its session when a coordinator answers. At a terminal the session runs in the terminal's own process, which says that too: a background session is found through the coordinator, so none is started without one |
 | The coordinator ends while sessions are owned (it was killed, stopped, or replaced by a newer one) | Nothing changes for the owners: each finds the next coordinator — starting it if nobody has — and claims its session again, within a fraction of a second. The new coordinator knows it follows another, and for its first second gives a session nobody has claimed again only to an owner coming back, so a newcomer arriving in that moment waits for it and is then told of the owner as usual |
 | Two owners of one directory meet at a coordinator — both started while none could be reached, or one slipped in during a restart the other was slow to notice | The first to claim has the session; a newcomer is told of that one. The other is **not stopped** and nothing is taken from it: it says, at its next prompt, `another atelier (pid …) has a session open in this directory too: … Both go on, and both write the saved session — quit one of them.`, and becomes the owner when the first one ends |
 | Ateliers with different `ATELIER_COORDINATOR_DIR`s (or different users, or one inside a container that does not share the directory) | Different coordinators, which know nothing of each other: each has its own owner for the directory |

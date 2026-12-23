@@ -37,6 +37,13 @@ On startup it connects any MCP servers configured in `atelier.toml` (see
 [MCP](mcp.md)), then either opens the inline TUI or, if not attached to a real
 terminal, falls back to a plain line-based REPL (see below).
 
+At a terminal the session runs in a **background process** of its own, and
+the terminal shows it. Ctrl-D or `/quit` leaves the terminal and the session
+keeps running; `atelier` in the same directory comes back to it; `/stop`
+ends it. One session runs per directory. `atelier --foreground` keeps the
+session in the terminal's own process instead, where quitting ends it. See
+[A session in the background](sessions.md#a-session-in-the-background).
+
 ## First conversation
 
 ```
@@ -146,7 +153,9 @@ agent loop:
   line plus a reverse-video status strip (model · project dir · git branch ·
   turn count · token usage). Everything else — assistant text, reasoning,
   tool activity — is printed once to the terminal scrollback and never
-  redrawn. Ctrl-C clears the current input; Ctrl-D on an empty line exits.
+  redrawn. Ctrl-C clears the current input; Ctrl-D on an empty line leaves
+  (the session [keeps running](sessions.md#a-session-in-the-background)
+  unless it was started with `--foreground`; `/stop` ends it).
   While the model is working the strip shows a spinner and elapsed time
   (`⠋ working 12s`) and the input line stays live: press Enter to **queue**
   a message (echoed as `(queued)`, counted in the strip) instead of sending
@@ -199,10 +208,13 @@ clears the in-memory history and deletes the saved file. Long conversations
 are compacted automatically — once the context grows past a threshold, old
 tool output is pruned and, if that isn't enough, older turns are summarized —
 so you don't need to manage this by hand (`/compact` does it on demand).
-One atelier at a time works on a project's session: start a second one in
-the same directory and it tells you who has it and asks whether to join it
-as a remote control — a second terminal on the same live session — take it
-over, or leave ([One session, one owner](sessions.md#one-session-one-owner)).
+One atelier at a time works on a project's session. At a terminal that is
+a background process, and a second `atelier` in the same directory is a
+second terminal on the same live session. When another kind of run has the
+session — a `--foreground` terminal, `serve`, an editor — the second one
+tells you who has it and asks whether to join it as a remote control, take
+it over, or leave ([One session, one
+owner](sessions.md#one-session-one-owner)).
 atelier writes nothing in the project directory, so there is nothing to
 git-ignore: see [where a project's state is
 kept](sessions.md#where-atelier-keeps-a-projects-state), and

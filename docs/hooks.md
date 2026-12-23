@@ -182,8 +182,12 @@ Notes on the details:
   does not fire for a turn you stopped (Ctrl-C), or one that ended in an
   error or at `--max-turns`. In atelier's own loop, model requests made
   after a continue count toward the same `--max-turns`.
-- **`session_end`** runs when atelier exits normally (`/quit`, Ctrl-D, the
-  end of a `--print` run), not if the process is killed.
+- **`session_end`** runs when the session ends normally (`/stop`; `/quit`
+  or Ctrl-D where the session runs in the terminal's own process; the end
+  of a `--print` run). It does not run when a terminal leaves a session
+  that [keeps running in the
+  background](sessions.md#a-session-in-the-background), nor if the process
+  is killed or could not stop in time.
 - A hook runs synchronously: the agent waits for it. Keep hooks fast, or
   start slow work in the background (`… &`) — atelier doesn't wait for
   background processes that outlive the hook.

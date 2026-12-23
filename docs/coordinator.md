@@ -8,7 +8,10 @@ among themselves.
 It is also what knows **which atelier owns the session of a project
 directory**, so that a second one started there is told instead of writing
 over the first (see [One session, one
-owner](sessions.md#one-session-one-owner)).
+owner](sessions.md#one-session-one-owner)). It is how a terminal finds the
+[background session](sessions.md#a-session-in-the-background) of its
+directory: without a coordinator a session runs in the terminal's own
+process.
 
 It also runs the **server of the [model on this machine](local.md)**, for
 the ateliers that use one (`atelier --local`): one server for all of them,
@@ -31,7 +34,9 @@ server is, so it can end at any time and be replaced:
   newer atelier connects to it. The next one runs the new version.
 - **Nobody is left**: it ends a minute after the last instance exits and
   the last session is given up — once it has stopped the model server,
-  which it does a minute after the last atelier using it is gone.
+  which it does a minute after the last atelier using it is gone. A session
+  in the background is an instance like any other, with no terminal on it
+  too: the coordinator stays for as long as one runs.
 
 The model server is not ended with the coordinator: it stays, with the
 models it has loaded, and the next coordinator finds it again
@@ -59,9 +64,11 @@ An instance is named after its project directory (`atelier`, and
 too, named after its parent and its agent (`atelier.explore`) and listed as
 `subagent of atelier`; it is there for as long as its task takes.
 
-One instance is one session. A second terminal attached to a session as its
+One instance is one session. A terminal attached to a session as its
 [remote control](sessions.md#remote-control) is not an instance — it is
-another way into the one there is — and an atelier that
+a way into the one there is, which for a
+[background session](sessions.md#a-session-in-the-background) is every
+terminal on it — and an atelier that
 [takes a session over](sessions.md#take-over) joins under the name the old
 owner had, once that one is gone with the locks it held.
 
@@ -224,9 +231,9 @@ atelier coordinator stop     # end it (instances will start another)
 
 | Variable | |
 |---|---|
-| `ATELIER_NO_COORDINATOR` | Any non-empty value other than `0`: this atelier runs alone — it neither joins nor starts a coordinator, has none of the `peer*` tools, and neither claims the session of its directory nor finds out that another atelier has it: it starts next to one [as if it were not there](sessions.md#without-the-coordinator) |
+| `ATELIER_NO_COORDINATOR` | Any non-empty value other than `0`: this atelier runs alone — it neither joins nor starts a coordinator, has none of the `peer*` tools, and neither claims the session of its directory nor finds out that another atelier has it: it starts next to one [as if it were not there](sessions.md#without-the-coordinator). Its session runs in the process it was started in, not in the background |
 | `ATELIER_COORDINATOR_WAKE` | `never`, `questions` or `always`: what [wakes](#waking-an-idle-instance) this instance when idle, overriding `[coordinator] wake`. Any other value means `never` |
-| `ATELIER_COORDINATOR_DIR` | Directory for the coordinator's socket, lock and log, and for the sockets of session owners. Default: `$XDG_RUNTIME_DIR/atelier`, else `~/.local/state/atelier`. Instances only meet — and a session only has one owner — among ateliers that use the same directory |
+| `ATELIER_COORDINATOR_DIR` | Directory for the coordinator's socket, lock and log, and for the sockets of session owners. Default: `$XDG_RUNTIME_DIR/atelier`, else `~/.local/state/atelier`. Instances only meet — and a session only has one owner, and a terminal only finds the background session of its directory — among ateliers that use the same directory. While a background session starts, what its process writes is kept here in a `host-*.log` file, which the terminal that started it shows and removes |
 
 The coordinator is available on Unix systems. Its log is
 `coordinator.log` in that directory.

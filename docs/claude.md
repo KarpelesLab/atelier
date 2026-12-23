@@ -195,8 +195,10 @@ Ctrl-C). So atelier never sends a plain interrupt:
 - When background work finishes, claude reports back in a turn of its own;
   atelier shows it as it arrives, even while idle at the prompt.
 - Anything that would end the `claude` process waits for, or asks about,
-  running background tasks: `/new` needs `/new force`; quitting (`/quit`,
-  Ctrl-D) has to be repeated; an `/mcp` change applies once they finish;
+  running background tasks: `/new` needs `/new force`; quitting a session
+  that runs in the terminal's own process (`/quit`, Ctrl-D with
+  `--foreground`) has to be repeated — leaving one that runs in the
+  background ends nothing, and `/stop` ends it without asking twice; an `/mcp` change applies once they finish;
   `--print` and piped input wait for them before exiting. The process is
   only relaunched after an error if it actually died.
 

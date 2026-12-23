@@ -110,3 +110,24 @@ request, so `debug prompt` is unavailable.
 
 Exit status: 0, or 1 when the request could not be built (a blocking hook,
 a CLI backend), 2 for a usage error.
+
+## A session that is still running
+
+At a terminal, atelier runs a directory's session in a
+[background process](sessions.md#a-session-in-the-background), and leaving
+the terminal does not end it. That is the design, and these are the
+questions it raises.
+
+| | |
+|---|---|
+| Which sessions are running? | `atelier manager list` from any directory (kind `managed` is a background session), or `atelier coordinator status` |
+| How do I end one? | `atelier` in its directory, then `/stop`. From [Manager](manager.md), **x** closes one that is idle with no terminal on it |
+| It does not answer | `atelier` in its directory waits up to 30 seconds for a background session that takes no terminal — one that is still starting, or stopping — and then asks. **Take over** (or `atelier --take-over`) stops it, by signal if it must, with what it left running, and continues the conversation in a new session |
+| I quit and my jobs are still running | `/quit` and Ctrl-D leave; the session and what it runs go on. `/stop` ends them |
+| It ignores a flag or a variable I set | A session has the flags and the environment of the terminal that started it. A terminal that joins it says so when it was given `--mode`, `--claude`, `--codex` or `--local` (`applies to a session that starts, not to this one`). Change it from inside (`/mode`, `/model`), or `/stop` it and start again |
+| It is an older version than the one installed | A running session goes on as the version it was started as. `/stop`, then `atelier --continue` |
+| A message printed at startup is gone | What a session says as it starts is printed at the terminal that started it, above the interface; a later terminal is shown the conversation, not the start. The exception is a session Manager started, whose start is shown to the first terminal that opens it |
+| It will not start | The terminal prints the reason the session's own process gave, and nothing is left running. `atelier --foreground` runs the same session in the terminal's process, with everything it prints in front of you |
+| I want the session to end with the terminal | `atelier --foreground`, or `ATELIER_FOREGROUND=1` in your shell's profile |
+| `no background session can be started here (…)` | The [coordinator](coordinator.md) could not be reached or started, for the reason in brackets. The session runs in the terminal's own process and ends with it. `atelier doctor` has a `coordinator` line |
+| A `host-….log` file in the coordinator's directory | What a session's process wrote while it started, kept until the terminal that started it has shown it. One whose terminal was killed in that moment stays until the next session starts on the machine, and can be deleted |

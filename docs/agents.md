@@ -253,8 +253,13 @@ stopping agent-1 (explore) — it ends at its next step and reports where it got
   the last thing it said instead of a report.
 - **Ctrl-C** stops the turn in the foreground and never a background agent
   (the same rule as for [claude's background work](claude.md#stopping-a-turn-and-background-agents)).
-- **Quitting** stops them. With agents running, the first `/quit` (or
-  Ctrl-D) only warns; the second goes ahead. atelier then waits a few
+- **Ending the session** stops them. Leaving a session that runs
+  [in the background](sessions.md#a-session-in-the-background) (`/quit`,
+  Ctrl-D) does not: they go on with it, and `/stop` ends it and them at
+  once, an agent's running command included. Where the session runs in
+  the terminal's own process (`--foreground`), quitting is ending: with
+  agents running, the first `/quit` (or Ctrl-D) only warns; the second
+  goes ahead. atelier then waits a few
   seconds for them to wind down; an agent deep in a long command is left
   behind, and that command is not killed. A [headless](headless.md) run
   ends when its last prompt is answered, and stops what is still running
