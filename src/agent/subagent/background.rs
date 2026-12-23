@@ -53,6 +53,7 @@ use super::rules::{Own, Place};
 use crate::agent::approvals::Detached;
 use crate::agent::jobs::{Audience, Notice};
 use crate::permissions::reviewer::Record;
+use crate::permissions::screen::Screen;
 use crate::permissions::{self, Mode, Policy, Shown};
 use crate::settings::Permissions;
 use crate::tools::ToolRegistry;
@@ -558,12 +559,15 @@ pub(super) struct Rules {
 impl Rules {
     /// Whether the agent may make this call. `Err` is the tool result for a
     /// refused one. `show` gets the reviewer's verdict, if it gave one.
+    ///
+    /// A yes comes with what the call is to leave out, when it is a search
+    /// the rules name paths below (see `rules`).
     pub(super) fn decide(
         &self,
         tool: &str,
         arguments: &str,
         show: &mut dyn FnMut(Shown),
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Screen>>, String> {
         let policy = Policy::load(&self.permissions);
         self.decide_under(&policy, tool, arguments, show)
     }
@@ -575,7 +579,7 @@ impl Rules {
         tool: &str,
         arguments: &str,
         show: &mut dyn FnMut(Shown),
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Screen>>, String> {
         let call = self.place.call(tool, arguments);
         if let Some(refusal) = (self.own.as_ref()).and_then(|own| own.refusal(&call)) {
             return Err(refusal);
@@ -596,9 +600,13 @@ impl Rules {
         // Held for the review: this agent's calls are decided one at a time.
         let mut reviewer = self.reviewer.lock().unwrap_or_else(|e| e.into_inner());
         reviewer.host(|host| {
-            let host = Some(host);
-            permissions::approve_unattended(policy, root, mode, &req, NOBODY_TO_ASK, host, show)
-        })
+            let (host, nobody) = (Some(host), NOBODY_TO_ASK);
+            // The agent runs the call under the screen of these rules.
+            let runs = permissions::Runs::Here;
+            permissions::approve_unattended_as(policy, root, mode, &req, nobody, host, show, runs)
+        })?;
+        let own = (self.own.as_ref()).and_then(|own| own.screen(&call, mode));
+        Ok(Screen::and(own, call.screen(policy, mode)).map(Arc::new))
     }
 }
 

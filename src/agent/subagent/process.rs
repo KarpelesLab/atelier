@@ -34,7 +34,7 @@
 //! | `take`    | is up, and asks for its task             | the task ([`Process::told`]) |
 //! | `say`     | has a line of progress                   | —                          |
 //! | `change`  | wrote a file (foreground only)           | —                          |
-//! | `approve` | wants to make a tool call                | `{refusal}`: none, or the tool result of the refused call |
+//! | `approve` | wants to make a tool call                | `{refusal}`: none, or the tool result of the refused call; with none, `{screen}`: what a search is to leave out ([`Screen::wire`]), or none |
 //! | `report`  | is done: status, steps, report, tokens   | —                          |
 //!
 //! The child asks and the parent answers, never the other way round, so no
@@ -90,8 +90,15 @@ use crate::agents::{Agent, Isolation, Source, TASK_TOOL};
 use crate::context;
 use crate::coord::client::{Incoming, Responder};
 use crate::coord::{self, ask};
+use crate::permissions::screen::Screen;
 use crate::permissions::{DENIED, Mode};
 use crate::tools::change::{FileChange, Side};
+
+/// The tool result of a search the parent let through with paths to leave
+/// out that this process could not make out.
+const UNSCREENED: &str = "error: not run. The agent that started you said what this search \
+                          must leave out in a form that could not be read here, and it does \
+                          not run without. Say so in your report.";
 
 /// The subcommand atelier runs itself with to be a subagent (see [`main`]).
 pub const HELPER: &str = "subagent";
@@ -264,7 +271,7 @@ impl Process {
         let mut exited = None;
         // The last `approve` answered: one asked again (its answer was lost
         // with a coordinator) is not put to the user twice.
-        let mut decided: Option<(u64, Option<String>)> = None;
+        let mut decided: Option<(u64, Value)> = None;
         loop {
             // Once the process is gone, only what it had already said.
             let next = match exited {
@@ -293,16 +300,24 @@ impl Process {
                     }
                     "approve" => {
                         let n = params["n"].as_u64().unwrap_or(0);
-                        let refusal = match &decided {
-                            Some((last, refusal)) if *last == n => refusal.clone(),
+                        let answer = match &decided {
+                            Some((last, answer)) if *last == n => answer.clone(),
                             _ => {
                                 let tool = params["tool"].as_str().unwrap_or_default();
                                 let arguments = params["arguments"].as_str().unwrap_or_default();
-                                self.approve(job, tool, arguments).err()
+                                // A yes says what the call leaves out: the
+                                // process runs it, and has only this to go by.
+                                match self.approve(job, tool, arguments) {
+                                    Ok(screen) => json!({
+                                        "refusal": null,
+                                        "screen": screen.map(|screen| screen.wire()),
+                                    }),
+                                    Err(refusal) => json!({ "refusal": refusal }),
+                                }
                             }
                         };
-                        decided = Some((n, refusal.clone()));
-                        let _ = reply.answer(Ok(json!({ "refusal": refusal })));
+                        decided = Some((n, answer.clone()));
+                        let _ = reply.answer(Ok(answer));
                     }
                     "report" => {
                         let outcome = outcome_from(&params);
@@ -380,11 +395,19 @@ impl Process {
     /// Whether the child may make a call: put to the parent the way a call
     /// of a child on a thread is — once it is known to be a call of a tool
     /// this agent was given, which the process is not taken at its word for.
-    fn approve(&self, job: &Job, tool: &str, arguments: &str) -> Result<(), String> {
+    ///
+    /// A yes comes with what the call is to leave out, for the process to
+    /// run it under.
+    fn approve(
+        &self,
+        job: &Job,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<Option<Arc<Screen>>, String> {
         if job.session.tools.get(tool).is_none() {
             return Err(format!("error: unknown tool '{tool}'"));
         }
-        job.link.approve(tool, arguments)
+        job.link.decide(tool, arguments)
     }
 
     /// The task as the process is told it when it comes for it: the prompt,
@@ -579,24 +602,30 @@ impl Remote {
             .call(&self.parent, METHOD, params, Duration::from_secs(5));
     }
 
-    /// Whether the parent lets this child make a call. A parent that cannot
-    /// be reached lets nothing through, and `stop` is set: there is nobody
-    /// left to work for.
+    /// Whether the parent lets this child make a call — and with its yes,
+    /// what the call is to leave out. A parent that cannot be reached lets
+    /// nothing through, and `stop` is set: there is nobody left to work
+    /// for.
     pub(super) fn approve(
         &self,
         tool: &str,
         arguments: &str,
         stop: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Screen>>, String> {
         let n = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
         let params = json!({ "n": n, "tool": tool, "arguments": arguments });
         let asked = Instant::now();
         match self.call("approve", params, ask::MAX_TIMEOUT) {
-            Ok(v) => match v["refusal"].as_str() {
-                Some(refusal) => Err(refusal.to_string()),
-                None if v.get("refusal").is_some() => Ok(()),
+            Ok(v) => match (v["refusal"].as_str(), v.get("screen")) {
+                (Some(refusal), _) => Err(refusal.to_string()),
                 // Not an answer this side understands: not a yes.
-                None => Err(DENIED.to_string()),
+                (None, _) if v.get("refusal").is_none() => Err(DENIED.to_string()),
+                (None, None | Some(Value::Null)) => Ok(None),
+                // A screen that cannot be put up is a call that cannot run.
+                (None, Some(wire)) => match Screen::from_wire(wire) {
+                    Some(screen) => Ok(Some(Arc::new(screen))),
+                    None => Err(UNSCREENED.to_string()),
+                },
             },
             Err(_) if asked.elapsed() >= ask::MAX_TIMEOUT => Err(format!(
                 "error: not run. Nobody decided this call within {} minutes.",
@@ -672,10 +701,7 @@ pub fn main(args: &[String]) -> Result<u8> {
     remote
         .coord
         .set_wake_depth(told["wake_depth"].as_u64().unwrap_or(0) as u32);
-    let link = Link {
-        stop,
-        to: Parent::Remote(Arc::new(remote)),
-    };
+    let link = Link::new(stop, Parent::Remote(Arc::new(remote)));
     let label = told["label"].as_str().unwrap_or(name.as_str()).to_string();
     match job(session, &told, link.clone()) {
         Ok(job) => job.run(),

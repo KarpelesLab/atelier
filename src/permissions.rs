@@ -1434,11 +1434,11 @@ pub enum Runs {
     /// rules, and for `grep` the deny and ask rules of `read` (see
     /// [`screen`]). Only a rule that matches the start itself refuses.
     Here,
-    /// A subagent, whose calls this session decides and does not run. The
-    /// decision cannot hand the screen over, so a deny rule of the tool
-    /// that names something below the start refuses the call. (The child
-    /// runs atelier's tools with a copy of the session's rules: its `grep`
-    /// leaves out what their `read` rules name, as [`Here`](Runs::Here).)
+    /// A runner of atelier's tools that is handed no screen: a deny rule
+    /// of the tool that names something below the start refuses the call.
+    /// (A subagent's call is not this any more: its parent decides it as
+    /// [`Here`](Runs::Here) and hands it the screen — see
+    /// `agent::subagent`.)
     Child,
     /// Something that leaves nothing out: a CLI backend's own tool, which
     /// only asks whether it may run. A deny rule that names something
@@ -1718,6 +1718,11 @@ fn loaded(settings: &Settings, trust: &Trust, ui: &mut dyn Ui) -> Policy {
 /// ([`Runs::Child`]). Whoever's rules the policy holds — a subagent's, over
 /// the session's — what the project's `[plan] reads` vouches for is the
 /// session's to know, and is added here.
+///
+/// A subagent's call is decided as one that runs under a screen
+/// ([`approve_with_as`]), which leaves this to the tests of a call judged
+/// whole.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn approve_with(
     policy: &Policy,
@@ -1729,8 +1734,7 @@ pub(crate) fn approve_with(
     host: Option<&mut reviewer::Host>,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
-    let policy = &policy.vouching(&trust.plan_reads(&settings.plan.reads));
-    approve_under(
+    approve_with_as(
         policy,
         settings,
         root,
@@ -1741,6 +1745,25 @@ pub(crate) fn approve_with(
         ui,
         Runs::Child,
     )
+}
+
+/// [`approve_with`], given who `runs` the call: [`Runs::Here`] for a
+/// subagent's, which its parent decides and hands the screen of the same
+/// policy to (see `agent::subagent`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approve_with_as(
+    policy: &Policy,
+    settings: &mut Settings,
+    root: &Path,
+    mode: Mode,
+    req: Request,
+    trust: &Trust,
+    host: Option<&mut reviewer::Host>,
+    ui: &mut dyn Ui,
+    runs: Runs,
+) -> Result<(), String> {
+    let policy = &policy.vouching(&trust.plan_reads(&settings.plan.reads));
+    approve_under(policy, settings, root, mode, req, trust, host, ui, runs)
 }
 
 /// [`approve_with`], given who `runs` the call.
@@ -1940,8 +1963,24 @@ pub fn approve_unattended(
     host: Option<&mut reviewer::Host>,
     show: &mut dyn FnMut(Shown),
 ) -> Result<(), String> {
+    approve_unattended_as(policy, root, mode, req, nobody, host, show, Runs::Child)
+}
+
+/// [`approve_unattended`], given who `runs` the call: [`Runs::Here`] for
+/// one that then runs under the screen of the same policy.
+#[allow(clippy::too_many_arguments)]
+pub fn approve_unattended_as(
+    policy: &Policy,
+    root: &Path,
+    mode: Mode,
+    req: &Request,
+    nobody: &str,
+    host: Option<&mut reviewer::Host>,
+    show: &mut dyn FnMut(Shown),
+    runs: Runs,
+) -> Result<(), String> {
     let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
-    let (ruling, verdict) = judge(policy, mode, req, &args, root);
+    let (ruling, verdict) = judge_as(policy, mode, req, &args, root, runs);
     match ruling {
         Ruling::Run => Ok(()),
         Ruling::Denied => Err(deny_refusal(&verdict, root)),

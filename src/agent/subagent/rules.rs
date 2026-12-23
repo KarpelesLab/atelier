@@ -71,15 +71,28 @@
 //!
 //! The tool's own default — `read` asks outside the root, `bash` when it
 //! is not confined — is that of the directory the child works in.
+//!
+//! # A search
+//!
+//! `grep`, `glob`, `ls` and `tree` come to paths below the one they start
+//! from, and a rule that names some of those does not refuse the call: it
+//! runs without them ([`crate::permissions::screen`]). The child runs the
+//! call and its parent decides it, so the parent makes the screen — of the
+//! very rules it decided by, the agent's own included and named as its
+//! file's, under every reading of the call — and hands it over with its
+//! yes ([`Call::screen`], [`Own::screen`]). The child's search then leaves
+//! out what the session's own would, and says so the same way.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::agent::{Approval, ToolRunner, Ui};
 use crate::agents::{Agent, Source};
-use crate::permissions::{self, Decision, Policy};
+use crate::permissions::screen::Screen;
+use crate::permissions::{self, Decision, Mode, Policy, Runs};
 use crate::settings::Permissions;
 use crate::tools;
 use crate::trust::Trust;
@@ -172,8 +185,11 @@ impl<'a> Call<'a> {
             Decision::Allow => 1,
             Decision::Default => 0,
         };
+        // The child runs the call under the screen of these rules (see
+        // `screen`), so one that names something below a search's start
+        // does not refuse it.
         let decide = |reading: &Reading| {
-            let verdict = policy.decide(self.tool, &reading.args, reading.root);
+            let verdict = policy.decide_as(self.tool, &reading.args, reading.root, Runs::Here);
             rank(verdict.decision)
         };
         let (made, there) = (decide(&self.made), decide(project));
@@ -186,6 +202,26 @@ impl<'a> Call<'a> {
         let propose = |reading: &Reading| policy.propose(self.tool, &reading.args, reading.root);
         let saves = made == rank(Decision::Default) && propose(&self.made) != propose(project);
         (&self.made, saves.then_some(project))
+    }
+}
+
+impl Call<'_> {
+    /// What the rules of `policy` keep out of this call when the child
+    /// runs it in `mode` (see the module docs): what they name below its
+    /// start, as the call was made and — for a child in a worktree — as it
+    /// reads in the project, where a path of the worktree is the same path
+    /// of the project. `None` for a call that is no search, and where no
+    /// rule names a path.
+    pub(super) fn screen(&self, policy: &Policy, mode: Mode) -> Option<Screen> {
+        let made = policy.screen(self.tool, &self.made.args, self.made.root, mode);
+        let there = self.project.as_ref().and_then(|project| {
+            let screen = policy.screen(self.tool, &project.args, project.root, mode)?;
+            Some(screen.moved(self.made.root, project.root))
+        });
+        // The project's reading first: what both name is then said to be
+        // left out by the rule of the project's file, where it is written,
+        // and not of the copy in the worktree.
+        Screen::and(there, made)
     }
 }
 
@@ -276,6 +312,9 @@ pub(super) struct Own {
     rules: Permissions,
     /// The deny rules alone, ready to judge a call.
     deny: Policy,
+    /// The deny and ask rules: what a search of the agent's leaves out for
+    /// them is said to be left out by its file's rules.
+    narrows: Policy,
     /// Why some of the file's allow rules are not in force, if so.
     withheld: Option<String>,
 }
@@ -323,6 +362,10 @@ impl Own {
         };
         // `~/` in a path pattern is the user's home, as in the session's.
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        let narrows = Permissions {
+            ask: agent.rules.ask.clone(),
+            ..deny.clone()
+        };
         Some(Own {
             agent: agent.name.clone(),
             file,
@@ -332,6 +375,7 @@ impl Own {
                 deny: agent.rules.deny.clone(),
                 reviewer: None,
             },
+            narrows: Policy::new(&narrows, &Permissions::default(), home.clone()),
             deny: Policy::new(&deny, &Permissions::default(), home),
             withheld,
         })
@@ -343,7 +387,9 @@ impl Own {
     pub(super) fn refusal(&self, call: &Call) -> Option<String> {
         let verdict = call
             .readings()
-            .map(|reading| self.deny.decide(call.tool, &reading.args, reading.root))
+            .map(|reading| {
+                (self.deny).decide_as(call.tool, &reading.args, reading.root, Runs::Here)
+            })
             .find(|verdict| verdict.decision == Decision::Deny)?;
         let rule = verdict.by.map(|by| by.rule).unwrap_or_default();
         Some(format!(
@@ -364,6 +410,13 @@ impl Own {
         all
     }
 
+    /// What the agent's own rules keep out of `call`, a search of its, in
+    /// `mode` — named as the rules of its file ([`Call::screen`]).
+    pub(super) fn screen(&self, call: &Call, mode: Mode) -> Option<Screen> {
+        let screen = call.screen(&self.narrows, mode)?;
+        Some(screen.from_source(&format!("the agent {}, {}", self.agent, self.file)))
+    }
+
     /// What to say when some of the file's allow rules do not count.
     pub(super) fn withheld(&self) -> Option<&str> {
         self.withheld.as_deref()
@@ -376,6 +429,9 @@ impl ToolRunner<'_> {
     /// its own rules, with the child's `own` added (see the module docs),
     /// asking its user where they say so. `worktree` is where the child
     /// works, when that is not this session's directory.
+    ///
+    /// The yes comes with what the child's call is to leave out, when it
+    /// is a search the rules name paths below (see the module docs).
     pub(super) fn approve_for(
         &mut self,
         own: Option<&Own>,
@@ -383,9 +439,13 @@ impl ToolRunner<'_> {
         name: &str,
         arguments: &str,
         ui: &mut dyn Ui,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Screen>>, String> {
         if own.is_none() && worktree.is_none() {
-            return self.approve(name, arguments, ui);
+            // The session's rules, and the screen it would run the call
+            // under itself.
+            self.approve_as(name, arguments, false, Runs::Here, ui)?;
+            let args = serde_json::from_str(arguments).unwrap_or(Value::Null);
+            return Ok(self.screen(name, &args));
         }
         let session = self.trust.permissions(&self.settings.permissions);
         let policy = Policy::load(&match own {
@@ -406,7 +466,7 @@ impl ToolRunner<'_> {
         name: &str,
         arguments: &str,
         ui: &mut dyn Ui,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Screen>>, String> {
         let call = place.call(name, arguments);
         if let Some(refusal) = own.and_then(|own| own.refusal(&call)) {
             return Err(refusal);
@@ -441,7 +501,7 @@ impl ToolRunner<'_> {
         let approved = match &mut self.reach {
             Some(reach) => reach.host(|host| {
                 let host = Some(host);
-                permissions::approve_with(
+                permissions::approve_with_as(
                     policy,
                     settings,
                     root,
@@ -450,9 +510,10 @@ impl ToolRunner<'_> {
                     trust,
                     host,
                     &mut prompt,
+                    Runs::Here,
                 )
             }),
-            None => permissions::approve_with(
+            None => permissions::approve_with_as(
                 policy,
                 settings,
                 root,
@@ -461,6 +522,7 @@ impl ToolRunner<'_> {
                 trust,
                 None,
                 &mut prompt,
+                Runs::Here,
             ),
         };
         // The user said "always" to a call whose rule belongs to the
@@ -481,11 +543,23 @@ impl ToolRunner<'_> {
                 always: Always::Said,
             };
             let root = project.root;
-            let _ = permissions::approve_with(
-                policy, settings, root, mode, req, trust, None, &mut said,
+            let _ = permissions::approve_with_as(
+                policy,
+                settings,
+                root,
+                mode,
+                req,
+                trust,
+                None,
+                &mut said,
+                Runs::Here,
             );
         }
-        approved
+        approved?;
+        // The agent's own rules first: what both name is left out in the
+        // name of its file.
+        let own = own.and_then(|own| own.screen(&call, mode));
+        Ok(Screen::and(own, call.screen(policy, mode)).map(Arc::new))
     }
 }
 
@@ -723,8 +797,8 @@ mod tests {
         // What an "always" saved is the session's from then on.
         ui.saved = parent.settings.permissions.allow.clone();
         match (verdict, ui.asked.len() == before) {
-            (Ok(()), true) => Came::Ran,
-            (Ok(()), false) => Came::Asked,
+            (Ok(_), true) => Came::Ran,
+            (Ok(_), false) => Came::Asked,
             (Err(refusal), _) => Came::Refused(refusal),
         }
     }

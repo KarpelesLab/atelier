@@ -217,6 +217,13 @@ A call the agent's own `deny` refuses is told so in the agent's name:
 error: refused by the permission rule `bash(git push *)` of the agent test-fixer (.atelier/agents/test-fixer.md). This agent is not given that: do not retry it in another form — take an approach the rule does not cover, or say in your report what you needed.
 ```
 
+A search is not refused for what a deny rule names below the directory it
+starts from: `grep`, `glob`, `ls` and `tree` [run without those
+paths](permissions.md#directory-tools), for an agent as for the session,
+and the result says how many were left out and by which rule — the
+session's, or the agent's own, named with its file
+(`` `grep(private/**)` (the agent test-fixer, .atelier/agents/test-fixer.md) ``).
+
 For an agent [isolated in a worktree](#worktree-isolation), a path pattern
 in a rule — one of the agent's own or one of the session's
 (`write(.github/**)`) — names that file in its worktree and in the project
@@ -538,6 +545,9 @@ process of its own](#as-a-process). The [usual order](permissions.md#rules)
 holds across the two readings: a `deny` under either refuses the call, else
 an `ask` under either asks, else an `allow` under either runs it.
 
+- **A search leaves out what a rule names under either reading**: under
+  `deny = ["grep(/home/me/proj/secrets/**)"]` a `grep` of the worktree runs
+  without the worktree's `secrets/`.
 - **The tool's own default is the worktree's.** The file tools are confined
   to the worktree, and `read` asks before it reads outside of it — the
   project's own copy of a file included, unless an allow rule covers that

@@ -3283,10 +3283,12 @@ impl ToolRunner<'_> {
     /// tools ask: `bash`, MCP tools) — say so. `Err` is the tool result for a
     /// refused call. See [`crate::permissions`].
     ///
-    /// This is the decision for a call that a child of this session runs,
-    /// and so it is judged whole ([`Runs::Child`]): a search is refused for
-    /// what a deny rule names below its start. A call this runner goes on
-    /// to run itself is [`approve_hooked`](Self::approve_hooked)'s.
+    /// This is the decision for a call judged whole ([`Runs::Child`]): a
+    /// search is refused for what a deny rule names below its start. A
+    /// call this runner goes on to run itself is
+    /// [`approve_hooked`](Self::approve_hooked)'s, and one a child of this
+    /// session runs under the screen it is handed is `approve_for`'s (see
+    /// `subagent::rules`).
     fn approve(&mut self, name: &str, arguments: &str, ui: &mut dyn Ui) -> Result<(), String> {
         self.approve_as(name, arguments, false, Runs::Child, ui)
     }
@@ -3336,10 +3338,14 @@ impl ToolRunner<'_> {
     /// What the permission rules keep out of a call of `name` this runner
     /// is about to run: for a directory tool, the paths below its start
     /// that they name (see [`crate::permissions::screen`]). From the rules
-    /// this session holds — in a subagent, its copy of its parent's.
+    /// this session holds — and in a subagent, whose calls its parent
+    /// decides, what the parent said with its yes (see [`subagent`]).
     fn screen(&self, name: &str, args: &Value) -> Option<Arc<Screen>> {
         if !crate::permissions::screen::applies(name) {
             return None;
+        }
+        if let Some(parent) = self.parent {
+            return parent.screen(name, args);
         }
         let rules = self.trust.permissions(&self.settings.permissions);
         let policy = crate::permissions::Policy::load(&rules);
@@ -4919,8 +4925,7 @@ mod tests {
 
     /// A search the session runs is not refused for what a deny rule names
     /// below its start: it runs without those paths. One it decides for
-    /// somebody else to run is judged whole, as it cannot hand the screen
-    /// over.
+    /// somebody it hands no screen to is judged whole.
     #[test]
     fn a_search_runs_without_what_the_rules_name() {
         let (mut session, root) = scratch_session("screened");
@@ -4948,8 +4953,9 @@ mod tests {
         let at = r#"{"pattern": "needle", "path": "certs/key.pem"}"#;
         let refused = session.runner().approve_hooked("grep", at, false, &mut ui);
         assert!(refused.unwrap_err().contains("`grep(*.pem)`"));
-        // Decided for a call that runs elsewhere — a child's — the search
-        // is refused for what it would come to.
+        // Decided for a call that runs elsewhere with no screen, the
+        // search is refused for what it would come to. (A child's is
+        // handed one: see `subagent::rules`.)
         let refused = session.runner().approve("grep", search, &mut ui);
         let refused = refused.unwrap_err();
         assert!(

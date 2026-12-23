@@ -105,9 +105,9 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -116,6 +116,7 @@ use super::{Approval, Session, Ui, approvals, jobs};
 use crate::agents::{self, Agent, Isolation, TASK_TOOL};
 use crate::context;
 use crate::hooks::{self, Hooks};
+use crate::permissions::screen::Screen;
 use crate::permissions::{DENIED, reviewer};
 use crate::provider::ToolCall;
 use crate::tools::change::FileChange;
@@ -156,6 +157,28 @@ pub(super) struct Link {
     /// or — in the background — this agent.
     stop: Arc<AtomicBool>,
     to: Parent,
+    /// What the calls the parent let through are to leave out, each until
+    /// the child runs it (see [`Link::screen`]).
+    screens: Screens,
+}
+
+/// The screens of a child's approved searches that it has not run yet: the
+/// tool, its arguments as JSON, and what the parent said the call leaves
+/// out.
+type Screens = Arc<Mutex<Vec<(String, String, Arc<Screen>)>>>;
+
+/// How many screens a link keeps for calls that were approved and then
+/// never run. A call is run as soon as it is approved, so more than a
+/// batch's worth of them is not waited for.
+const MAX_SCREENS: usize = 64;
+
+/// The arguments of a call as a key: the same for the text the model sent
+/// and for what it parses to.
+fn call_key(arguments: &str) -> String {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(args) => args.to_string(),
+        Err(_) => Value::Null.to_string(),
+    }
 }
 
 /// Who is at the other end of a [`Link`].
@@ -178,11 +201,54 @@ enum Parent {
 }
 
 impl Link {
+    /// The line of a child that stops when `stop` is set, to whoever is at
+    /// the other end.
+    fn new(stop: Arc<AtomicBool>, to: Parent) -> Self {
+        Self {
+            stop,
+            to,
+            screens: Screens::default(),
+        }
+    }
+
     /// Whether this child may make a call. In the foreground the parent
     /// decides — by its rules, asking its user; in the background the rules
     /// decide alone (see `background`). `Err` is the tool result for a
     /// refused call.
+    ///
+    /// A search is not refused for the paths below its start that a rule
+    /// names: the parent's yes says what it is to leave out, which is kept
+    /// here until the child runs the call ([`screen`](Self::screen)).
     pub(super) fn approve(&self, tool: &str, arguments: &str) -> Result<(), String> {
+        let screen = self.decide(tool, arguments)?;
+        let key = call_key(arguments);
+        let mut screens = self.screens.lock().unwrap_or_else(|e| e.into_inner());
+        // The answer for this call is this one, whatever was said before.
+        screens.retain(|(of, args, _)| !(of == tool && *args == key));
+        if let Some(screen) = screen {
+            if screens.len() >= MAX_SCREENS {
+                screens.remove(0);
+            }
+            screens.push((tool.to_string(), key, screen));
+        }
+        Ok(())
+    }
+
+    /// What the call of `tool` with `args` that the parent just let
+    /// through is to leave out: the paths its rules keep from a search
+    /// (see `rules`). The parent's rules, as it read them when it decided
+    /// — never the copy this child holds.
+    pub(super) fn screen(&self, tool: &str, args: &Value) -> Option<Arc<Screen>> {
+        let key = args.to_string();
+        let mut screens = self.screens.lock().unwrap_or_else(|e| e.into_inner());
+        let at = (screens.iter()).position(|(of, args, _)| of == tool && *args == key)?;
+        Some(screens.remove(at).2)
+    }
+
+    /// The parent's decision about a call, and with a yes what the call is
+    /// to leave out — for whoever runs it: this child, or, where this is
+    /// the parent's end of a child in a process of its own, that process.
+    fn decide(&self, tool: &str, arguments: &str) -> Result<Option<Arc<Screen>>, String> {
         let (index, events) = match &self.to {
             Parent::Waiting { index, events } => (*index, events),
             Parent::Detached { rules, seat } => {
@@ -282,7 +348,7 @@ enum Event {
         index: usize,
         tool: String,
         arguments: String,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<Option<Arc<Screen>>, String>>,
     },
     /// The child is finished. Always the last event it sends.
     Done { index: usize, outcome: Outcome },
@@ -687,13 +753,11 @@ impl Session {
                             continue;
                         }
                     };
-                    let link = Link {
-                        stop: Arc::clone(&stop),
-                        to: Parent::Waiting {
-                            index,
-                            events: events.clone(),
-                        },
+                    let to = Parent::Waiting {
+                        index,
+                        events: events.clone(),
                     };
+                    let link = Link::new(Arc::clone(&stop), to);
                     let root = worktree.as_ref().map(Worktree::root);
                     let session = self.child(&task.agent, link.clone(), root);
                     let process = task.process.then(|| self.process(false));
@@ -885,13 +949,11 @@ impl Session {
                 },
             }),
         };
-        let link = Link {
-            stop: seat.stop_flag(),
-            to: Parent::Detached {
-                seat: Arc::clone(&seat),
-                rules: Arc::new(rules),
-            },
+        let to = Parent::Detached {
+            seat: Arc::clone(&seat),
+            rules: Arc::new(rules),
         };
+        let link = Link::new(seat.stop_flag(), to);
         let job = Job {
             label: format!("{name} {id}"),
             session: self.child(&task.agent, link.clone(), root),
@@ -1627,10 +1689,10 @@ mod tests {
     /// A link to nobody: what a child built for a test is given.
     fn loose_link() -> Link {
         let (events, _) = mpsc::channel();
-        Link {
-            stop: Arc::new(AtomicBool::new(false)),
-            to: Parent::Waiting { index: 0, events },
-        }
+        Link::new(
+            Arc::new(AtomicBool::new(false)),
+            Parent::Waiting { index: 0, events },
+        )
     }
 
     /// What a job takes along for a `subagent_stop` hook of the project at
@@ -1690,10 +1752,8 @@ mod tests {
         let (root, _cleared) = cleared("panic-foreground");
         let parent = session(&root);
         let (events, inbox) = mpsc::channel();
-        let link = Link {
-            stop: Arc::new(AtomicBool::new(false)),
-            to: Parent::Waiting { index: 0, events },
-        };
+        let to = Parent::Waiting { index: 0, events };
+        let link = Link::new(Arc::new(AtomicBool::new(false)), to);
         let job = doomed(&parent, &root, "doomed", link);
         let thread = std::thread::spawn(move || {
             job.run_as(|_| panic!("index out of range (expected in this test)"))
@@ -1763,13 +1823,9 @@ mod tests {
                     context: Default::default(),
                 }),
             };
-            let link = Link {
-                stop: seat.stop_flag(),
-                to: Parent::Detached {
-                    seat,
-                    rules: Arc::new(rules),
-                },
-            };
+            let stop = seat.stop_flag();
+            let rules = Arc::new(rules);
+            let link = Link::new(stop, Parent::Detached { seat, rules });
             let job = doomed(&parent, &root, "doomed agent-1", link);
             let thread = std::thread::spawn(move || {
                 job.run_as(|_| match worded {

@@ -8693,3 +8693,226 @@ fn an_agent_whose_effort_names_no_variant_is_reported_and_not_offered() {
     assert!(description.contains("\n- mine: Thinks."), "{description}");
     assert!(!description.contains("typo"), "{description}");
 }
+
+/// What opens the system prompt of the test's own agent, `searcher`.
+const SEARCHER_MARKER: &str = "SEARCHER-PROMPT";
+
+/// Subagents and the directory tools — a subagent's search runs without
+/// the paths a deny rule names, as the session's own does, and says so:
+/// it is not refused whole. The screen is the parent's, made of the rules
+/// it decides the agent's calls by — the session's, the `read` rules that
+/// hold for `grep`, and the agent file's own, named as its file's — and it
+/// holds where the agent works: in a worktree, also for a rule that names
+/// the project in full. For every kind of subagent: on the parent's
+/// thread, in the background, and in a process of its own.
+#[cfg(unix)]
+#[test]
+fn a_subagents_search_leaves_out_what_the_rules_name_wherever_it_runs() {
+    for kind in ["foreground", "background", "process"] {
+        let base = Scratch(unique_dir(&format!("screened-agent-{kind}")));
+        let joined = Joined {
+            dir: base.0.join("proj"),
+            coord: base.0.join("run"),
+        };
+        let dir = joined.dir.clone();
+        std::fs::create_dir_all(dir.join(".atelier/agents")).unwrap();
+        git_out(&dir, &["init", "--quiet"]);
+        for (path, text) in [
+            ("a.txt", "needle\n"),
+            ("certs/key.pem", "needle\n"),
+            (".env", "needle\n"),
+            ("private/x.txt", "needle\n"),
+            ("secrets/id.txt", "needle\n"),
+            ("build/out.txt", "needle\n"),
+        ] {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        // The agent's own rule, in its file.
+        std::fs::write(
+            dir.join(".atelier/agents/searcher.md"),
+            format!(
+                "---\ndescription: Searches.\ntools: grep, glob\ndeny: grep(private/**)\n---\n\
+                 {SEARCHER_MARKER}\n"
+            ),
+        )
+        .unwrap();
+        git_out(&dir, &["add", "--all"]);
+        git_out(&dir, &["commit", "--quiet", "-m", "base"]);
+        std::fs::write(dir.join("busy.txt"), "busy\n").unwrap();
+        let project = dir.canonicalize().unwrap();
+        // The session's: a name in any directory, a rule of `read`, the
+        // project named in full, and another tool's.
+        let outright = format!("grep({}/secrets/**)", project.display());
+        std::fs::write(
+            dir.join("atelier.toml"),
+            format!(
+                "[permissions]\ndeny = [\"grep(*.pem)\", \"read(.env*)\", \"{outright}\", \
+                 \"glob(build)\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let mock = Mock::by_body(Arc::new(move |body| {
+            let results = messages_of(&request(body), "tool").len();
+            if system_message(body).contains(SEARCHER_MARKER) {
+                return match results {
+                    0 => json_tool_call("call", "grep", serde_json::json!({"pattern": "needle"})),
+                    1 => json_tool_call("call", "glob", serde_json::json!({"pattern": "**/*.txt"})),
+                    // Pointed at what a rule names: refused, as ever.
+                    2 => json_tool_call(
+                        "call",
+                        "grep",
+                        serde_json::json!({"pattern": "needle", "path": "private/x.txt"}),
+                    ),
+                    _ => text_response("CHILD-REPORT"),
+                };
+            }
+            match results {
+                0 => json_tool_call(
+                    "call_task",
+                    "task",
+                    serde_json::json!({
+                        "agent": "searcher",
+                        "prompt": "CHILD-TASK",
+                        "isolation": "worktree",
+                        "background": kind == "background",
+                        "process": kind == "process",
+                    }),
+                ),
+                n if kind == "background" && !body.contains(AGENT_NOTICE) => busy_step(started, n),
+                _ => text_response("parent done"),
+            }
+        }));
+        let mut cmd = match kind {
+            "process" => joined.atelier(&mock.base_url()),
+            _ => atelier(&mock.base_url(), &dir),
+        };
+        cmd.args(["-p", "--output-format", "stream-json", "go"]);
+        let out = finish(cmd, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{kind}: {stderr}");
+
+        let child = requests_with_system(&mock, SEARCHER_MARKER);
+        let results = messages_of(child.last().expect("the agent ran"), "tool");
+        assert_eq!(results.len(), 3, "{kind}: {results:?}");
+
+        // The search ran, without what the rules name.
+        let found = &results[0];
+        let lines: Vec<&str> = found.lines().collect();
+        assert_eq!(lines.len(), 6, "{kind}: {found}");
+        assert_eq!(&lines[..2], ["a.txt:1:needle", "build/out.txt:1:needle"]);
+        let left_out = |rule: &str, whose: &str| {
+            let note = format!("[1 path left out by the permission rule `{rule}` ({whose}");
+            assert!(
+                lines[2..].iter().any(|line| line.starts_with(&note)),
+                "{kind}: {note}: {found}"
+            );
+        };
+        left_out(
+            "grep(private/**)",
+            "the agent searcher, .atelier/agents/searcher.md)",
+        );
+        // The session's, as rules of the project's file — not of the copy
+        // in the agent's worktree.
+        let file = format!("project, {}/atelier.toml)", project.display());
+        left_out("grep(*.pem)", &file);
+        left_out("read(.env*)", &file);
+        left_out(&outright, &file);
+
+        // Names, not contents: `read`'s rules and `grep`'s do not reach
+        // `glob`, and its own does.
+        let listed = &results[1];
+        let mut names: Vec<&str> = listed.lines().take_while(|l| !l.starts_with('[')).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["a.txt", "private/x.txt", "secrets/id.txt"],
+            "{kind}: {listed}"
+        );
+        assert!(
+            listed.contains("left out by the permission rule `glob(build)` (project, "),
+            "{kind}: {listed}"
+        );
+
+        let refused = &results[2];
+        assert!(
+            refused.starts_with(
+                "error: refused by the permission rule `grep(private/**)` of the agent searcher"
+            ),
+            "{kind}: {refused}"
+        );
+    }
+}
+
+/// Subagents and the directory tools — the plain case: an agent with no
+/// rules of its own, working in the project directory. Its search runs
+/// under the session's rules as the session's own would: without the paths
+/// they name, and saying so.
+#[test]
+fn a_subagents_search_in_the_project_leaves_out_what_the_sessions_rules_name() {
+    let scratch = Scratch(unique_dir("screened-agent-plain"));
+    let dir = scratch.0.clone();
+    for (path, text) in [
+        ("a.txt", "needle\n"),
+        ("certs/key.pem", "needle\n"),
+        (".env", "needle\n"),
+    ] {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("atelier.toml"),
+        "[permissions]\ndeny = [\"grep(*.pem)\", \"read(.env*)\", \"tree(certs)\"]\n",
+    )
+    .unwrap();
+    let mock = Mock::by_body(Arc::new(move |body| {
+        let results = messages_of(&request(body), "tool").len();
+        if system_message(body).contains(EXPLORE_MARKER) {
+            return match results {
+                0 => json_tool_call("call", "grep", serde_json::json!({"pattern": "needle"})),
+                1 => json_tool_call("call", "tree", serde_json::json!({})),
+                _ => text_response("CHILD-REPORT"),
+            };
+        }
+        match results {
+            0 => json_tool_call(
+                "call_task",
+                "task",
+                serde_json::json!({"agent": "explore", "prompt": "CHILD-TASK"}),
+            ),
+            _ => text_response("parent done"),
+        }
+    }));
+    let out = run_atelier(
+        &mock.base_url(),
+        &dir,
+        &["-p", "--output-format", "stream-json", "go"],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let child = requests_with_system(&mock, EXPLORE_MARKER);
+    let results = messages_of(child.last().expect("the agent ran"), "tool");
+    assert_eq!(results.len(), 2, "{results:?}");
+    let lines: Vec<&str> = results[0].lines().collect();
+    assert_eq!(lines.len(), 3, "{}", results[0]);
+    assert_eq!(lines[0], "a.txt:1:needle");
+    assert!(
+        lines[1].starts_with("[1 path left out by the permission rule `grep(*.pem)` (project, ")
+    );
+    assert!(
+        lines[2].starts_with("[1 path left out by the permission rule `read(.env*)` (project, ")
+    );
+    let tree = &results[1];
+    assert!(
+        tree.contains("a.txt") && !tree.contains("key.pem"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("[1 path left out by the permission rule `tree(certs)` (project, "),
+        "{tree}"
+    );
+}

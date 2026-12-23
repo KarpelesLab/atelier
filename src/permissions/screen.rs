@@ -34,12 +34,15 @@
 //! (`ToolRunner::exec_only`, the calls of `agent::batch`). The decision
 //! that goes with it — a deny rule that only reaches below the start does
 //! not refuse — is [`Runs::Here`](super::Runs::Here), and is taken only by
-//! a caller that runs the call itself under the screen of the same rules.
-//! A call decided for somebody else (a subagent's, by its parent; a tool of
-//! a CLI backend's own) is judged whole, as before: the one who decides
-//! cannot hand the screen over.
+//! a caller that runs the call itself under the screen of the same rules —
+//! or that hands the screen to whoever runs it: a subagent's search is
+//! decided by its parent, and runs under the screen its parent made of the
+//! rules it decided by ([`Screen::and`], [`Screen::moved`] and — for a
+//! subagent in a process of its own — [`Screen::wire`]; see
+//! `agent::subagent`). A call decided for a runner that cannot be handed
+//! one (a tool of a CLI backend's own) is judged whole, as before.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -66,6 +69,40 @@ struct Hidden {
     why: Why,
     /// How many paths it kept out of this walk.
     count: AtomicUsize,
+    /// For a rule read somewhere else than where the walk runs
+    /// ([`Screen::moved`]): a path under the first directory is held
+    /// against the rule as the same path under the second.
+    moved: Option<(PathBuf, PathBuf)>,
+}
+
+impl Hidden {
+    /// Whether the rule names `path`, as the walk came to it.
+    fn names(&self, path: &Path) -> bool {
+        let there = self.moved.as_ref().and_then(|(from, to)| {
+            let below = path.strip_prefix(from).ok()?;
+            Some(match below.as_os_str().is_empty() {
+                true => to.clone(),
+                false => to.join(below),
+            })
+        });
+        let path = there.as_deref().unwrap_or(path);
+        self.matchers.iter().any(|m| m.is_match(path))
+    }
+
+    fn built(globs: &[String], rule: String, why: Why) -> Option<Hidden> {
+        let matchers: Vec<GlobMatcher> = globs
+            .iter()
+            .filter_map(|g| GlobBuilder::new(g).literal_separator(true).build().ok())
+            .map(|g| g.compile_matcher())
+            .collect();
+        (!matchers.is_empty() && matchers.len() == globs.len()).then_some(Hidden {
+            matchers,
+            rule,
+            why,
+            count: AtomicUsize::new(0),
+            moved: None,
+        })
+    }
 }
 
 /// The paths the permission rules keep out of one call of a directory tool
@@ -75,11 +112,17 @@ pub struct Screen {
     rules: Vec<Hidden>,
 }
 
+impl std::fmt::Debug for Screen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.rules()).finish()
+    }
+}
+
 impl Screen {
     /// Whether `path` — absolute, as the walk came to it — is left out.
     /// Counts it against the rule that says so.
     pub fn hides(&self, path: &Path) -> bool {
-        let hit = (self.rules.iter()).find(|rule| rule.matchers.iter().any(|m| m.is_match(path)));
+        let hit = self.rules.iter().find(|rule| rule.names(path));
         if let Some(rule) = hit {
             rule.count.fetch_add(1, Ordering::Relaxed);
         }
@@ -117,6 +160,86 @@ impl Screen {
     /// The rules on the screen, for `permissions check`.
     pub(super) fn rules(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().map(|rule| rule.rule.as_str())
+    }
+
+    /// Two screens as one: what either hides is hidden, and a path both
+    /// name is counted against `first`'s rule.
+    pub fn and(first: Option<Screen>, second: Option<Screen>) -> Option<Screen> {
+        match (first, second) {
+            (Some(mut first), Some(second)) => {
+                first.rules.extend(second.rules);
+                Some(first)
+            }
+            (first, second) => first.or(second),
+        }
+    }
+
+    /// This screen — made of rules as they read in the directory `to` —
+    /// for a walk that runs in `from`, a checkout of the same tree
+    /// somewhere else (a subagent's worktree and the project): a path
+    /// under `from` is hidden when the rules name the same path under
+    /// `to`. Any other path is held against them as it is.
+    pub fn moved(mut self, from: &Path, to: &Path) -> Self {
+        for rule in &mut self.rules {
+            rule.moved = Some((from.to_path_buf(), to.to_path_buf()));
+        }
+        self
+    }
+
+    /// This screen with its rules said to be from `source`, in place of
+    /// the settings file they are taken to be written in: an agent's own
+    /// rules are in its file.
+    pub fn from_source(mut self, source: &str) -> Self {
+        for rule in &mut self.rules {
+            if let Some(at) = rule.rule.rfind("` (") {
+                rule.rule = format!("{}` ({source})", &rule.rule[..at]);
+            }
+        }
+        self
+    }
+
+    /// The screen as JSON, for the process that runs the call when that is
+    /// another one than decided it (see [`Screen::from_wire`]). What was
+    /// counted stays here: the walk has not run.
+    pub fn wire(&self) -> serde_json::Value {
+        let rules: Vec<serde_json::Value> = (self.rules.iter())
+            .map(|rule| {
+                let globs: Vec<&str> = rule.matchers.iter().map(|m| m.glob().glob()).collect();
+                serde_json::json!({
+                    "globs": globs,
+                    "rule": rule.rule,
+                    "asks": rule.why == Why::Asks,
+                    "moved": rule.moved.as_ref().map(|(from, to)| [from, to]),
+                })
+            })
+            .collect();
+        rules.into()
+    }
+
+    /// The screen [`wire`](Self::wire) wrote. `None` for anything else —
+    /// a rule left out would be a path shown, so the whole of it is
+    /// refused, and whoever was handed it must not run the call.
+    pub fn from_wire(wire: &serde_json::Value) -> Option<Screen> {
+        let rules = wire.as_array()?.iter().map(|rule| {
+            let globs: Option<Vec<String>> = (rule["globs"].as_array()?.iter())
+                .map(|g| g.as_str().map(str::to_string))
+                .collect();
+            let why = match rule["asks"].as_bool()? {
+                true => Why::Asks,
+                false => Why::Denied,
+            };
+            let mut hidden = Hidden::built(&globs?, rule["rule"].as_str()?.to_string(), why)?;
+            hidden.moved = match &rule["moved"] {
+                serde_json::Value::Null => None,
+                moved => Some((
+                    PathBuf::from(moved[0].as_str()?),
+                    PathBuf::from(moved[1].as_str()?),
+                )),
+            };
+            Some(hidden)
+        });
+        let rules: Vec<Hidden> = rules.collect::<Option<_>>()?;
+        (!rules.is_empty()).then_some(Screen { rules })
     }
 }
 
@@ -172,6 +295,7 @@ impl Policy {
                     rule: format!("`{}` ({})", entry.rule.text, entry.source.describe(root)),
                     why,
                     count: AtomicUsize::new(0),
+                    moved: None,
                 });
             }
         };
@@ -321,6 +445,74 @@ mod tests {
         assert!(screen(&p, "bash", None).is_none());
         // No rule, no screen.
         assert!(screen(&policy(&[], &[]), "grep", None).is_none());
+    }
+
+    /// A screen handed to a subagent: the rules as they read in the
+    /// project hold for the same paths of its worktree, an agent's own
+    /// rules are named as its file's, and the whole of it survives the
+    /// way to another process.
+    #[test]
+    fn a_screen_is_handed_to_whoever_runs_the_call() {
+        let (root, tree) = (Path::new(ROOT), Path::new("/trees/agent-1"));
+        // The project named outright: nothing of the worktree, as written.
+        let outright = policy(&[], &["grep(/work/proj/secrets/**)"]);
+        let made = outright.screen("grep", &json!({"pattern": "x"}), tree, Mode::AutoEdit);
+        let made = made.expect("a rule with a path");
+        assert!(!made.hides(&tree.join("secrets/id")));
+        let there = screen(&outright, "grep", None).unwrap().moved(tree, root);
+        assert!(there.hides(&tree.join("secrets/id")));
+        assert!(there.hides(&root.join("secrets/id")));
+        assert!(!there.hides(&tree.join("src/a.rs")));
+        assert!(!there.hides(Path::new("/trees/agent-10/secrets/id")));
+
+        // Both readings as one, the first one's rule counted.
+        let own = policy(&["read(notes/**)"], &["grep(certs/**)"]);
+        let own = screen(&own, "grep", None).unwrap();
+        let own = own.from_source("the agent explore, .atelier/agents/explore.md");
+        let both = Screen::and(Some(own), Screen::and(None, Some(there))).unwrap();
+        assert!(Screen::and(None, None).is_none());
+        let seen = |screen: &Screen| {
+            let hidden = ["certs/a.pem", "notes/todo", "secrets/id", "src/a.rs"]
+                .into_iter()
+                .filter(|path| screen.hides(&tree.join(path)))
+                .collect::<Vec<_>>();
+            (hidden, screen.note().unwrap_or_default())
+        };
+        assert!(both.hides(&root.join("certs/a.pem")) && both.hides(&root.join("notes/todo")));
+        let (hidden, note) = seen(&both);
+        assert_eq!(hidden, ["secrets/id"], "the own rules read in the project");
+        assert!(
+            note.contains("`grep(certs/**)` (the agent explore, .atelier/agents/explore.md)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("`read(notes/**)` (the agent explore, "),
+            "{note}"
+        );
+        assert!(
+            note.contains("`grep(/work/proj/secrets/**)` (project, "),
+            "{note}"
+        );
+
+        // Through another process: the same rules, nothing counted yet.
+        let wire = both.wire();
+        let far = Screen::from_wire(&serde_json::from_str(&wire.to_string()).unwrap());
+        let far = far.expect("a screen");
+        assert_eq!(far.rules().count(), 3);
+        assert_eq!(far.note(), None);
+        let (hidden, note) = seen(&far);
+        assert_eq!(hidden, ["secrets/id"]);
+        assert!(note.starts_with("[1 path left out by the permission rule `grep(/work/proj/"));
+        assert!(far.hides(&root.join("notes/todo")));
+        assert!(far.note().unwrap().contains("asks before they are read"));
+        // What is not a whole screen is none: nothing runs under a part.
+        let mut part = wire.clone();
+        part[1]["globs"][0] = json!("a{b");
+        assert!(Screen::from_wire(&part).is_none());
+        part[1] = json!({"rule": "x"});
+        assert!(Screen::from_wire(&part).is_none());
+        assert!(Screen::from_wire(&json!("screen")).is_none());
+        assert!(Screen::from_wire(&json!([])).is_none());
     }
 
     #[test]

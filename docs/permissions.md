@@ -380,26 +380,26 @@ it would ask. In `yolo` mode, where an ask rule is answered yes, the files
 by `grep(…)` rules alone and printed matching lines of files `read` was
 denied.)
 
-Leaving paths out is what the session does for the searches **it runs
-itself**. A call somebody else runs is judged whole where nothing can be
-kept out of it: a deny rule that *could match something the call would come
-to* refuses it, as an ask rule asks. That is the case for
+A [subagent](#subagents)'s searches leave paths out the same way. The
+session that started it decides its calls and tells it, with each yes, what
+the search is to leave out: what the session's rules name, and what the
+rules of the agent's own [file](agents.md#rules-of-its-own) name — which
+the line that ends the result names with the agent and its file
+(`` `grep(private/**)` (the agent test-fixer, .atelier/agents/test-fixer.md) ``).
+This is so for a subagent the turn waits for, one in the
+background and one in a process of its own; for one that works in a
+[worktree](agents.md#the-rules-in-a-worktree), a rule holds for the
+worktree's copy of what it names in the project.
 
-- a [subagent](#subagents)'s searches, which its parent decides without
-  running them: under `deny = ["grep(*.pem)"]` a subagent is left with
-  searches of single files that are not `.pem`, and under
-  `deny = ["grep(secrets/**)"]` with those that start outside `secrets/`
-  and not above it. `read`'s rules are the exception: the subagent runs
-  atelier's `grep` with a copy of the session's rules, and leaves out what
-  their `read` rules name as the session would. (Not what the `read` rules
-  of its own [agent file](agents.md#rules-of-its-own) name below the start:
-  those hold for a `grep` pointed at such a path.)
-- the built-in tools of a CLI backend, which the CLI runs — claude's
-  `Grep`, `Glob` and `LS` on the [Claude backend](#the-claude-backend). For
-  its `Grep` that includes `read`'s rules: under `deny = ["read(.env*)"]`
-  it is refused in every directory, since nothing would keep it from the
-  `.env` files there. (atelier's own `grep`, which claude is given by
-  default, leaves them out.)
+A call somebody else runs with a tool of their own is judged whole, since
+nothing can be kept out of it: a deny rule that *could match something the
+call would come to* refuses it, as an ask rule asks. That is the case for
+the built-in tools of a CLI backend, which the CLI runs — claude's `Grep`,
+`Glob` and `LS` on the [Claude backend](#the-claude-backend). For its
+`Grep` that includes `read`'s rules: under `deny = ["read(.env*)"]` it is
+refused in every directory, since nothing would keep it from the `.env`
+files there. (atelier's own `grep`, which claude is given by default,
+leaves them out.)
 
 The refusal says so, so that the model starts from a directory the rule
 does not reach:
