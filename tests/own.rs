@@ -4946,6 +4946,137 @@ fn stop_ends_a_background_session_mid_turn_for_every_front_end() {
     wait_until("the session's process to be gone", || !alive(host));
 }
 
+/// `/stop` ends a background session for every front end on it — a
+/// terminal, Atelier Manager's view of it, a program — whichever of them
+/// asks. Each is told that the session was stopped, and where; the
+/// terminal exits, and Manager is back at its dashboard, where the session
+/// is no longer listed.
+#[test]
+fn stop_is_told_to_every_front_end_whichever_asks() {
+    for from_manager in [false, true] {
+        let mock = echo();
+        let dir = project(if from_manager {
+            "stop-mgr"
+        } else {
+            "stop-term"
+        });
+        let _guard = Managed(&dir);
+        let mut term = Term::start(&mock, &dir, &[]);
+        term.wait_for("remote control of the session of pid");
+        let host = background(&dir);
+        term.line("say one");
+        term.wait_for("re: one");
+        wait_idle(&dir);
+
+        let mut manager = Term::start(&mock, &dir, &["manager"]);
+        manager.wait_for("Atelier Manager");
+        manager.wait_for(&host.to_string());
+        manager.keys(b"\r");
+        manager.wait_for("remote control of the session of pid");
+        manager.wait_for("re: one");
+        let mut program = Remote::attach(&dir, false);
+        wait_until("the three front ends to be attached", || {
+            Remote::connect(&dir).result("owner/status", json!({}))["remotes"] == 3
+        });
+
+        let (asks, other) = match from_manager {
+            true => (&mut manager, &term),
+            false => (&mut term, &manager),
+        };
+        asks.line("/stop");
+        let closed = program.notification("session/closed");
+        assert_eq!(closed["reason"], "stopped", "{closed}");
+        let by = closed["by"].as_str().expect("who stopped it");
+        let number = by.strip_prefix("remote-").expect(by);
+        other.wait_for(&format!(
+            "the session was stopped at remote {number}: it has ended"
+        ));
+        asks.wait_for("the session was stopped: it has ended");
+        program.closed();
+
+        assert_eq!(term.exit(), 0);
+        manager.wait_for("Back in Manager");
+        wait_until("the session's process to be gone", || !alive(host));
+        wait_until("the session to be nobody's", || record(&dir).is_none());
+        wait_until("Manager to list it no longer", || {
+            board(&mock, &dir)["sessions"]
+                .as_array()
+                .is_some_and(|sessions| sessions.iter().all(|s| s["pid"] != host))
+        });
+        manager.keys(b"q");
+        assert_eq!(manager.exit(), 0);
+        assert!(ateliers_in(&dir).is_empty());
+    }
+}
+
+/// The review screen at a terminal of a session in the background, where
+/// every terminal is a remote and the list is read by a process that has
+/// no terminal: the screen, its refresh and its reports; an action as a
+/// line; and the question a merge asks, put to every terminal on the
+/// session and answered at one.
+#[test]
+fn a_terminal_of_a_background_session_reviews_the_workers() {
+    let mock = echo();
+    let dir = project("bg-review");
+    let result = a_workers_commit(&dir);
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut term = Term::start(&mock, &dir, &["--mode", "delegate"]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    let mut second = Term::start(&mock, &dir, &[]);
+    second.wait_for("remote control of the session of pid");
+
+    term.line("/workers");
+    term.wait_for("Azusa workers  ·  main");
+    term.wait_for("No jobs or Git results yet.");
+    // `r` reads the list again: the result that came meanwhile is on it.
+    git(
+        &dir,
+        &["update-ref", &format!("refs/atelier/workers/{id}"), &result],
+    );
+    term.keys(b"r");
+    term.wait_for("add the second note");
+    term.wait_for("t test   b rebase   m merge");
+    // Enter reads its review, Esc is back on the list.
+    let listed = drawn(&term, "Enter review");
+    term.keys(b"\r");
+    term.wait_for("Commits");
+    term.wait_for("+two");
+    term.keys(b"\x1b");
+    term.wait_times("Enter review", listed + 1);
+    // Nothing of the screen is the other terminal's.
+    assert_eq!(drawn(&second, "Azusa workers"), 0);
+
+    // The merge is a command on the input line; what it asks is asked at
+    // both terminals, and answered at the other one.
+    term.keys(b"m");
+    term.wait_for(&format!("› /workers merge {id}"));
+    term.keys(b"\r");
+    term.wait_for("Fast-forward your checkout from");
+    second.wait_for("Fast-forward your checkout from");
+    second.line("2");
+    wait_until("the checkout to have the result", || {
+        std::fs::read_to_string(dir.join("notes")).is_ok_and(|notes| notes == "one\ntwo\n")
+    });
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), result);
+    term.wait_for("↳ answered: ");
+    term.wait_for(" at remote 2");
+
+    // Without delegate mode there is nothing to browse: the screen does
+    // not open, and the reason is said.
+    wait_idle(&dir);
+    term.line("/mode auto-edit");
+    term.wait_for("mode: auto-edit");
+    term.line("/workers");
+    term.wait_for("Azusa workers need delegate mode");
+
+    second.keys(b"\x04");
+    assert_eq!(second.exit(), 0);
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
+
 /// `--foreground`, or `ATELIER_FOREGROUND=1`: the session is the
 /// terminal's own process's, as it was before sessions ran in the
 /// background, and ends with it.

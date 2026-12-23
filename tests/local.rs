@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -821,6 +821,221 @@ fn weights_are_not_downloaded_unasked() {
         err.contains("oxinfer could not load broken/model: no such repository"),
         "{err}"
     );
+}
+
+/// An `atelier` on a pseudo-terminal, typed to and read as a person would:
+/// plain `atelier` at a terminal starts the session in a process of its
+/// own, which has no terminal, and shows it.
+#[cfg(all(tui, target_os = "linux"))]
+struct Term {
+    child: Child,
+    master: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+}
+
+#[cfg(all(tui, target_os = "linux"))]
+unsafe extern "C" {
+    fn posix_openpt(flags: i32) -> i32;
+    fn grantpt(fd: i32) -> i32;
+    fn unlockpt(fd: i32) -> i32;
+    fn ptsname_r(fd: i32, buf: *mut u8, len: usize) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+#[cfg(all(tui, target_os = "linux"))]
+impl Term {
+    fn spawn(mut cmd: Command) -> Term {
+        use std::os::fd::FromRawFd;
+        const O_RDWR: i32 = 2;
+        const O_NOCTTY: i32 = 0o400;
+        const TIOCSWINSZ: u64 = 0x5414;
+        // SAFETY: plain calls into the C library std links, on a
+        // descriptor this function owns.
+        let (master, slave) = unsafe {
+            let fd = posix_openpt(O_RDWR | O_NOCTTY);
+            assert!(fd >= 0, "posix_openpt");
+            assert_eq!(grantpt(fd), 0);
+            assert_eq!(unlockpt(fd), 0);
+            let mut name = [0u8; 128];
+            assert_eq!(ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+            let len = name.iter().position(|&b| b == 0).unwrap();
+            let path = std::str::from_utf8(&name[..len]).unwrap().to_string();
+            let size: [u16; 4] = [40, 200, 0, 0];
+            assert_eq!(ioctl(fd, TIOCSWINSZ, size.as_ptr()), 0);
+            (std::fs::File::from_raw_fd(fd), path)
+        };
+        let end = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&slave)
+                .expect("open the terminal")
+        };
+        let child = cmd
+            .stdin(end())
+            .stdout(end())
+            .stderr(end())
+            .spawn()
+            .expect("spawn atelier on a terminal");
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&screen);
+        let mut reader = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Term {
+            child,
+            master,
+            screen,
+        }
+    }
+
+    /// Everything the terminal was sent, less the escape sequences.
+    fn text(&self) -> String {
+        let raw = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+        let mut out = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn wait_for(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.text().contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} on the terminal:\n{}",
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Type a line and Enter.
+    fn line(&mut self, text: &str) {
+        self.master.write_all(text.as_bytes()).expect("type");
+        self.master.write_all(b"\r").expect("type");
+    }
+
+    fn exit(&mut self) -> i32 {
+        wait_for("atelier to exit", || {
+            self.child
+                .try_wait()
+                .unwrap()
+                .map(|status| status.code().unwrap_or(-1))
+        })
+    }
+}
+
+#[cfg(all(tui, target_os = "linux"))]
+impl Drop for Term {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The process that owns the session of `dir`, as the coordinator has it:
+/// its pid and what kind of process it is.
+#[cfg(all(tui, target_os = "linux"))]
+fn owner_of(bench: &Bench, dir: &Path) -> Option<(u32, String)> {
+    let listed = bench.run(&["manager", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).ok()?;
+    let dir = dir.canonicalize().ok()?;
+    let session = listed["sessions"].as_array()?.iter().find(|s| {
+        s["project"]
+            .as_str()
+            .is_some_and(|project| Path::new(project) == dir)
+    })?;
+    Some((
+        u32::try_from(session["pid"].as_u64()?).ok()?,
+        session["kind"].as_str()?.to_string(),
+    ))
+}
+
+/// Plain `atelier --local` at a terminal: the session starts in a process
+/// in the background, which has no terminal — and weights that are not
+/// here are still fetched only on a yes. The process that starts the
+/// session puts the question to the terminal that launched it, which
+/// shows it and sends the answer back: "Not now" starts no session and
+/// fetches nothing; "Download" fetches, loads, and the terminal is in the
+/// session, with the model.
+#[cfg(all(tui, target_os = "linux"))]
+#[test]
+fn the_download_is_asked_at_the_terminal_a_background_session_is_started_from() {
+    let bench = Bench::new("asked");
+    let cwd = bench.dir.join("work").join("alpha");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let start = || {
+        let mut cmd = bench.atelier();
+        cmd.arg("--local")
+            .env("ATELIER_LOCAL_MODEL", BIG)
+            .env("ATELIER_NO_UPDATE", "1")
+            .env("TERM", "xterm")
+            .env_remove("ATELIER_FOREGROUND")
+            .current_dir(&cwd);
+        Term::spawn(cmd)
+    };
+
+    let mut term = start();
+    term.wait_for("big/model is not on this machine yet: a 30 GB download");
+    term.wait_for("? Download big/model (30 GB) now?");
+    term.wait_for("  2. Not now");
+    term.wait_for("(answer with a number)");
+    // Asked, and nothing fetched while it waits for the answer.
+    assert!(bench.asked("download ").is_empty());
+    term.line("2");
+    term.wait_for("not downloaded. `atelier local download` fetches it from a shell");
+    assert_ne!(term.exit(), 0);
+    assert_eq!(bench.asked("plan "), ["plan big/model"]);
+    assert!(bench.asked("download ").is_empty());
+    assert!(bench.asked("load ").is_empty());
+    // No session was left behind the terminal's back.
+    wait_for("the directory to have no session", || {
+        owner_of(&bench, &cwd).is_none().then_some(())
+    });
+
+    let mut term = start();
+    term.wait_for("  2. Not now");
+    term.wait_for("(answer with a number)");
+    term.line("1");
+    term.wait_for("remote control of the session of pid");
+    assert_eq!(bench.asked("download "), ["download big/model"]);
+    assert_eq!(bench.asked("load ").len(), 1);
+    // The session is another process's than the terminal's atelier, and
+    // it answers with the model that was fetched.
+    let (host, kind) = owner_of(&bench, &cwd).expect("a session in the directory");
+    assert_eq!(kind, "managed");
+    assert_ne!(host, term.child.id());
+    term.line("say something");
+    term.wait_for("answer from model-");
+    assert_eq!(bench.asked("chat ").len(), 1);
+
+    term.line("/stop");
+    term.wait_for("the session was stopped: it has ended");
+    assert_eq!(term.exit(), 0);
+    wait_for("the session's process to be gone", || {
+        (!alive(host)).then_some(())
+    });
 }
 
 /// Without the coordinator there is nobody to run the server: the local
