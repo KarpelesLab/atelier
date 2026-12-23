@@ -347,6 +347,22 @@ pub fn record(home: &Path, dir: &Path) -> Option<Value> {
     owner.is_object().then_some(owner)
 }
 
+/// What the owner `record` describes says of itself (`owner/status`), asked
+/// on its socket without attaching.
+pub fn owner_status(record: &Value) -> Option<Value> {
+    use std::os::unix::net::UnixStream;
+    let stream = UnixStream::connect(record["socket"].as_str()?).ok()?;
+    stream.set_read_timeout(Some(PATIENCE)).ok()?;
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "owner/status", "params": {}});
+    (&stream)
+        .write_all(format!("{request}\n").as_bytes())
+        .ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    let answer: Value = serde_json::from_str(&line).ok()?;
+    answer.get("result").cloned()
+}
+
 /// Whether `pid` is a process that is still running (a zombie is not).
 pub fn alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -434,11 +450,16 @@ impl Piped {
         Piped::owner(atelier(mock, home, dir, &[]), home, dir)
     }
 
-    /// `cmd`, once it owns the session in `dir`.
+    /// `cmd`, once it owns the session in `dir` and takes remotes: a claim
+    /// comes first, and until the interface is up the session is one that
+    /// can only be looked at.
     pub fn owner(cmd: Command, home: &Path, dir: &Path) -> Piped {
         let piped = Piped::spawn(cmd);
-        wait_until("the process to own its session", || {
-            record(home, dir).is_some_and(|r| r["pid"] == piped.pid())
+        wait_until("the process to own its session and take remotes", || {
+            let Some(owner) = record(home, dir).filter(|r| r["pid"] == piped.pid()) else {
+                return false;
+            };
+            owner_status(&owner).is_some_and(|status| status["remote"] == true)
         });
         piped
     }
