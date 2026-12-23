@@ -1745,8 +1745,8 @@ mod tests {
                 deny: list(deny),
                 reviewer: None,
             };
-            let dir =
-                std::env::temp_dir().join(format!("atelier-bridge-{name}-{}", std::process::id()));
+            let dir = crate::testdir::root()
+                .join(format!("atelier-bridge-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self {
                 // `~` in a rule is /home/me here.
@@ -2069,7 +2069,7 @@ mod tests {
     #[test]
     #[ignore = "drives the real claude CLI on your account; run with --ignored"]
     fn live_stop_spares_background_agents() {
-        let dir = std::env::temp_dir().join(format!("atelier-live-{}", new_uuid()));
+        let dir = crate::testdir::root().join(format!("atelier-live-{}", new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let launch = Launch {
             bin: "claude",
@@ -2122,7 +2122,7 @@ mod tests {
     #[test]
     #[ignore = "drives the real claude CLI on your account; run with --ignored"]
     fn live_queued_message_joins_the_turn() {
-        let dir = std::env::temp_dir().join(format!("atelier-live-{}", new_uuid()));
+        let dir = crate::testdir::root().join(format!("atelier-live-{}", new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let launch = Launch {
             bin: "claude",
@@ -2153,7 +2153,7 @@ mod tests {
     #[cfg(unixlike)]
     fn replaying(lines: &[&str]) -> (Bridge, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("atelier-replay-{}", new_uuid()));
+        let dir = crate::testdir::root().join(format!("atelier-replay-{}", new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("stream.jsonl"), lines.join("\n") + "\n").unwrap();
         let bin = dir.join("claude");
@@ -2290,7 +2290,7 @@ mod tests {
     #[test]
     #[ignore = "drives the real claude CLI on your account; run with --ignored"]
     fn live_subagent_activity_and_models() {
-        let dir = std::env::temp_dir().join(format!("atelier-live-{}", new_uuid()));
+        let dir = crate::testdir::root().join(format!("atelier-live-{}", new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let launch = Launch {
             bin: "claude",

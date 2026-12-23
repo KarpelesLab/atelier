@@ -544,7 +544,7 @@ mod tests {
     /// A fresh project root and global directory under the system temp dir —
     /// never the real home.
     fn dirs(name: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!(
+        let base = crate::testdir::root().join(format!(
             "atelier-commands-test-{name}-{}",
             std::process::id()
         ));

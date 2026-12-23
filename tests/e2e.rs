@@ -27,7 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Builds the full HTTP response bytes for the Nth chat request (0-based).
 type Responder = Arc<dyn Fn(usize) -> Vec<u8> + Send + Sync>;
@@ -260,14 +260,10 @@ fn sse_response(chunks: &[&str]) -> Vec<u8> {
 
 /// A unique temp directory to use as the spawned binary's working directory.
 fn unique_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("atelier-e2e-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    tmp::dir(name)
 }
 
 /// Where atelier keeps what it writes for the project at `dir` — outside

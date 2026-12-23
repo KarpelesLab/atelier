@@ -764,7 +764,7 @@ mod tests {
             crate::provider::Provider::from_env("http://127.0.0.1:9/v1".into(), None),
             "m".into(),
         );
-        let root = std::env::temp_dir().join("atl-compact-unused");
+        let root = crate::testdir::root().join("atl-compact-unused");
         let trust = crate::trust::testing::open(&root);
         let mut session = Session::new(
             cfg,

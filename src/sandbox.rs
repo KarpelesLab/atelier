@@ -2021,7 +2021,7 @@ mod guest {
         }
 
         fn dir(name: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::testdir::root().join(format!(
                 "atelier-sandbox-test-guard-{name}-{}",
                 std::process::id()
             ));
@@ -2267,7 +2267,7 @@ mod tests {
 
     /// A directory that passes for a root filesystem.
     fn fake_rootfs(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-sandbox-test-{name}-{}",
             std::process::id()
         ));
@@ -2478,7 +2478,7 @@ mod tests {
         let Some(setup) = testing::live_setup() else {
             return;
         };
-        let project = std::env::temp_dir().join(format!(
+        let project = crate::testdir::root().join(format!(
             "atelier-sandbox-test-nofetch-{}",
             std::process::id()
         ));
@@ -2592,8 +2592,8 @@ mod tests {
             eprintln!("skipped: needs the network (ATELIER_SANDBOX_TEST_NET=1)");
             return;
         }
-        let base =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-image-{}", std::process::id()));
+        let base = crate::testdir::root()
+            .join(format!("atelier-sandbox-test-image-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project = base.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -2774,7 +2774,7 @@ mod tests {
 
     #[test]
     fn protected_paths_follow_what_dot_git_is() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-sandbox-test-protected-{}",
             std::process::id()
         ));
@@ -2904,7 +2904,7 @@ mod tests {
             return;
         };
         let project =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-bg-{}", std::process::id()));
+            crate::testdir::root().join(format!("atelier-sandbox-test-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(&project).unwrap();
         let project = std::fs::canonicalize(&project).unwrap();
@@ -2940,8 +2940,8 @@ mod tests {
         let Some(setup) = testing::live_setup() else {
             return;
         };
-        let project =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-0444-{}", std::process::id()));
+        let project = crate::testdir::root()
+            .join(format!("atelier-sandbox-test-0444-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(&project).unwrap();
         let project = std::fs::canonicalize(&project).unwrap();
@@ -2970,7 +2970,7 @@ mod tests {
     #[test]
     fn what_is_kept_outside_the_project_is_shown_only_where_it_is_apart_from_it() {
         let base =
-            std::env::temp_dir().join(format!("atelier-sandbox-kept-{}", std::process::id()));
+            crate::testdir::root().join(format!("atelier-sandbox-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (project, state) = (base.join("project"), base.join("state"));
         std::fs::create_dir_all(&project).unwrap();
@@ -3009,8 +3009,8 @@ mod tests {
         let Some(setup) = testing::live_setup() else {
             return;
         };
-        let project =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-kept-{}", std::process::id()));
+        let project = crate::testdir::root()
+            .join(format!("atelier-sandbox-test-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(&project).unwrap();
         let project = std::fs::canonicalize(&project).unwrap();
@@ -3048,8 +3048,8 @@ mod tests {
         let Some(setup) = testing::live_setup() else {
             return;
         };
-        let project =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-live-{}", std::process::id()));
+        let project = crate::testdir::root()
+            .join(format!("atelier-sandbox-test-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
         std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
@@ -3221,7 +3221,7 @@ mod tests {
             return;
         };
         let project =
-            std::env::temp_dir().join(format!("atelier-sandbox-test-net-{}", std::process::id()));
+            crate::testdir::root().join(format!("atelier-sandbox-test-net-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
         std::fs::create_dir_all(&project).unwrap();
         let project = std::fs::canonicalize(&project).unwrap();

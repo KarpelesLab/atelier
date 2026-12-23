@@ -62,6 +62,11 @@ pub mod settings_api;
 pub mod shlex;
 pub mod skills;
 pub mod state;
+/// Where unit tests keep what they create on disk: the file the tests in
+/// `tests/` use too.
+#[cfg(test)]
+#[path = "../tests/support/tmp.rs"]
+pub(crate) mod testdir;
 pub mod tools;
 pub mod trust;
 #[cfg(tui)]

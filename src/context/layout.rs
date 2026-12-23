@@ -72,7 +72,8 @@ mod tests {
 
     #[test]
     fn lists_files_and_dirs() {
-        let dir = std::env::temp_dir().join(format!("atelier-layout-test-{}", std::process::id()));
+        let dir =
+            crate::testdir::root().join(format!("atelier-layout-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "hi").unwrap();
@@ -89,7 +90,8 @@ mod tests {
 
     #[test]
     fn empty_dir_returns_placeholder() {
-        let dir = std::env::temp_dir().join(format!("atelier-layout-empty-{}", std::process::id()));
+        let dir =
+            crate::testdir::root().join(format!("atelier-layout-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

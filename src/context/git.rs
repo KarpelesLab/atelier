@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn non_git_dir_returns_none() {
-        let dir = std::env::temp_dir().join(format!("atelier-git-test-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-git-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let provider = GitStatusProvider;
         assert!(provider.gather(&dir).is_none());

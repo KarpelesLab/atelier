@@ -14,22 +14,16 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
 /// A fresh project directory, holding `settings` as its `atelier.toml` when
 /// there are any.
 fn project(name: &str, settings: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "atelier-mcpserver-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create the project directory");
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    let dir = tmp::dir(name);
     // The canonical path: what the server's own `current_dir` reports.
     let dir = dir.canonicalize().expect("canonical project path");
     if !settings.is_empty() {

@@ -266,7 +266,7 @@ mod tests {
     /// grow into it unnoticed.
     #[test]
     fn the_fallback_is_clear_of_the_builtin_tool_list() {
-        let root = std::env::temp_dir().join("atl-limit-builtin");
+        let root = crate::testdir::root().join("atl-limit-builtin");
         let mut tools = crate::tools::builtin_registry();
         tools.register(Box::new(crate::tools::task::TaskTool::new(
             root.clone(),
@@ -313,7 +313,7 @@ mod tests {
     }
 
     fn bare(context_window: Option<u32>) -> Session {
-        let root = std::env::temp_dir().join("atl-limit-unused");
+        let root = crate::testdir::root().join("atl-limit-unused");
         session(&root, context_window, crate::tools::ToolRegistry::new())
     }
 

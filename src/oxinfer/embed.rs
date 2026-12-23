@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn the_cache_round_trips_and_keeps_what_was_used() {
-        let dir = std::env::temp_dir().join(format!("atelier-emb-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-emb-{}", std::process::id()));
         let file = dir.join("m.bin");
         let mut store = HashMap::new();
         store.insert(1u64, vec![1.0f32, 0.0]);
@@ -518,7 +518,7 @@ mod tests {
                 .collect();
             fake::json(200, json!({"data": data}))
         }));
-        let root = std::env::temp_dir().join(format!("atelier-sem-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atelier-sem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(

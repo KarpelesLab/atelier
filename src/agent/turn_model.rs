@@ -102,7 +102,7 @@ mod tests {
 
     /// A session on `cfg` that talks to nothing.
     fn session(cfg: Config) -> Session {
-        let root = std::env::temp_dir();
+        let root = crate::testdir::root().to_path_buf();
         Session::new(
             cfg,
             root.clone(),

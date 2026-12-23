@@ -20,7 +20,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -128,14 +127,10 @@ impl Runner {
                 return None;
             }
         }
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "atelier-action-{name}-{}-{nanos}",
-            std::process::id()
-        ));
+        // In this test process's directory, which goes when the process does.
+        #[path = "support/tmp.rs"]
+        mod tmp;
+        let dir = tmp::dir(name);
         for sub in ["bin", "stub/responses", "repo", "home", "tmp", "tools"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }

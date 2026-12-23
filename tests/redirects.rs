@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -275,14 +275,10 @@ struct Project(PathBuf);
 
 impl Project {
     fn new(name: &str) -> Project {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("atelier-hop-{name}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create the project");
-        Project(dir)
+        // In this test process's directory, which goes when the process does.
+        #[path = "support/tmp.rs"]
+        mod tmp;
+        Project(tmp::dir(name))
     }
 
     /// The user's own configuration directory (`$XDG_CONFIG_HOME/atelier`),

@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn private_files_are_owner_only_and_rewritten_in_place() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("atl-oauth-private-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atl-oauth-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sub/secret.json");
         write_private(&path, "one").unwrap();

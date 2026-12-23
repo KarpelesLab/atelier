@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -387,13 +387,10 @@ impl Drop for Dir {
 
 /// A unique temp directory to use as a project.
 fn unique_dir(name: &str) -> Dir {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    // Short: an agent's sockets go in a directory beside it.
-    let dir = std::env::temp_dir().join(format!("atl-acp-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    let dir = tmp::dir(name);
     // As the session names it (a temp directory may sit behind a symlink).
     Dir(dir.canonicalize().expect("canonical temp dir"))
 }

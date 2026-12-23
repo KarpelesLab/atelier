@@ -657,7 +657,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn project_root() -> PathBuf {
-        std::env::temp_dir()
+        crate::testdir::root().to_path_buf()
     }
 
     /// A local server that answers every request with what `route` makes

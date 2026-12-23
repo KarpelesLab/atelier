@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn missing_query_errors() {
-        let root = std::env::temp_dir();
+        let root = crate::testdir::root();
         let mut fstate = crate::tools::FileState::new();
         let mut ctx = ToolCtx {
             project_root: &root,

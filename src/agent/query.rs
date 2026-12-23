@@ -574,7 +574,7 @@ mod tests {
     /// and `/mcp remove` edits the project's file only.
     #[test]
     fn a_session_lays_the_project_over_the_users_file() {
-        let root = std::env::temp_dir().join(format!("atl-query-layered-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-query-layered-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let project = parse(

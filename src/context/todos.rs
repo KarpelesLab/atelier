@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn finds_markers_and_renders() {
-        let dir = std::env::temp_dir().join(format!("atelier-todos-test-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-todos-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -169,7 +169,8 @@ mod tests {
 
     #[test]
     fn no_markers_returns_none() {
-        let dir = std::env::temp_dir().join(format!("atelier-todos-empty-{}", std::process::id()));
+        let dir =
+            crate::testdir::root().join(format!("atelier-todos-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();

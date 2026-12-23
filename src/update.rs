@@ -586,7 +586,7 @@ mod tests {
     /// oversized claims are refused.
     #[test]
     fn gunzip_reads_what_gzip_writes() {
-        let dir = std::env::temp_dir().join(format!("atelier-gunzip-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-gunzip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("atelier-test");
         let content: Vec<u8> = (0..200_000u32)
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn check_throttle() {
-        let dir = std::env::temp_dir().join(format!("atelier-update-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-update-{}", std::process::id()));
         let stamp = dir.join("last-update-check");
         let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert!(due(&stamp, t0)); // never checked
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn install_swaps_in_a_working_binary_only() {
-        let dir = std::env::temp_dir().join(format!("atelier-install-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-install-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("atelier");
         std::fs::write(&exe, "old").unwrap();

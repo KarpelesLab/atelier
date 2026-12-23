@@ -1909,7 +1909,7 @@ mod tests {
     /// parses back as the entry that was written.
     #[test]
     fn trace_appends_jsonl_lines_to_file() {
-        let dir = std::env::temp_dir();
+        let dir = crate::testdir::root();
         let path = dir.join(format!(
             "atelier-trace-test-{}-{}.jsonl",
             std::process::id(),

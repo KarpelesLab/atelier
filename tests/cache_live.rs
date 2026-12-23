@@ -417,11 +417,10 @@ fn relay(
 /// A fresh directory holding a small project for the session to work on,
 /// `sums`, with room next to it for what atelier keeps outside a project.
 fn scratch(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = std::env::temp_dir().join(format!("atelier-cache-{tag}-{nanos}"));
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    let scratch = tmp::dir(tag);
     let dir = scratch.join("sums");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(

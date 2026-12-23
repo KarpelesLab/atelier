@@ -129,7 +129,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn tempdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-test-{}-{}-{}",
             name,
             std::process::id(),

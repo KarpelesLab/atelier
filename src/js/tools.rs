@@ -330,7 +330,7 @@ mod tests {
     }
 
     fn script(host: &mut Fake, code: &str, timeout_ms: u64) -> String {
-        let root = std::env::temp_dir();
+        let root = crate::testdir::root();
         let args = json!({ "code": code, "tools": true, "timeout_ms": timeout_ms });
         run(&root, &args, catalog(), host).unwrap()
     }

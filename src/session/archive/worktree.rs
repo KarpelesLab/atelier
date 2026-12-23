@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn excludes_unreadable_files_and_never_treats_revealed_paths_as_new() {
-        let root = std::env::temp_dir().join(super::super::id());
+        let root = crate::testdir::root().join(super::super::id());
         fs::create_dir_all(root.join("ignored")).unwrap();
         fs::create_dir_all(root.join("nested/.git")).unwrap();
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn distinguishes_relay_edits_from_later_native_cli_changes() {
-        let root = std::env::temp_dir().join(super::super::id());
+        let root = crate::testdir::root().join(super::super::id());
         fs::create_dir_all(&root).unwrap();
         let plain = root.join("plain");
         let formatted = root.join("formatted");

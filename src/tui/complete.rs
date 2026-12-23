@@ -478,7 +478,7 @@ mod tests {
 
     impl Tree {
         fn new(name: &str, files: &[&str]) -> Tree {
-            let dir = std::env::temp_dir()
+            let dir = crate::testdir::root()
                 .join(format!("atelier-complete-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for file in files {

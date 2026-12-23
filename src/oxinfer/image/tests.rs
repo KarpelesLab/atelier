@@ -16,7 +16,7 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn tempdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::testdir::root().join(format!(
         "atelier-oxinfer-{name}-{}-{}",
         std::process::id(),
         crate::claude::new_uuid()

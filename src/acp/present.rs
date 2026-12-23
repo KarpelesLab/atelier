@@ -411,7 +411,8 @@ mod tests {
 
     #[test]
     fn file_tools_say_where_and_what_they_change() {
-        let root = std::env::temp_dir().join(format!("atelier-acp-present-{}", std::process::id()));
+        let root =
+            crate::testdir::root().join(format!("atelier-acp-present-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let at = |name: &str| root.join(name).display().to_string();
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn the_todo_list_is_a_plan() {
-        let root = std::env::temp_dir().join(format!("atelier-acp-plan-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atelier-acp-plan-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         assert_eq!(plan(&root), None);
         let state = crate::state::dir(&root).unwrap();

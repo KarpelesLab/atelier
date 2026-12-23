@@ -649,7 +649,7 @@ mod tests {
     /// A project and a user-global agents directory of the test's own.
     fn dirs(name: &str) -> (PathBuf, PathBuf) {
         let base =
-            std::env::temp_dir().join(format!("atl-own-rules-{name}-{}", std::process::id()));
+            crate::testdir::root().join(format!("atl-own-rules-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (root, global) = (base.join("project"), base.join("user/atelier/agents"));
         std::fs::create_dir_all(&root).unwrap();

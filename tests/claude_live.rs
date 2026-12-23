@@ -8,17 +8,13 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fresh, empty project directory.
 fn project(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("atelier-claude-{tag}-{nanos}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    tmp::dir(tag)
 }
 
 /// `atelier --claude -p <prompt>` in `dir`, on Haiku, no auto-approval.

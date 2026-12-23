@@ -295,7 +295,7 @@ mod tests {
     /// 401) runs it again.
     #[test]
     fn a_key_command_is_cached_until_refreshed() {
-        let counter = std::env::temp_dir().join(format!(
+        let counter = crate::testdir::root().join(format!(
             "atelier-key-command-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

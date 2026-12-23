@@ -119,7 +119,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn project(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-sandbox-project-{name}-{}",
             std::process::id()
         ));

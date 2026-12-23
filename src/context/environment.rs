@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn always_returns_some_and_mentions_os() {
-        let dir = std::env::temp_dir().join(format!("atelier-env-test-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-env-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn reports_crate_name_and_edition_when_cargo_toml_present() {
-        let dir = std::env::temp_dir().join(format!("atelier-env-cargo-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-env-cargo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

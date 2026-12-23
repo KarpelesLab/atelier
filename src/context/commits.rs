@@ -34,7 +34,8 @@ mod tests {
 
     #[test]
     fn non_git_dir_returns_none() {
-        let dir = std::env::temp_dir().join(format!("atelier-commits-test-{}", std::process::id()));
+        let dir =
+            crate::testdir::root().join(format!("atelier-commits-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -47,7 +48,7 @@ mod tests {
     #[test]
     fn git_repo_with_commits_returns_log() {
         let dir =
-            std::env::temp_dir().join(format!("atelier-commits-git-test-{}", std::process::id()));
+            crate::testdir::root().join(format!("atelier-commits-git-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

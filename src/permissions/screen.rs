@@ -344,7 +344,7 @@ pub(crate) mod testing {
 
     impl Project {
         pub(crate) fn with(name: &str, files: &[(&str, &str)]) -> Project {
-            let dir = std::env::temp_dir()
+            let dir = crate::testdir::root()
                 .join(format!("atelier-screened-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for (path, text) in files {

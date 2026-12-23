@@ -439,7 +439,7 @@ mod tests {
     use super::*;
 
     fn tempdir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-test-filter-{}-{}-{}",
             name,
             std::process::id(),

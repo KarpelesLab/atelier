@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn notices_and_reports_are_project_scoped_and_discarded_with_the_session() {
         let supervisor = Supervisor::new(1);
-        let project = std::env::temp_dir().join("atelier-worker-notice");
+        let project = crate::testdir::root().join("atelier-worker-notice");
         let unrelated = project.join("other");
         let started = supervisor
             .submit(

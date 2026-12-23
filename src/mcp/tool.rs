@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn a_result_past_the_budget_is_saved_and_cut_to_head_and_tail() {
-        let root = std::env::temp_dir().join(format!("atelier-mcp-spill-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atelier-mcp-spill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 

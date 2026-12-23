@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn chained_edits_and_deletions_restore_and_roll_back() {
-        let root = std::env::temp_dir().join(super::super::id());
+        let root = crate::testdir::root().join(super::super::id());
         let archive = Archive(root.join("store"));
         fs::create_dir(&root).unwrap();
         let path = root.join("notes");
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_unsafe_paths_and_rechecks_after_preview() {
-        let root = std::env::temp_dir().join(super::super::id());
+        let root = crate::testdir::root().join(super::super::id());
         let archive = Archive(root.join("store"));
         fs::create_dir(&root).unwrap();
         let hash = archive.put(b"initial").unwrap();

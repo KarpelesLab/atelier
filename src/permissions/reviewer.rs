@@ -1048,7 +1048,7 @@ mod tests {
 
     #[test]
     fn a_policy_file_replaces_the_built_in_policy_and_is_read_once() {
-        let dir = std::env::temp_dir().join(format!("atelier-reviewer-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-reviewer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("policy.md"), "ONLY ALLOW cargo test.").unwrap();
         let custom = setup(ReviewerSettings {
@@ -1135,7 +1135,7 @@ mod tests {
 
     #[test]
     fn the_audit_log_gets_a_line_per_verdict() {
-        let dir = std::env::temp_dir().join(format!("atelier-audit-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-audit-{}", std::process::id()));
         let file = dir.join("state/atelier/approvals.jsonl");
         let long = format!(
             r#"{{"command":"echo {}"}}"#,

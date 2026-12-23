@@ -604,7 +604,7 @@ mod tests {
     /// cutoff and skips what isn't a record.
     #[test]
     fn the_log_round_trips_by_month() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-usage-test-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

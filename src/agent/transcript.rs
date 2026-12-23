@@ -157,7 +157,7 @@ mod tests {
             crate::provider::Provider::from_env("http://127.0.0.1:9/v1".into(), None),
             "m".into(),
         );
-        let root = std::env::temp_dir().join("atl-transcript-unused");
+        let root = crate::testdir::root().join("atl-transcript-unused");
         let trust = crate::trust::testing::open(&root);
         Session::new(
             cfg,

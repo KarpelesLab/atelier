@@ -718,7 +718,8 @@ pub(crate) mod testutil {
 
     /// An empty token store in a fresh temp directory.
     pub(crate) fn temp_store(name: &str) -> TokenStore {
-        let dir = std::env::temp_dir().join(format!("atl-mcp-oauth-{name}-{}", std::process::id()));
+        let dir =
+            crate::testdir::root().join(format!("atl-mcp-oauth-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         TokenStore::at(dir.join("atelier/mcp-auth.json"))
     }

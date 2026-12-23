@@ -242,8 +242,10 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str) -> Bench {
-        let dir = std::env::temp_dir().join(format!("atl-local-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // In this test process's directory, which goes when the process does.
+        #[path = "support/tmp.rs"]
+        mod tmp;
+        let dir = tmp::dir(name);
         std::fs::create_dir_all(dir.join("work")).unwrap();
         let bench = Bench { dir };
         bench.oxinfer("oxinfer", "0.0.16");

@@ -558,8 +558,8 @@ pub(crate) mod testutil {
     /// A fresh project root and global directory under the system temp dir
     /// (never the real home), and a store over them.
     pub fn store(name: &str) -> (Store, PathBuf, PathBuf) {
-        let base =
-            std::env::temp_dir().join(format!("atelier-memory-test-{name}-{}", std::process::id()));
+        let base = crate::testdir::root()
+            .join(format!("atelier-memory-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (root, global) = (base.join("project"), base.join("global"));
         std::fs::create_dir_all(&root).unwrap();

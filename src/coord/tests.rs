@@ -21,7 +21,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("atl-coord-{name}-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atl-coord-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }

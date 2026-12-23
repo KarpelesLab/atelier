@@ -3105,7 +3105,7 @@ mod tests {
     /// both as `read` has them.
     #[test]
     fn a_walk_reads_files_and_links_as_read_does() {
-        let dir = std::env::temp_dir().join(format!("atelier-perm-walk-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-perm-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("real")).unwrap();
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
@@ -3438,7 +3438,7 @@ mod tests {
     impl Gate {
         fn new(name: &str, permissions: Permissions) -> Self {
             let dir =
-                std::env::temp_dir().join(format!("atelier-perm-{name}-{}", std::process::id()));
+                crate::testdir::root().join(format!("atelier-perm-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self {
                 trust: crate::trust::testing::open(&dir),

@@ -174,7 +174,7 @@ mod tests {
     use crate::provider::Message;
 
     fn tmpdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-session-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

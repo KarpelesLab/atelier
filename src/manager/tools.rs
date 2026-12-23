@@ -2473,7 +2473,7 @@ mod tests {
 
     #[test]
     fn arguments_are_checked_before_anything_is_done() {
-        let root = std::env::temp_dir();
+        let root = crate::testdir::root();
         let run = |op: Op, args: Value| {
             let tool = tool(op, Policy::default());
             tool.run(&root, &args, &mut || false)

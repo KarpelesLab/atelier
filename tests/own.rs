@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -274,14 +274,11 @@ impl Drop for Project {
 }
 
 fn project(name: &str) -> Project {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    // Short: the owner's socket goes in a directory beside it.
-    let dir = std::env::temp_dir().join(format!("atl-own-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Project(dir)
+    // In this test process's directory, which goes when the process does,
+    // under a short name: the owner's socket goes in a directory beside it.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    Project(tmp::dir(name))
 }
 
 /// Where the coordinator of the project in `dir` is, and its owners'

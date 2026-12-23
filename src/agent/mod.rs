@@ -4239,7 +4239,8 @@ mod tests {
         pub(super) fn start(name: &str) -> Self {
             // scratch_session(name) clears its project before each test.
             // Keep the live coordinator socket outside that directory.
-            let dir = std::env::temp_dir().join(format!("atl-peers-{name}-{}", std::process::id()));
+            let dir =
+                crate::testdir::root().join(format!("atl-peers-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = coord::daemon::Config {
                 dir: dir.clone(),
@@ -4440,7 +4441,7 @@ mod tests {
 
     #[test]
     fn nested_instructions_come_with_the_first_result_from_a_directory() {
-        let root = std::env::temp_dir().join(format!("atl-agent-nested-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-agent-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("web")).unwrap();
         std::fs::write(root.join("AGENTS.md"), "ROOT rules").unwrap();
@@ -4518,7 +4519,7 @@ mod tests {
 
     /// A session on the built-in tools in a scratch directory.
     pub(super) fn scratch_session(name: &str) -> (Session, PathBuf) {
-        let root = std::env::temp_dir().join(format!("atl-agent-{name}-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-agent-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let session = Session::new(
@@ -5299,7 +5300,7 @@ mod tests {
         use crate::mcp::oauth::testutil::{browser, fake_auth, temp_store};
 
         let fake = fake_auth();
-        let root = std::env::temp_dir().join(format!("atl-agent-oauth-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-agent-oauth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut settings = Settings::default();

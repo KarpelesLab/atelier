@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_file_change_carries_its_paths_kind_and_diff() {
-        let root = std::env::temp_dir().join("atelier-events-root");
+        let root = crate::testdir::root().join("atelier-events-root");
         let change = |before: Side, after: Side| FileChange {
             path: root.join("src").join("a.txt"),
             before,

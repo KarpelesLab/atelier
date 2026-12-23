@@ -581,7 +581,7 @@ mod tests {
     }
 
     fn session(name: &str, tools: ToolRegistry) -> (Session, PathBuf) {
-        let root = std::env::temp_dir().join(format!("atl-batch-{name}-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-batch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut session = Session::new(

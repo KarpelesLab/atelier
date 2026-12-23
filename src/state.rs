@@ -86,26 +86,14 @@ fn base() -> Option<PathBuf> {
 
 /// In unit tests: a directory of this test process's own, whatever the
 /// environment says — tests run in parallel in one process and none may
-/// write under the real home. Directories left by test processes that are
-/// gone are removed on the way.
+/// write under the real home. It is in the process's test directory
+/// (`crate::testdir`), and goes with it.
 #[cfg(test)]
 fn base() -> Option<PathBuf> {
     use std::sync::OnceLock;
-    const PREFIX: &str = "atelier-test-state-";
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     let base = BASE.get_or_init(|| {
-        let tmp = std::env::temp_dir();
-        for entry in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let pid = name.to_str().and_then(|n| n.strip_prefix(PREFIX));
-            if let Some(pid) = pid
-                && Path::new("/proc/self").exists()
-                && !Path::new("/proc").join(pid).exists()
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        let dir = tmp.join(format!("{PREFIX}{}", std::process::id()));
+        let dir = crate::testdir::root().join("state");
         std::fs::create_dir_all(&dir).expect("a state directory for the tests");
         dir.canonicalize()
             .expect("resolving the tests' state directory")
@@ -277,7 +265,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::testdir::root().join(format!(
             "atelier-test-statedir-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

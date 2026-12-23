@@ -663,8 +663,8 @@ mod tests {
     /// A fresh project root and global agents directory under the system
     /// temp dir — never the real home — and what removes them.
     fn dirs(name: &str) -> (PathBuf, PathBuf, Cleared) {
-        let base =
-            std::env::temp_dir().join(format!("atelier-agents-test-{name}-{}", std::process::id()));
+        let base = crate::testdir::root()
+            .join(format!("atelier-agents-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (root, global) = (base.join("project"), base.join("global"));
         std::fs::create_dir_all(&root).unwrap();

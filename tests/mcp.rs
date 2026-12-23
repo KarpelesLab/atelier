@@ -20,7 +20,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -263,13 +262,10 @@ impl Drop for Project {
 
 /// A fresh project directory holding `settings` as its `atelier.toml`.
 fn project(name: &str, settings: &str) -> Project {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("atelier-mcp-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the project directory");
+    // In this test process's directory, which goes when the process does.
+    #[path = "support/tmp.rs"]
+    mod tmp;
+    let dir = tmp::dir(name);
     std::fs::write(dir.join("atelier.toml"), settings).expect("write atelier.toml");
     Project(dir)
 }

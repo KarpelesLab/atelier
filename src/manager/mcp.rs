@@ -261,7 +261,7 @@ mod tests {
         let served = Served {
             tools: &tools::registry(policy),
             guide: &tools::guide(policy),
-            root: &std::env::temp_dir(),
+            root: &crate::testdir::root(),
         };
         let mut output = Vec::new();
         let incoming = lines(io::Cursor::new(input.to_string()));

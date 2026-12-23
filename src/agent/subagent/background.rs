@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn rules_alone_decide_and_what_would_ask_is_denied() {
-        let root = std::env::temp_dir().join(format!("atl-bg-rules-{}", std::process::id()));
+        let root = crate::testdir::root().join(format!("atl-bg-rules-{}", std::process::id()));
         // Decided under the rules given and no others (not the real user's).
         let decide = |mode: Mode, allow: &[&str], deny: &[&str], tool: &str, arguments: &str| {
             let rules = rules(mode, Place::new(&root, None), allow, &[], deny);
