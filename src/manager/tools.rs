@@ -331,7 +331,8 @@ impl ManagerTool {
                  must be idle: a turn starts, and this returns its number at once without \
                  waiting for the reply (session_wait, then session_read). If a turn is \
                  running the prompt is refused and nothing is sent. Set `steer` to add the \
-                 text to the turn in progress instead: the model takes it at its next step. \
+                 text to the turn in progress instead: the model takes it at its next step, \
+                 and if the turn ends before that, the text runs as a prompt of its own. \
                  Steering is refused when no turn is running. The text is sent literally: a \
                  leading `/` is not a command. Only a session with `full` access takes work.",
                 json!({
@@ -355,11 +356,12 @@ impl ManagerTool {
             ),
             Op::Interrupt => (
                 "Stop the turn in progress in one session, as Ctrl-C at its terminal does. \
-                 The stop is requested, not instant: the turn ends at its next opportunity (a \
-                 tool call already running finishes first), a question or approval it was \
-                 waiting on is cancelled, background jobs keep running, and what the model \
-                 had said so far stays in the conversation. Refused when no turn is running. \
-                 Only a session with `full` access can be interrupted.",
+                 The stop is requested, not instant: the turn ends at its next opportunity, \
+                 and session_wait says when. A question or tool approval the turn was \
+                 waiting on is declined. A shell command it is running is killed where the \
+                 session runs its commands on a terminal (terminal and managed sessions); a \
+                 REPL session lets the command finish first. Refused when no turn is \
+                 running. Only a session with `full` access can be interrupted.",
                 json!({ "session": { "type": "string", "description": SESSION } }),
                 json!(["session"]),
             ),
@@ -458,7 +460,8 @@ impl ManagerTool {
                  one call and asks again next time. `always` runs it and has the session save \
                  the narrowest permission rule that allows such calls, in `[permissions] \
                  allow` of that project's atelier.toml: a lasting change to the project, \
-                 which later sessions there follow without asking. `deny` refuses: the model \
+                 which later sessions there follow without asking (where no narrow rule \
+                 fits the call, it runs once and nothing is saved). `deny` refuses: the model \
                  is told the user said no, and can adapt. Approve what the operator asked \
                  for or would plainly allow; when in doubt, deny, or leave the request \
                  pending and ask them. Name the request by its id, so that a decision never \
@@ -506,9 +509,12 @@ impl ManagerTool {
         // (`steer`, `skip_pending`).
         let (_, properties, _) = self.manual();
         let known = properties.as_object().cloned().unwrap_or_default();
+        // A decision sent while approvals are the operator's is answered
+        // with why it does not count, not with a complaint about its form.
+        let kept = |key: &str| self.op == Op::Approve && matches!(key, "request" | "decision");
         if let Some(stray) = args.as_object().and_then(|given| {
             let mut given = given.keys();
-            given.find(|key| !known.contains_key(*key))
+            given.find(|key| !known.contains_key(*key) && !kept(key))
         }) {
             let takes: Vec<&str> = known.keys().map(String::as_str).collect();
             match takes.is_empty() {
@@ -717,6 +723,13 @@ impl Access {
                  answer its questions and approvals (session_answer, session_approve) but \
                  cannot send it work, steer, interrupt or close it. Nothing was done",
                 clean(&entry.kind)
+            ),
+            // A one-shot run, a subagent's process: on the board, with no
+            // session of its own to share.
+            Access::View if entry.live.is_none() => anyhow!(
+                "{who} is view only: it has no session of its own to share (a one-shot run \
+                 or a subagent's process), and nothing can be sent to it or answered for it \
+                 from here. Nothing was done"
             ),
             Access::View => anyhow!(
                 "{who} is view only: this {} session has its own controller, and nothing can \
@@ -1116,8 +1129,8 @@ impl Shared {
         let managed = (entry.live.as_ref()).filter(|l| l.record.kind == own::Kind::Managed);
         let Some(live) = managed else {
             bail!(
-                "{} is a {} session: only a managed session (one Manager or session_start \
-                 started) can be closed from here. Nothing was done",
+                "{} is not a managed session (its kind is {}): only a session that Manager \
+                 or session_start started can be closed from here. Nothing was done",
                 who(entry),
                 clean(&entry.kind)
             );
@@ -1527,7 +1540,8 @@ fn send(base: &Path, args: &Value) -> Result<String> {
     link.close();
     match sent {
         Ok(result) if steer => Ok(format!(
-            "Added to turn {} of {who}: the model takes it at its next step ({} waiting).",
+            "Added to turn {} of {who}: the model takes it at its next step, or as a prompt \
+             of its own if the turn ends first ({} waiting).",
             result["turn"], result["queued"]
         )),
         Ok(result) => Ok(format!(
