@@ -116,6 +116,7 @@ mod host;
 mod input;
 mod line;
 pub(crate) mod manager;
+mod screen;
 mod term;
 mod workers;
 
@@ -275,6 +276,7 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
         let guard = RawGuard::enable()?;
         crate::own::on_forced_exit(|| {
             let mut out = io::stdout();
+            let _ = write!(out, "{}", screen::forced_exit());
             let _ = write!(out, "{}{}\r\n", term::RESET, term::SHOW_CURSOR);
             let _ = out.flush();
             term::restore();
@@ -427,7 +429,7 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
         {
             // The alternate screen belongs to this terminal. Attached
             // clients get the same information in the command transcript.
-            if let Err(e) = workers::run(&mut session, &mut r) {
+            if let Err(e) = screen::workers(&mut r, &mut session) {
                 TuiUi { r: &mut r }.info(&format!("{e:#}").replace(char::is_control, " "));
             }
             agent::Dispatch::Handled
@@ -482,12 +484,9 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
                         "(edit atelier.toml or use /model, /review; the TUI has a full editor)",
                     );
                 }
-                None => {
-                    config::run(&mut session)?;
-                    r.status = build_status(&session, turn);
-                    host::publish(&session);
-                    r.refresh()?;
-                }
+                // It goes up and the loop goes on behind it (see
+                // `screen`): what it changes is saved when it is left.
+                None => screen::config(&mut r, &session)?,
             },
             outcome @ (agent::Dispatch::Prompt | agent::Dispatch::Expanded(_)) => {
                 // A command that stands for a prompt sends what it expanded
@@ -543,6 +542,7 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
         }
     }
     // The terminal as it was found, then the last word.
+    screen::shut(&mut r, &mut session);
     r.refresh()?;
     drop(guard);
     if let Some(by) = taken {
@@ -656,6 +656,8 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
         if crate::own::yielding().is_some() {
             return Ok(Idle::Yield);
         }
+        // What a full screen of this terminal's left for the session.
+        screen::settle(r, session, turn)?;
         // What remotes asked for (see `host`); with one attached the
         // keyboard is waited on for less, since this is also how long
         // what it types waits.
@@ -711,8 +713,9 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
                 }
             }
             // Never under the user's fingers: not while a line is being
-            // typed, here or at a remote.
-            let typing = !r.editor.is_empty() || remote::typing();
+            // typed, here or at a remote, nor behind a screen of this
+            // terminal's (a remote at one of its own says it is typing).
+            let typing = !r.editor.is_empty() || r.screen.is_some() || remote::typing();
             if let Some(prompt) = session.idle_tick(typing, &mut TuiUi { r: &mut *r }) {
                 return Ok(Idle::Start(prompt));
             }
@@ -1454,6 +1457,11 @@ struct Renderer {
     /// What a session without a terminal had to say as it started, kept
     /// for the first front end that shows it (see [`Hosted`]).
     greeting: Vec<String>,
+    /// The full screen of this terminal's that is up: the keys are its
+    /// own, and nothing is drawn under it (see [`screen`]).
+    screen: Option<screen::Up>,
+    /// The settings screen that was left, for the idle loop to save.
+    settings: Option<config::Editing>,
 }
 
 impl Renderer {
@@ -1480,11 +1488,18 @@ impl Renderer {
             inbox: VecDeque::new(),
             turn_error: None,
             greeting: Vec::new(),
+            screen: None,
+            settings: None,
         }
     }
 
     fn poll(&mut self, wait: Duration) -> io::Result<Option<Event>> {
         match self.front {
+            // A full screen that is up has the keyboard (see `screen`).
+            Front::Terminal if self.screen.is_some() => {
+                screen::poll(self, wait)?;
+                return Ok(None);
+            }
             Front::Terminal => {
                 return Ok(match term::poll(wait)? {
                     // A question asked between turns is answered on the
@@ -1623,7 +1638,11 @@ impl Renderer {
                 // The model said the user will have to type. The keyboard
                 // is handed over at once only if nothing is being typed:
                 // a half-written message must not end up in a program.
-                if interactive && self.front == Front::Terminal && self.editor.is_empty() {
+                if interactive
+                    && self.front == Front::Terminal
+                    && self.editor.is_empty()
+                    && self.screen.is_none()
+                {
                     let _ = self.attach();
                 } else if interactive {
                     self.push_line(
@@ -1902,8 +1921,9 @@ impl Renderer {
             return Ok(());
         }
         // While a command has the keyboard the terminal is its to write
-        // on: there is no live region, and committed lines wait.
-        if self.attached() {
+        // on: there is no live region, and committed lines wait. So they
+        // do under a full screen of this terminal's.
+        if self.attached() || self.screen.is_some() {
             return Ok(());
         }
         let (width, height) = term::size().unwrap_or((80, 24));

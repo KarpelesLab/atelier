@@ -357,6 +357,18 @@ Fixed the off-by-one in `parser::nested`.
   and `/workers` is the [review screen](worker-review.md) there, the same
   way. The session goes on behind either screen, whose title says when a
   turn runs or an answer is waited for.
+- **A screen at the owner's terminal holds nothing up either.** While
+  `/config` or `/workers` is up there, what a remote asks is answered and
+  a turn it starts runs, as at any other time; the screen's title says so
+  (`a turn is running`, `⚠ the session waits for your answer: leave this
+  screen to give it`), and the transcript of what happened behind it is on
+  the terminal when the screen is left. What the screen itself needs of
+  the session waits for a turn that is running to end: settings changed on
+  a screen that was left during one are saved then (`· the settings are
+  saved when the turn ends`), and a list or a report asked for with `r` or
+  Enter is read then, the screen staying up until it is. No
+  [loop](loops.md) fires and no [wake](coordinator.md) starts a turn
+  while a screen is up, at the owner's terminal or at a remote.
 - **Leaving ends nothing**: quit, Ctrl-D, a closed terminal, a killed
   remote — the session, the turn in progress and everything it runs go on,
   and the owner's transcript notes `· remote 2 detached`. The last line on

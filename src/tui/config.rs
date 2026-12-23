@@ -1,19 +1,16 @@
 //! Full-screen configuration editor, shown on `/config` (alternate screen).
 //!
-//! # Contract (stable — the implementer owns `src/tui/config.rs`)
+//! # At the terminal that owns the session
 //!
-//! `run(session) -> Result<()>` takes over the terminal (enter the alternate
-//! screen; raw mode is already on via the caller's `RawGuard`), renders an
-//! editable list of settings, and returns when the user saves & exits (Esc /
-//! `q`) or cancels. Read live values from the `Session` accessors
-//! (`config().model`, `auto_approve()`, `context_limit()`, `review_enabled()`,
-//! `preflight_enabled()`,
-//! `settings()`), and apply edits with the setters
-//! (`set_default_model`/`set_auto_approve`/`set_context_limit`/`set_review_enabled`/
-//! `set_preflight_enabled`),
-//! then `session.save_settings()`. The user backend is saved separately
-//! through `settings/set`. Restore the main screen on every exit path.
-//! Do not edit files outside `src/tui/`.
+//! [`Editing`] is the screen over the `Session`: an editable list of
+//! settings, read from the session's accessors when the screen opens
+//! (`config().model`, `auto_approve()`, `context_limit()`,
+//! `review_enabled()`, `preflight_enabled()`, `settings()`) and applied with
+//! its setters when the user leaves it (Esc / `q` / `s`), then
+//! `session.save_settings()`. The user backend is saved separately through
+//! `settings/set`. It is a screen one key at a time, not a loop: the
+//! interface goes on behind it — the remotes are served, a turn one of them
+//! starts runs — and hands it the keys (see [`super::screen`]).
 //!
 //! # At a remote
 //!
@@ -39,9 +36,8 @@ use serde_json::{Value, json};
 use crate::agent::Session;
 use crate::settings_api::{self, Kind, Spec};
 
-/// What goes on behind a full-screen screen. Nothing, at the terminal that
-/// owns the session: its loop stands still while a screen is up. At a
-/// remote the session goes on, and the screen is told.
+/// What goes on behind a full-screen screen: the session goes on, at a
+/// remote and at the terminal that owns it, and the screen is told.
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Behind {
     /// There is no session to show a screen of any more: close it.
@@ -299,13 +295,8 @@ fn edit(state: &mut State, behind: &mut dyn FnMut() -> Behind) -> Result<()> {
                 }
             }
             Some(Event::Resize) => draw(state)?,
-            // What is pasted is text for the field being edited, and none
-            // of the screen's keys.
             Some(Event::Paste(text)) => {
-                if state.editing.is_some() {
-                    for c in text.chars().filter(|c| !c.is_control()) {
-                        handle_key(state, Key::Char(c));
-                    }
+                if paste(state, &text) {
                     draw(state)?;
                 }
             }
@@ -319,36 +310,81 @@ fn edit(state: &mut State, behind: &mut dyn FnMut() -> Behind) -> Result<()> {
     }
 }
 
-/// Run the full-screen settings editor. Reads live values from the `Session`,
-/// lets the user edit them, applies the changes via the setters and persists
-/// them on exit. The alternate screen is always restored (see [`ScreenGuard`]).
-pub fn run(session: &mut Session) -> Result<()> {
-    // The guard owns the alternate screen for the whole function: any `?` below
-    // still runs its `Drop`, so the user never gets stuck in the alt screen.
-    let _guard = ScreenGuard::enter()?;
-
-    let before = State::from_session(session);
-    let mut state = before.clone();
-    edit(&mut state, &mut Behind::default)?;
-
-    if state.backend != before.backend
-        && let Err(e) = settings_api::set(
-            session,
-            &std::env::current_dir()?,
-            &serde_json::json!({"key":"defaults.backend", "value":state.backend}),
-        )
-    {
-        report_save_error(&anyhow::anyhow!(e.message));
+/// What is pasted is text for the field being edited, and none of the
+/// screen's keys. Returns whether it changed anything.
+fn paste(state: &mut State, text: &str) -> bool {
+    if state.editing.is_none() {
+        return false;
     }
-    // A save failure is surfaced on the (still-alternate) screen rather than
-    // panicking or bubbling up; the guard restores the main screen on return.
-    if apply(session, &state, &before)
-        && let Err(e) = session.save_settings()
-    {
-        report_save_error(&e);
+    for c in text.chars().filter(|c| !c.is_control()) {
+        handle_key(state, Key::Char(c));
+    }
+    true
+}
+
+/// The settings screen of the terminal that owns the session, between two
+/// keys: the live values as they were read from the `Session` when it
+/// opened, and as the user has edited them since. Whoever shows it holds
+/// the alternate screen (see [`ScreenGuard`]) and hands it the keys.
+pub(super) struct Editing {
+    state: State,
+    before: State,
+}
+
+impl Editing {
+    pub(super) fn open(session: &Session) -> Self {
+        let before = State::from_session(session);
+        Self {
+            state: before.clone(),
+            before,
+        }
     }
 
-    Ok(())
+    /// One key. Returns `true` when the user leaves the screen: what was
+    /// edited is then to be [saved](Self::save).
+    pub(super) fn key(&mut self, k: Key) -> bool {
+        handle_key(&mut self.state, k)
+    }
+
+    /// What was pasted, which is text for the field being edited. Returns
+    /// whether the screen is to be drawn again.
+    pub(super) fn paste(&mut self, text: &str) -> bool {
+        paste(&mut self.state, text)
+    }
+
+    /// What goes on behind the screen, for its title. Returns whether that
+    /// is news, and the screen to be drawn again.
+    pub(super) fn note(&mut self, note: Option<String>) -> bool {
+        let news = self.state.note != note;
+        self.state.note = note;
+        news
+    }
+
+    pub(super) fn draw(&self) -> io::Result<()> {
+        draw(&self.state)
+    }
+
+    /// Apply what was changed to the session and persist it, as leaving
+    /// the screen does. Returns what could not be saved, one line each.
+    pub(super) fn save(self, session: &mut Session) -> Vec<String> {
+        let Self { state, before } = self;
+        let mut failed = Vec::new();
+        if state.backend != before.backend
+            && let Err(e) = settings_api::set(
+                session,
+                &std::env::current_dir().unwrap_or_default(),
+                &serde_json::json!({"key":"defaults.backend", "value":state.backend}),
+            )
+        {
+            failed.push(format!("failed to save settings: {}", e.message));
+        }
+        if apply(session, &state, &before)
+            && let Err(e) = session.save_settings()
+        {
+            failed.push(format!("failed to save settings: {e:#}"));
+        }
+        failed
+    }
 }
 
 /// What a remote's screen changed, as what to ask of the session's owner.
@@ -620,25 +656,6 @@ fn pad_to(s: &str, width: usize) -> String {
         out.push_str(&" ".repeat(width - len));
     }
     out
-}
-
-/// Surface a save error onto the alternate screen and wait for a keypress, so
-/// the user isn't dropped back with a silent failure. Best-effort; ignores I/O
-/// errors (the guard still restores the main screen).
-fn report_save_error(e: &anyhow::Error) {
-    let mut out = io::stdout();
-    let msg = format!(" ! failed to save settings: {e}  (press any key)");
-    let _ = write!(
-        out,
-        "{}{}{}{msg}{}",
-        term::move_to(0, 0),
-        term::CLEAR_LINE,
-        term::REVERSE,
-        term::RESET
-    );
-    let _ = out.flush();
-    // Consume one key so the message is readable; tolerate read failures.
-    while let Ok(Event::Resize) = term::read() {}
 }
 
 #[cfg(test)]

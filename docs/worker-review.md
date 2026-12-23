@@ -24,6 +24,12 @@ The action keys put a command in the input line. Review it before you
 press Enter. For a test, append the shell command to run. Refreshing is
 manual because a read can trigger your approval rules and hooks.
 
+The session goes on behind the screen, and its header says when a turn
+runs there or an answer is waited for (another terminal
+[attached to the session](sessions.md#remote-control) may have started
+the turn). A list or a report asked for while a turn runs is read when the
+turn has ended.
+
 ## Line commands
 
 Use these in the TUI, line REPL or an attached session. `/workers list`

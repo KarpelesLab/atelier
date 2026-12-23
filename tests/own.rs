@@ -666,9 +666,14 @@ impl Term {
         self.child.id()
     }
 
+    /// Everything the terminal was sent, escape sequences included.
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+
     /// Everything the terminal was sent, less the escape sequences.
     fn text(&self) -> String {
-        let raw = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+        let raw = self.raw();
         let mut out = String::new();
         let mut chars = raw.chars().peekable();
         while let Some(c) = chars.next() {
@@ -3259,6 +3264,154 @@ fn a_remote_terminal_edits_the_settings_on_a_screen_of_its_own() {
     assert_eq!(owner.exit(), 0);
 }
 
+/// `git` in `dir`, with an identity of the test's and none of the
+/// machine's configuration.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("HOME", dir.with_extension("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Make `dir` a repository on `main` with one commit, and return what a
+/// worker will have made of it: a second commit ("add the second note"),
+/// which the checkout does not have.
+fn a_workers_commit(dir: &Path) -> String {
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("notes"), "one\n").unwrap();
+    git(dir, &["add", "notes"]);
+    git(dir, &["commit", "-qm", "start"]);
+    std::fs::write(dir.join("notes"), "one\ntwo\n").unwrap();
+    git(dir, &["commit", "-qam", "add the second note"]);
+    let result = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["reset", "-q", "--hard", "HEAD~1"]);
+    result
+}
+
+/// A full screen at the terminal that owns the session takes the terminal,
+/// not the session. What remotes ask is answered while it is up; a turn one
+/// of them starts runs behind it, and the screen's title says so; what was
+/// said meanwhile is the transcript the owner finds on leaving it; and what
+/// the screen needs of the session — the settings saved, the list read
+/// again — is done once the session is free.
+#[test]
+fn a_screen_at_the_owners_terminal_does_not_hold_the_remotes() {
+    let dir = project("behind");
+    let say = dir.join("say");
+    let mock = Mock::start(Arc::new(move |n, body, stream| {
+        let said = last_user(body);
+        if said.contains("hold") && !after_tool(body) {
+            let _ = stream.write_all(&gated_bash(&format!("call_{n}")));
+            return;
+        }
+        // An answer that comes when the test says.
+        while said.contains("think") && !say.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = stream.write_all(&answer("done behind the screen"));
+    }));
+    let result = a_workers_commit(&dir);
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    let mut remote = Remote::attach(&dir, false);
+    let setting = |remote: &mut Remote, key: &str| {
+        let settings = remote.result("settings/get", json!({}));
+        let entries = settings["settings"].as_array().expect("the settings");
+        let entry = entries.iter().find(|e| e["key"] == key).expect(key);
+        entry["value"].clone()
+    };
+    let release = |remote: &mut Remote, gate: &str| {
+        std::fs::write(dir.join(gate), "").unwrap();
+        let (text, ended) = remote.turn();
+        assert_eq!(text, "done behind the screen");
+        assert_eq!(ended["status"], "completed", "{ended}");
+    };
+
+    // The settings screen: a query, a setting read, a command and a turn
+    // are served behind it.
+    owner.line("/config");
+    owner.wait_for("atelier · settings · active backend openai");
+    assert_eq!(setting(&mut remote, "review.enabled"), false);
+    assert!(remote.result("session/history", json!({}))["items"].is_array());
+    let ran = remote.result("command/run", json!({ "line": "/help" }));
+    assert_eq!(ran, json!({ "handled": true, "kind": "handled" }));
+    remote.result("turn/start", json!({ "text": "hold" }));
+    wait_until("the command to start", || dir.join("started").exists());
+    owner.wait_for("· a turn is running");
+    // Nothing is drawn under the screen.
+    let echoed = format!("› hold  ← remote {}", remote.number);
+    assert!(!owner.text().contains(&echoed), "{}", owner.text());
+    // Left in the middle of the turn — with the review mode switched on —
+    // the owner finds what happened, and the settings are saved once the
+    // session is its own again.
+    owner.keys(b"jjj q");
+    owner.wait_for(&echoed);
+    owner.wait_for("· the settings are saved when the turn ends");
+    assert_eq!(
+        remote.call("settings/get", json!({}))["error"]["code"],
+        -32001
+    );
+    release(&mut remote, "go");
+    owner.wait_for("done behind the screen");
+    wait_until("the settings to be saved", || {
+        setting(&mut remote, "review.enabled") == true
+    });
+    let saved = std::fs::read_to_string(dir.join("atelier.toml")).unwrap_or_default();
+    assert!(saved.contains("[review]"), "{saved}");
+
+    // The review screen: the list is asked for again during a turn, and
+    // read when the turn is over — the screen is up again, with the
+    // result that came meanwhile.
+    let ran = remote.result("command/run", json!({ "line": "/mode delegate" }));
+    assert_eq!(ran["handled"], true, "{ran}");
+    owner.wait_for("mode: delegate");
+    owner.line("/workers");
+    owner.wait_for("Azusa workers  ·  main");
+    owner.wait_for("No jobs or Git results yet.");
+    let asked = mock.requests();
+    remote.result("turn/start", json!({ "text": "think" }));
+    wait_until("the request to reach the model", || mock.requests() > asked);
+    owner.wait_for("local changes  ·  a turn is running");
+    git(
+        &dir,
+        &["update-ref", &format!("refs/atelier/workers/{id}"), &result],
+    );
+    owner.keys(b"r");
+    owner.wait_for("a turn is running: what you asked for is read when it ends");
+    assert!(!owner.text().contains("add the second note"));
+    release(&mut remote, "say");
+    owner.wait_for("add the second note");
+    // And a remote reads the same list while the screen shows it.
+    let list = remote.result("workers/list", json!({}));
+    assert!(list["results"].as_str().unwrap().starts_with(id), "{list}");
+    assert!(alive(owner.pid()));
+
+    // The session ended from elsewhere while a screen is up: the terminal
+    // is given back as it was found, out of the alternate screen.
+    owner.keys(b"q");
+    let shown = drawn(&owner, "atelier · settings");
+    owner.line("/config");
+    owner.wait_times("atelier · settings", shown + 1);
+    remote.result("session/stop", json!({}));
+    assert_eq!(owner.exit(), 0);
+    let raw = owner.raw();
+    assert_eq!(
+        raw.matches("\x1b[?1049h").count(),
+        raw.matches("\x1b[?1049l").count(),
+        "{}",
+        owner.text()
+    );
+    assert!(raw.rfind("\x1b[?1049l") > raw.rfind("\x1b[?1049h"));
+    owner.wait_for("this session was stopped");
+}
+
 /// The review screen of Azusa's jobs and results is every terminal's own
 /// too: at a remote the list and the reports are read by the owner, and
 /// the action chosen on the screen is a line to send like any other.
@@ -3266,28 +3419,8 @@ fn a_remote_terminal_edits_the_settings_on_a_screen_of_its_own() {
 fn a_remote_terminal_reviews_the_workers_on_a_screen_of_its_own() {
     let mock = echo();
     let dir = project("review");
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(&*dir)
-            .env("HOME", dir.with_extension("home"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    git(&["init", "-q", "-b", "main"]);
-    std::fs::write(dir.join("notes"), "one\n").unwrap();
-    git(&["add", "notes"]);
-    git(&["commit", "-qm", "start"]);
-    // What a worker will have made: a commit the checkout does not have.
-    std::fs::write(dir.join("notes"), "one\ntwo\n").unwrap();
-    git(&["commit", "-qam", "add the second note"]);
-    let result = git(&["rev-parse", "HEAD"]);
-    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let git = |args: &[&str]| git(&dir, args);
+    let result = a_workers_commit(&dir);
     let id = "0123456789abcdef0123456789abcdef";
 
     let mut owner = Term::owner(&mock, &dir, &["--mode", "delegate"]);

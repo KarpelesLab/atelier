@@ -360,28 +360,33 @@ pub(super) fn ask_approval(ui: &mut TuiUi<'_>, tool: &str, arguments: &str) -> A
             remote::settle(asked.id, by, json!({ "decision": decision(approval) }));
         }
     };
-    loop {
+    // Said in the strip, and in the title of a screen that is up, as an
+    // approval a turn waits for is.
+    ui.r.approval_pending = true;
+    let approval = loop {
         if let Some((remote, approval)) = asked.as_ref().and_then(approval_from) {
             settle(Some(remote), &approval);
             let line = format!("  ↳ {} at remote {remote}", verdict(&approval));
             ui.r.push_line(line, true);
-            let _ = ui.r.refresh();
-            return approval;
+            break approval;
         }
         match ui.r.poll(super::KEY_POLL) {
             Ok(Some(Event::Key(k))) => {
                 if let Some(approval) = super::approval_key(k) {
                     settle(None, &approval);
-                    return approval;
+                    break approval;
                 }
             }
             Ok(_) => {}
             Err(_) => {
                 settle(None, &Approval::Deny);
-                return Approval::Deny;
+                break Approval::Deny;
             }
         }
-    }
+    };
+    ui.r.approval_pending = false;
+    let _ = ui.r.refresh();
+    approval
 }
 
 /// The same for a question asked between turns.

@@ -1056,6 +1056,13 @@ The model, auto-approve, context limit, review mode and
 saved in the project file when changed. The plain REPL prints a
 read-only summary of the active settings.
 
+The session goes on behind the screen: what another terminal attached to
+it asks is served, and the title says when a turn runs or an answer is
+waited for (see [Remote control](sessions.md#remote-control)). Leaving
+the screen saves; when a turn is running at that moment, once the turn
+has ended. A file that cannot be written is said in the transcript
+(`! failed to save settings: …`).
+
 A program driving atelier through [`atelier serve`](protocol.md) has no such
 screen: it reads the settings, with the file, variable or flag each value
 comes from, with [`settings/get`](protocol.md#settingsget), and changes the

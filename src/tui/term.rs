@@ -315,8 +315,6 @@ pub fn paste_marks(on: bool) {
 /// How long a lone ESC waits for the rest of an escape sequence before it
 /// counts as the Esc key.
 const ESC_WAIT: Duration = Duration::from_millis(25);
-/// How often a blocking [`read`] looks at the window size.
-const RESIZE_CHECK: Duration = Duration::from_millis(200);
 /// How long a paste may stall before what has arrived of it is taken for
 /// all of it: the mark that ends it was lost on the way.
 const PASTE_STALL: Duration = Duration::from_secs(2);
@@ -648,15 +646,6 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Event>> {
 /// Ctrl-C as `0x03`). Fails when the terminal's input ends.
 pub fn poll_raw(timeout: Duration) -> io::Result<Option<Raw>> {
     input().poll_raw(timeout)
-}
-
-/// The next event, however long it takes.
-pub fn read() -> io::Result<Event> {
-    loop {
-        if let Some(ev) = poll(RESIZE_CHECK)? {
-            return Ok(ev);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,20 +1,22 @@
 //! Browse jobs and Git results on a terminal. Tool calls, prompts
 //! and notifications stay on the normal screen, outside the screen guard.
 //!
-//! The screen is the same at the terminal that owns the session ([`run`])
-//! and at a remote of it ([`Review`], driven by [`super::client`]): a
-//! [`Panel`] over the three sections `/workers list` prints, which says
-//! after each look what it needs next ([`Step`]) — the list read again, a
-//! report, a command put in the input line. Only where that is read
-//! differs: from the session here, from its owner there (`workers/list`,
-//! `workers/view`).
+//! The screen is the same at the terminal that owns the session (driven
+//! by [`super::screen`]) and at a remote of it (driven by
+//! [`super::client`]): a [`Review`] over the three sections `/workers list`
+//! prints, which says after each look what it needs next ([`Step`]) — the
+//! list read again, a report, a command put in the input line. Only where
+//! that is read differs: from the session here, from its owner there
+//! (`workers/list`, `workers/view`). Either way the session goes on behind
+//! it: the remote's loop waits on the screen and looks behind it now and
+//! then ([`Review::step`]), the owner's hands it one key at a time
+//! ([`Review::key`]).
 
 use std::io::{self, Write};
 
 use super::config::{BEHIND_POLL, Behind, ScreenGuard};
+use super::pad_to;
 use super::term::{self, Event, Key};
-use super::{Renderer, Session, TuiUi, pad_to};
-use anyhow::Result;
 
 struct Entry {
     id: String,
@@ -187,6 +189,59 @@ impl Panel {
         line(rows.saturating_sub(1), term::REVERSE, keys)
     }
 
+    /// The rows a list or a report has to show itself in, and how far its
+    /// cursor goes — its selection, or the top of an open report.
+    fn extent(&self) -> (u16, u16, usize, usize) {
+        let (cols, rows) = term::size().unwrap_or((80, 24));
+        let height = usize::from(rows.saturating_sub(4)).max(1);
+        let max = self.detail.as_ref().map_or_else(
+            || self.entries.len().saturating_sub(1),
+            |lines| lines.len().saturating_sub(height),
+        );
+        (cols, rows, height, max)
+    }
+
+    /// Draw the screen as it is now, in the window as it is now.
+    fn paint(&mut self) -> io::Result<()> {
+        let (cols, rows, height, max) = self.extent();
+        self.scroll = self.scroll.min(max);
+        let mut out = io::stdout().lock();
+        self.draw(&mut out, cols, rows, height)?;
+        out.flush()
+    }
+
+    /// One key. `Some` when it is not the screen's own to serve: it closes
+    /// the screen, or asks for something to be read.
+    fn key(&mut self, k: Key) -> Option<Key> {
+        let (_, _, height, max) = self.extent();
+        self.scroll = self.scroll.min(max);
+        let cursor = if self.detail.is_some() {
+            &mut self.scroll
+        } else {
+            &mut self.index
+        };
+        match k {
+            Key::Esc if self.detail.is_some() => {
+                self.detail = None;
+                self.scroll = 0;
+                self.offset = 0;
+            }
+            Key::Down | Key::Char('j') => *cursor = (*cursor + 1).min(max),
+            Key::Up | Key::Char('k') => *cursor = cursor.saturating_sub(1),
+            Key::Ctrl('u') => *cursor = cursor.saturating_sub(height),
+            Key::Ctrl('d') => *cursor = (*cursor + height).min(max),
+            Key::Home => *cursor = 0,
+            Key::End => *cursor = max,
+            Key::Left if self.detail.is_some() => self.offset = self.offset.saturating_sub(16),
+            Key::Right if self.detail.is_some() => self.offset = self.offset.saturating_add(16),
+            Key::Esc | Key::Ctrl('c') | Key::Char('q' | 'r') => return Some(k),
+            Key::Enter if self.entry().is_some() => return Some(k),
+            _ if self.entry().is_some_and(|e| e.command(k).is_some()) => return Some(k),
+            _ => {}
+        }
+        None
+    }
+
     /// Leave the alternate screen for any operation that might trigger a
     /// permission prompt. An action shortcut only fills the input line.
     fn browse(&mut self, behind: &mut dyn FnMut() -> Behind) -> io::Result<Key> {
@@ -194,17 +249,8 @@ impl Panel {
         // Drawn again after a key or a resize, not after every wait.
         let mut stale = true;
         loop {
-            let (cols, rows) = term::size().unwrap_or((80, 24));
-            let height = usize::from(rows.saturating_sub(4)).max(1);
-            let max = self.detail.as_ref().map_or_else(
-                || self.entries.len().saturating_sub(1),
-                |lines| lines.len().saturating_sub(height),
-            );
-            self.scroll = self.scroll.min(max);
             if std::mem::replace(&mut stale, true) {
-                let mut out = io::stdout().lock();
-                self.draw(&mut out, cols, rows, height)?;
-                out.flush()?;
+                self.paint()?;
             }
             let k = match term::poll(BEHIND_POLL)? {
                 Some(Event::Key(k)) => k,
@@ -221,29 +267,8 @@ impl Panel {
                     continue;
                 }
             };
-            let cursor = if self.detail.is_some() {
-                &mut self.scroll
-            } else {
-                &mut self.index
-            };
-            match k {
-                Key::Esc if self.detail.is_some() => {
-                    self.detail = None;
-                    self.scroll = 0;
-                    self.offset = 0;
-                }
-                Key::Down | Key::Char('j') => *cursor = (*cursor + 1).min(max),
-                Key::Up | Key::Char('k') => *cursor = cursor.saturating_sub(1),
-                Key::Ctrl('u') => *cursor = cursor.saturating_sub(height),
-                Key::Ctrl('d') => *cursor = (*cursor + height).min(max),
-                Key::Home => *cursor = 0,
-                Key::End => *cursor = max,
-                Key::Left if self.detail.is_some() => self.offset = self.offset.saturating_sub(16),
-                Key::Right if self.detail.is_some() => self.offset = self.offset.saturating_add(16),
-                Key::Esc | Key::Ctrl('c') | Key::Char('q' | 'r') => return Ok(k),
-                Key::Enter if self.entry().is_some() => return Ok(k),
-                _ if self.entry().is_some_and(|e| e.command(k).is_some()) => return Ok(k),
-                _ => {}
+            if let Some(k) = self.key(k) {
+                return Ok(k);
             }
         }
     }
@@ -277,37 +302,13 @@ impl Panel {
     }
 }
 
+/// The screen, between two things read for it: the caller reads what a
+/// [`Step`] names — from the session, or from its owner (`workers/list`,
+/// `workers/view`) — on the normal screen, where a prompt that reading
+/// causes can be answered, and comes back with it.
+///
 /// Each refresh is explicit. Repeated polling would repeatedly trigger
 /// pre-tool hooks and any permission prompts the user configured.
-pub(super) fn run(session: &mut Session, r: &mut Renderer) -> Result<()> {
-    let mut panel = Panel::new(session.worker_overview(&mut TuiUi { r })?, None);
-    loop {
-        match panel.step(&mut Behind::default)? {
-            Step::Close => return Ok(()),
-            Step::Refresh(selected) => {
-                panel = Panel::new(
-                    session.worker_overview(&mut TuiUi { r })?,
-                    selected.as_deref(),
-                );
-            }
-            Step::Fill(command) => {
-                for ch in command.chars() {
-                    r.editor.insert(ch);
-                }
-                return Ok(());
-            }
-            Step::Open { view, id } => {
-                let report = session.worker_detail(view, &id, &mut TuiUi { r })?;
-                panel.report(&report);
-            }
-        }
-    }
-}
-
-/// The screen at a remote, between two things its owner is asked for: the
-/// caller reads what a [`Step`] names (`workers/list`, `workers/view`) on
-/// the normal screen, where a prompt that reading causes can be answered,
-/// and comes back with it.
 pub(super) struct Review(Panel);
 
 impl Review {
@@ -326,6 +327,26 @@ impl Review {
     /// says what the session does meanwhile.
     pub(super) fn step(&mut self, behind: &mut dyn FnMut() -> Behind) -> io::Result<Step> {
         self.0.step(behind)
+    }
+
+    /// The same one key at a time, for a caller that holds the alternate
+    /// screen itself and has other things to look at between two keys:
+    /// what the key asks for, when it is not the screen's own to serve.
+    pub(super) fn key(&mut self, k: Key) -> Option<Step> {
+        let key = self.0.key(k)?;
+        Some(self.0.asked(key))
+    }
+
+    /// What goes on behind the screen, for its header. Returns whether
+    /// that is news, and the screen to be drawn again.
+    pub(super) fn note(&mut self, note: Option<String>) -> bool {
+        let news = self.0.note != note;
+        self.0.note = note;
+        news
+    }
+
+    pub(super) fn draw(&mut self) -> io::Result<()> {
+        self.0.paint()
     }
 }
 
