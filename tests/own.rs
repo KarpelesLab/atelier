@@ -3280,15 +3280,22 @@ fn a_remote_terminal_is_typed_at_and_interrupts_like_the_owners() {
     wait_until("the command to start", || dir.join("started").exists());
     remote.line("one more thing");
     owner.wait_for("› one more thing  (queued · remote ");
+    remote.wait_for("1 queued for the turn");
+    // (At the owner's terminal too, where the remote's message goes with
+    // the rest, and the remote is told.)
+    owner.keys(b"\x03");
+    remote.wait_for("! dropped 1 queued message(s) at the owner's terminal");
+    remote.line("another thing");
+    owner.wait_for("› another thing  (queued · remote ");
     remote.keys(b"\x03");
-    remote.wait_for("! dropped 1 queued message(s)");
+    remote.wait_times("! dropped 1 queued message(s)", 2);
     owner.wait_for("! dropped 1 queued message(s) (asked at remote ");
     // ... and then, with nothing left to drop, stops the turn.
     remote.keys(b"\x03");
     remote.wait_for("! stopping…");
     wait_idle(&dir);
     let heard = |text: &str| (0..mock.requests()).any(|n| mock.body(n).contains(text));
-    assert!(!heard("one more thing"));
+    assert!(!heard("one more thing") && !heard("another thing"));
 
     // What is typed before the owner has said that a turn started is that
     // turn's, as it is at the owner's terminal: it does not wait for the

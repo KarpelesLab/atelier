@@ -756,7 +756,6 @@ impl Hub {
                 let Some(Running::Turn(turn)) = state.running else {
                     return Err(Failure::new(code::NO_TURN, "no turn is running"));
                 };
-                state.queued = 0;
                 state.inbox.push_back(Inbound::Unsteer {
                     remote: from,
                     id: id.clone(),
@@ -1331,6 +1330,11 @@ impl Hub {
                 }
                 if kind == "delivered" {
                     state.queued = state.queued.saturating_sub(1);
+                }
+                // What waited for the turn was dropped, at the owner's
+                // terminal or for a remote (`turn/unsteer`).
+                if kind == "dropped" {
+                    state.queued = 0;
                 }
             }
             (line, state.targets(terminal))

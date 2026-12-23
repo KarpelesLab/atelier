@@ -201,6 +201,15 @@ fn workers(
     })
 }
 
+/// Tell the remotes that what waited for the turn is gone, and at whose
+/// word (`None`: this terminal's): one of them may have queued it.
+pub(super) fn dropped_event(count: usize, by: Option<u64>) {
+    remote::event(
+        "dropped",
+        || json!({ "count": count, "by": remote::origin(by) }),
+    );
+}
+
 /// `turn/unsteer`: Ctrl-C on an empty line at a remote, where it drops
 /// what waits for the turn.
 fn unsteer(r: &mut Renderer, remote: u64, id: &Id, turn: u64) {
@@ -209,6 +218,7 @@ fn unsteer(r: &mut Renderer, remote: u64, id: &Id, turn: u64) {
         let line = format!("! dropped {dropped} queued message(s) (asked at remote {remote})");
         r.push_line(line, true);
         let _ = r.refresh();
+        dropped_event(dropped, Some(remote));
     }
     remote::respond(remote, id, json!({ "turn": turn, "dropped": dropped }));
 }

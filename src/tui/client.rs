@@ -175,6 +175,8 @@ struct Link {
     /// The messages this terminal sent to the running turn that the turn
     /// has not taken yet.
     steered: Vec<String>,
+    /// The turn was asked to stop, and has not ended yet.
+    stopping: bool,
     /// What the owner was last told of a line being under way here.
     typing: bool,
     /// The end of what was typed to a command that stops inside a
@@ -419,6 +421,11 @@ impl Link {
             true => " the screen opens once the session is free [Ctrl-C: never mind] ·".to_string(),
             false => String::new(),
         };
+        // What this terminal sent to the turn and the turn has not taken:
+        // queued, as the owner's strip counts it.
+        if !self.steered.is_empty() {
+            strip.push_str(&format!(" {} queued for the turn ·", self.steered.len()));
+        }
         strip.push_str(&format!(
             " remote of {} · {} · {cwd}",
             self.owner,
@@ -520,6 +527,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         stale: false,
         looked: Instant::now(),
         steered: Vec::new(),
+        stopping: false,
         typing: false,
         partial: Vec::new(),
         screens: true,
@@ -960,8 +968,12 @@ fn ctrl_c(r: &mut Renderer, link: &mut Link) {
     }
 }
 
-/// Stop the turn that is running.
+/// Stop the turn that is running: asked once, however often the key is
+/// pressed.
 fn stop(r: &mut Renderer, link: &mut Link) {
+    if std::mem::replace(&mut link.stopping, true) {
+        return;
+    }
     link.request("turn/interrupt", json!({}), Sent::Interrupt);
     r.commit_pending_if_any();
     r.push_line("! stopping…".into(), true);
@@ -1060,6 +1072,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             link.busy = true;
             link.turn = params["turn"].as_u64().unwrap_or(link.turn);
             link.steered.clear();
+            link.stopping = false;
             r.working = Some(Instant::now());
             r.commit_pending_if_any();
             // What this terminal sent is on its screen already.
@@ -1072,6 +1085,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             link.busy = false;
             // What the turn did not take is the owner's to serve now.
             link.steered.clear();
+            link.stopping = false;
             r.working = None;
             r.progress = None;
             r.approval_pending = false;
@@ -1190,6 +1204,21 @@ fn event(r: &mut Renderer, link: &mut Link, kind: &str, params: &Value, text: &s
             link.taken(text);
             r.commit_pending_if_any();
             r.push_line(format!("{PROMPT}{text}"), false);
+        }
+        // What waited for the turn was dropped, this terminal's messages
+        // with it. Asked for here, it is said with the answer.
+        "dropped" => {
+            link.steered.clear();
+            let by = params["by"].as_str().unwrap_or("terminal");
+            if by != link.me {
+                let count = params["count"].as_u64().unwrap_or(0);
+                let who = link.whose(by);
+                r.commit_pending_if_any();
+                r.push_line(
+                    format!("! dropped {count} queued message(s) at {who}"),
+                    true,
+                );
+            }
         }
         "command_started" => r.command_news(CommandNews::Started {
             interactive: params["interactive"] == true,

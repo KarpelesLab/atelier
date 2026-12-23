@@ -957,6 +957,8 @@ fn working_key(r: &mut Renderer, k: Key) {
         let dropped = r.clear_queue();
         if dropped > 0 {
             r.push_line(format!("! dropped {dropped} queued message(s)"), true);
+            // A remote may have queued some of it.
+            host::dropped_event(dropped, None);
         } else if !r.stop.swap(true, Ordering::Relaxed) {
             r.commit_pending_if_any();
             r.push_line("! stopping…".into(), true);

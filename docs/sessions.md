@@ -325,9 +325,10 @@ Fixed the off-by-one in `parser::nested`.
 - **During a turn** a line typed at the remote joins it, as at the owner's
   (`(queued)`, then delivered at the turn's next step); a slash command
   waits for the turn's end, with what is typed behind it. Ctrl-C on an
-  empty line drops what is waiting — what the remote sent to the turn
-  included — or else stops the turn, from either terminal; between turns
-  it ends the [`/loop`s](loops.md), from either too. And nothing starts
+  empty line drops what is waiting — what the other terminal sent to the
+  turn included, which that terminal says — or else stops the turn, from
+  either terminal; between turns it ends the [`/loop`s](loops.md), from
+  either too. And nothing starts
   under the fingers of either: a loop waits while a line is under way at
   the remote, as it does for the owner's input line.
 - **An approval or a question** (`⚠ allow tool 'bash'?`, the
