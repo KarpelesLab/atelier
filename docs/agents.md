@@ -23,9 +23,9 @@ files.
 | `explore` | `read`, `grep`, `glob`, `ls`, `tree`, `symbols`, `web_fetch`, `web_search` | Read-only search: where things are and how they work, reported with `file:line` references. Cannot modify anything |
 | `general` | every tool the session has, except `task` | A self-contained multi-step task: research, an isolated change, running and fixing something |
 
-`/agents` lists every agent available, where each is defined, its tools and
-its step cap — and, below them, the agents [running in the
-background](#in-the-background).
+`/agents` lists every agent available, where each is defined, its tools,
+its step cap and how many [rules of its own](#rules-of-its-own) it has — and,
+below them, the agents [running in the background](#in-the-background).
 
 ## Agents as files
 
@@ -80,6 +80,7 @@ lines, not full YAML); the text after it is the agent's **system prompt**.
 | `model` | no | The model that serves this agent's requests — a model of your endpoint (or of your ChatGPT plan when signed in). Default: the session's model. `inherit` means the same |
 | `effort` | no | The [reasoning effort](#reasoning-effort) of this agent's requests, as `/effort` takes it: `off`, `low`, `medium`, `high`, or the name of a `[variant.<name>]` of yours. Default: as its model is addressed. Any other value makes the file invalid |
 | `tools` | no | The tools it may call: names, with `*` as a wildcard (`mcp__docs__*`). A comma list, a bracketed one (`[read, grep]`), or `- item` lines. Default: every tool the session has |
+| `allow`, `ask`, `deny` | no | [Permission rules of the agent's own](#rules-of-its-own), in the syntax of `[permissions]`, written as lists like `tools`. They are added to the session's rules for the calls this agent makes. A rule that does not parse makes the file invalid |
 | `max_steps` | no | Model requests it may make before it is told to wrap up (see below). Default 40 |
 | `isolation` | no | `worktree`: every run of this agent works in a [git worktree of its own](#worktree-isolation) instead of the project directory. Default: none. Any other value makes the file invalid |
 | `process` | no | `true`: every run of this agent is an [atelier process of its own](#as-a-process), an instance on the coordinator. Default `false`. Any other value makes the file invalid |
@@ -138,11 +139,11 @@ the `todo` list, the memory notes, and `bash` background jobs.
 
 ## Permissions
 
-A subagent cannot do what its parent could not. It has no rules of its own:
-every call it wants to make is decided by the parent session, under the same
-[permission rules](permissions.md) — a `deny` holds, an `allow` lets it
-through, and anything that would ask you asks you, in the same prompt, after
-a line naming the agent:
+A subagent cannot do what its parent could not. Every call it wants to make
+is decided by the parent session, under the same [permission
+rules](permissions.md) and the same mode — a `deny` holds, an `allow` lets
+it through, and anything that would ask you asks you, in the same prompt,
+after a line naming the agent:
 
 ```
 ⤷ the subagent general asks to run:
@@ -158,6 +159,87 @@ off, `ask = ["task"]` asks before each one starts.
 
 An agent started [in the background](#in-the-background) is the exception to
 "asks you": nobody is asked on its behalf, and what would ask is denied.
+
+### Rules of its own
+
+An agent's file can hold permission rules for that agent alone, in the
+[syntax of `[permissions]`](permissions.md#rules):
+
+```markdown
+---
+description: Runs the test suite and fixes what fails.
+tools: read, grep, glob, edit, bash
+allow: bash(cargo test *), bash(cargo check *)
+ask: edit(Cargo.toml)
+deny:
+  - bash(git push *)
+  - write(.github/**)
+---
+```
+
+Each key takes a comma list, a bracketed one or `- item` lines; a comma
+inside a rule's parentheses belongs to its pattern. A rule that does not
+parse makes the whole file invalid (`/agents` says which rule and why): a
+`deny` that cannot be read is never dropped quietly.
+
+**The layering.** The agent's rules are *added* to the session's for the
+calls that agent makes, the way a project's rules are added to yours: the
+lists are unions. The session's rules stay as they are, and the [usual
+order](permissions.md#rules) holds across all of them:
+
+1. A `deny` — the session's or the agent's — refuses the call, in every
+   mode, `yolo` included.
+2. `plan` and `delegate` mode refuse what they refuse.
+3. An `ask` — the session's or the agent's — asks you, even for a call
+   that would otherwise run unasked; in `yolo` it runs. In the background,
+   where nobody can be asked, it is denied, or judged by the approval
+   reviewer when that is on.
+4. An `allow` — the session's or the agent's — runs the call.
+5. Otherwise the mode's default applies.
+
+So an agent's `deny` and `ask` narrow it below what its parent may do, and
+its `allow` spares the prompt for a call the session would have asked about
+— which is what lets an agent run its one command [in the
+background](#nobody-is-asked). It does nothing else: an agent's `allow`
+lifts no `deny` and no `ask` of the session's, and it does not change the
+mode. (In `plan` mode a `bash` command runs when an allow rule names it; an
+agent's allow rule counts for that as the session's do.)
+
+A call the agent's own `deny` refuses is told so in the agent's name:
+
+```
+error: refused by the permission rule `bash(git push *)` of the agent test-fixer (.atelier/agents/test-fixer.md). This agent is not given that: do not retry it in another form — take an approach the rule does not cover, or say in your report what you needed.
+```
+
+"Always" at a prompt for a subagent's call saves its rule where it always
+does, in the project's `atelier.toml`: nothing is ever written to an agent's
+file.
+
+**Whose `allow` counts.** `deny` and `ask` always apply, whoever wrote the
+file: they only restrict. An `allow` hands out authority, so it counts only
+from a file that has it to give:
+
+| The agent's file is | Its `allow` rules |
+|---|---|
+| yours — the user-global directory | Count, like the allow rules of your own `atelier.toml` |
+| the project's — `.atelier/agents/`, `.claude/agents/` | Count once you have [trusted the project](trust.md) with them: each is a gated setting, listed for you to accept like a `[permissions] allow` rule of the project's `atelier.toml`. In an untrusted project they grant nothing |
+| a plugin's | Never count. Installing a plugin makes its agents available; it does not let them approve their own calls |
+
+Agent files are re-read at every step, and the agent's own file tools can
+write them. So in a trusted project the allow rules that count are the ones
+its agent files held when the session started, or when you last ran
+`/trust` — not what a file says by now. A rule a file gained since, from a
+`git pull` or from the agent editing it, grants nothing until you accept
+it: no agent can allow itself a call. (Its `deny` and `ask` rules, and
+everything else in the file, do apply at once.)
+
+When some of an agent's allow rules are not in effect, `/agents` says so
+under the agent, and so does a line under the agent's start:
+
+```
+⤷ test-fixer: fix the parser test
+  ⤷ ! 2 allow rules of its file are not in effect: this project is not trusted — /trust
+```
 
 ## The step cap
 
@@ -533,5 +615,4 @@ still lists what Atelier would run.
 
 ## Not yet
 
-- Per-agent permission rules in the front matter.
 - Hook events around a subagent's start and stop.

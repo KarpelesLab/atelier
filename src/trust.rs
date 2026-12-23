@@ -17,6 +17,10 @@
 //!   an environment variable of the file's choosing as its key
 //!   (`api_key_env`) or a shell command to produce one (`api_key_command`);
 //! - `[permissions] allow`: calls the agent makes without asking;
+//! - `allow` in the front matter of an agent file of the project
+//!   (`.atelier/agents/`, `.claude/agents/`): calls that subagent makes
+//!   without asking — the one gated setting that is not in `atelier.toml`
+//!   (see "Agent files" below);
 //! - `[permissions.reviewer]` switched on: a model, under a policy the file
 //!   names, answering approval prompts in the user's place;
 //! - `[defaults] mode = "yolo"` (or `approve = true`): no asking at all;
@@ -64,6 +68,20 @@
 //! Hooks were gated before the rest was, on a hash of their own; those
 //! approvals (the `hooks` table of `trust.json`) still let the hooks run,
 //! and `ATELIER_TRUST_HOOKS=1` still accepts the hooks alone for a run.
+//!
+//! **Agent files.** An agent's file may hold permission rules of its own
+//! (see [`crate::agents::Rules`]). Its `deny` and `ask` only narrow that
+//! agent; its `allow` is authority handed out by a file of the project, so
+//! it is gated like `[permissions] allow` — listed, hashed, and in effect
+//! only while the project is trusted. Unlike `atelier.toml`, which a
+//! session reads once, agent files are re-read whenever an agent runs, and
+//! the agent can write them. So what counts is not what a file says now but
+//! what it said when the project's standing was worked out — as the session
+//! started, or at `/trust`: those rules are kept ([`Trust::agent_allow`]
+//! answers from them), and a rule that appeared since grants nothing until
+//! the user accepts it. For the same reason an edit atelier makes to
+//! `atelier.toml` ([`Trust::save`]) records the rules that were in effect,
+//! not the files as they are by then.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -215,6 +233,9 @@ enum Kind {
     Provider,
     Backend,
     Allow,
+    /// An allow rule in the front matter of one of the project's agent
+    /// files.
+    AgentAllow,
     Yolo,
     HostEdits,
     Hook,
@@ -239,6 +260,7 @@ impl Kind {
             Kind::Provider => "provider",
             Kind::Backend => "backend",
             Kind::Allow => "allow",
+            Kind::AgentAllow => "agent-allow",
             Kind::Yolo => "yolo",
             Kind::HostEdits => "host-edits",
             Kind::Hook => "hooks",
@@ -260,6 +282,7 @@ impl Kind {
             Kind::Provider => ("provider", "providers"),
             Kind::Backend => return "the main AI backend".to_string(),
             Kind::Allow => ("allow rule", "allow rules"),
+            Kind::AgentAllow => ("agent allow rule", "agent allow rules"),
             Kind::Yolo => return "the yolo mode default".to_string(),
             Kind::HostEdits => return "the host editing mode default".to_string(),
             Kind::Hook => ("hook", "hooks"),
@@ -333,8 +356,31 @@ fn enables_host_edits(root: &Path, settings: &Settings) -> bool {
     ) && crate::workers::git_project(root)
 }
 
-/// The gated settings of the project at `root`, in the file's order.
+/// One allow rule of a project's agent file: the agent's name, and the rule.
+type AgentRule = (String, String);
+
+/// The allow rules the agent files of the project at `root` hold now, for
+/// the agents the project defines (a name the project defines twice is the
+/// first file's, as when it is run).
+fn agent_rules(root: &Path) -> Vec<AgentRule> {
+    let found = crate::agents::discover(root, None);
+    let own = |a: &&crate::agents::Agent| matches!(a.source, crate::agents::Source::Project(_));
+    let rules = |a: &crate::agents::Agent| {
+        let name = a.name.clone();
+        (a.rules.allow.clone().into_iter()).map(move |rule| (name.clone(), rule))
+    };
+    found.agents.iter().filter(own).flat_map(rules).collect()
+}
+
+/// The gated settings of the project at `root` as it is now, in the file's
+/// order.
 fn items(root: &Path, settings: &Settings) -> Vec<Item> {
+    items_with(root, settings, &agent_rules(root))
+}
+
+/// The gated settings of the project at `root`, given the allow rules of
+/// its agent files — as they are now, or as they were accepted.
+fn items_with(root: &Path, settings: &Settings, agents: &[AgentRule]) -> Vec<Item> {
     let mut out = Vec::new();
     let mut add = |kind, canon, line: String| {
         out.push(Item {
@@ -474,6 +520,16 @@ fn items(root: &Path, settings: &Settings) -> Vec<Item> {
             Kind::Allow,
             json!(rule),
             format!("allow rule, run without asking: {rule}"),
+        );
+    }
+    for (agent, rule) in agents {
+        add(
+            Kind::AgentAllow,
+            json!([agent, rule]),
+            format!(
+                "allow rule in the agent file of '{agent}', run without asking for that \
+                 subagent: {rule}"
+            ),
         );
     }
     if let Some(r) = settings.permissions.reviewer.as_ref().filter(|r| r.enabled) {
@@ -624,6 +680,11 @@ struct Shared {
     /// Allow rules the user saved with "always" during this session while
     /// the project was untrusted: theirs, so in force for the session.
     own_rules: Vec<String>,
+    /// The allow rules of the project's agent files as they were when the
+    /// project's standing was last worked out (the session's start,
+    /// `/trust`): the ones that count while it is trusted, whatever the
+    /// files say by now (see the module docs).
+    agent_rules: Vec<AgentRule>,
 }
 
 /// A project's standing, shared by everything in a session that acts on its
@@ -643,7 +704,8 @@ impl Trust {
         // what is trusted is what it says now, not what the agent may have
         // made of it by the time a call is reviewed.
         crate::permissions::reviewer::pin(root, settings);
-        let items = items(root, settings);
+        let agents = agent_rules(root);
+        let items = items_with(root, settings, &agents);
         let key = project_key(root);
         let hooks_approved = !settings.hooks.is_empty()
             && store.recorded(LEGACY_HOOKS, &key).as_deref()
@@ -662,7 +724,9 @@ impl Trust {
                 None => State::Untrusted,
             },
         };
-        Trust::standing(root, store, state, hooks_approved)
+        let trust = Trust::standing(root, store, state, hooks_approved);
+        trust.shared().agent_rules = agents;
+        trust
     }
 
     fn standing(root: &Path, store: Store, state: State, hooks_approved: bool) -> Trust {
@@ -673,6 +737,7 @@ impl Trust {
                 state,
                 hooks_approved,
                 own_rules: Vec::new(),
+                agent_rules: Vec::new(),
             })),
         }
     }
@@ -793,6 +858,23 @@ impl Trust {
         }
     }
 
+    /// Which of `rules` — the allow rules in the file of the project's agent
+    /// `agent`, as it reads now — count: those the project was trusted
+    /// with, and none while it is not. A rule added to the file since the
+    /// session started, by a pull or by the agent itself, is not among them
+    /// until the user accepts it.
+    pub fn agent_allow(&self, agent: &str, rules: &[String]) -> Vec<String> {
+        let shared = self.shared();
+        if !shared.state.active() {
+            return Vec::new();
+        }
+        let accepted = |rule: &&String| {
+            let held = |(a, r): &AgentRule| a == agent && r == *rule;
+            shared.agent_rules.iter().any(held)
+        };
+        rules.iter().filter(accepted).cloned().collect()
+    }
+
     /// Note allow rules the user just saved with "always": in an untrusted
     /// project they are the only project allow rules in force, and only for
     /// this session.
@@ -810,7 +892,13 @@ impl Trust {
         settings.save(&self.root)?;
         let mut shared = self.shared();
         if matches!(shared.state, State::Trusted | State::NotNeeded) {
-            let now = fingerprint(&items(&self.root, settings));
+            // Of the agent files, what was accepted and is still there —
+            // not what they hold by now: this edit vouches for
+            // `atelier.toml`, which atelier wrote, and not for a file the
+            // agent may have written since.
+            let mut held = agent_rules(&self.root);
+            held.retain(|rule| shared.agent_rules.contains(rule));
+            let now = fingerprint(&items_with(&self.root, settings, &held));
             // Not being able to record it is no reason to fail the edit:
             // the session carries on trusted, and the next one asks.
             let _ = self.record(now.as_deref());
@@ -825,13 +913,15 @@ impl Trust {
     /// Accept the project's gated settings as `settings` has them, and
     /// remember that for this project path.
     pub fn accept(&self, settings: &Settings) -> Result<State> {
-        let now = fingerprint(&items(&self.root, settings));
+        let agents = agent_rules(&self.root);
+        let now = fingerprint(&items_with(&self.root, settings, &agents));
         self.record(now.as_deref())?;
         let mut shared = self.shared();
         shared.state = match now {
             Some(_) => State::Trusted,
             None => State::NotNeeded,
         };
+        shared.agent_rules = agents;
         Ok(shared.state)
     }
 
@@ -845,6 +935,11 @@ impl Trust {
             false if self.store.accept_all => State::Env,
             false => State::Untrusted,
         };
+        // What the agent files were accepted with is forgotten too — but
+        // for a run the environment accepts, which stands as it started.
+        if shared.state != State::Env {
+            shared.agent_rules.clear();
+        }
         Ok(shared.state)
     }
 
@@ -945,6 +1040,12 @@ impl Trust {
         let list = items(&self.root, settings);
         let root = self.root.display();
         let mut out = vec![match state {
+            // Nothing was gated as the session started; an agent file has
+            // gained an allow rule since.
+            State::NotNeeded if !list.is_empty() => format!(
+                "project trust: {root} needed no approval when this session started. Since \
+                 then:"
+            ),
             State::NotNeeded => {
                 format!("project trust: nothing in {root} needs your approval")
             }
@@ -961,10 +1062,21 @@ impl Trust {
             ),
         }];
         let hooks_run = !state.active() && self.hooks_state().active();
+        // An agent file's rule that was not there when the project's
+        // standing was worked out waits, in a trusted project too.
+        let accepted: Vec<Value> = (self.shared().agent_rules.iter())
+            .map(|(agent, rule)| json!([agent, rule]))
+            .collect();
+        let waits = |item: &Item| {
+            state.active() && item.kind == Kind::AgentAllow && !accepted.contains(&item.canon)
+        };
         for item in &list {
-            let apart = match hooks_run && item.kind == Kind::Hook {
-                true => "  [in effect: the hooks were approved on their own]",
-                false => "",
+            let apart = match () {
+                _ if hooks_run && item.kind == Kind::Hook => {
+                    "  [in effect: the hooks were approved on their own]"
+                }
+                _ if waits(item) => "  [NOT in effect: new since this session started — /trust]",
+                _ => "",
             };
             out.push(format!("  {}{apart}", item.line));
         }

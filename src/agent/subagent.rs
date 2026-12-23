@@ -26,6 +26,11 @@
 //! parent's rules and settings and, when they say to ask, prompts the user
 //! through the one real [`Ui`] — after a line naming the agent that asks.
 //!
+//! An agent may bring rules of its own (the `allow`, `ask` and `deny` of
+//! its file): they are added to the parent's for that child's calls, by the
+//! parent, which also says whether the file is one whose `allow` counts.
+//! See the `rules` module.
+//!
 //! # Threads
 //!
 //! The `task` calls that follow one another in a model step run at the same
@@ -76,6 +81,7 @@
 
 mod background;
 pub(super) mod process;
+mod rules;
 mod worktree;
 
 use std::collections::VecDeque;
@@ -99,6 +105,7 @@ pub(super) use background::{AgentInfo, Background, NOTICE_OPEN, Roster};
 use background::{Rules, Seat};
 pub(super) use process::Handed;
 use process::{Process, Remote};
+use rules::Own;
 use worktree::Worktree;
 
 /// Added to every agent's system prompt: what being a subagent means.
@@ -470,6 +477,8 @@ impl Session {
         // or ask first) and build its child. A refused or malformed call
         // gets its result here and never starts.
         let mut slots: Vec<Slot> = Vec::with_capacity(batch);
+        // The rules each child brings along, by its call's place.
+        let mut owns: Vec<Option<Own>> = (0..batch).map(|_| None).collect();
         let mut jobs = Vec::new();
         for (index, call) in calls[..batch].iter().enumerate() {
             let checked = self
@@ -508,6 +517,7 @@ impl Session {
                     let root = worktree.as_ref().map(Worktree::root);
                     let session = self.child(&task.agent, link.clone(), root);
                     let process = task.process.then(|| self.process(false));
+                    owns[index] = Own::of(&task.agent, &self.trust, &self.root);
                     jobs.push((index, session, task, link, worktree, process));
                     slots.push(Slot::Running);
                 }
@@ -533,6 +543,12 @@ impl Session {
                     task.agent.name.clone()
                 };
                 ui.info(&format!("⤷ {label}: {}", task.description));
+                if let Some(why) = owns[index].as_ref().and_then(Own::withheld) {
+                    ui.info(&match several {
+                        true => format!("  ⤷ {label} · ! {why}"),
+                        false => format!("  ⤷ ! {why}"),
+                    });
+                }
                 labels[index] = label.clone();
                 Job {
                     label,
@@ -572,7 +588,10 @@ impl Session {
                             inner: &mut *ui,
                             label: &labels[index],
                         };
-                        let verdict = self.runner().approve(&tool, &arguments, &mut asking);
+                        let own = owns[index].as_ref();
+                        let verdict =
+                            self.runner()
+                                .approve_for(own, &tool, &arguments, &mut asking);
                         let _ = reply.send(verdict);
                     }
                     Ok(Event::Done { index, outcome }) => {
@@ -637,13 +656,20 @@ impl Session {
             seat.set_worktree(worktree.dir().to_path_buf());
         }
         let root = worktree.as_ref().map(Worktree::root);
+        let own = Own::of(&task.agent, &self.trust, &self.root);
+        let withheld = own.as_ref().and_then(Own::withheld).map(str::to_string);
+        // Only the rules in effect: an untrusted project's own allow rules
+        // don't count (see `trust`), least of all for an agent that runs
+        // with nobody to ask — and the agent's own are added to them.
+        let session = self.trust.permissions(&self.settings.permissions);
         // Nobody will be there to ask: its calls are decided by the rules
         // and the mode as they are now (see `background`).
         let rules = Rules {
-            // Only the rules in effect: an untrusted project's own allow
-            // rules don't count (see `trust`), least of all for an agent
-            // that runs with nobody to ask.
-            permissions: self.trust.permissions(&self.settings.permissions),
+            permissions: match &own {
+                Some(own) => own.over(&session),
+                None => session,
+            },
+            own,
             mode: self.mode,
             root: root.unwrap_or(&self.root).to_path_buf(),
             tools: self.tools.filtered(|tool| task.agent.allows(tool)),
@@ -688,6 +714,9 @@ impl Session {
             "⤷ {name} {id}: {} (in the background)",
             task.description
         ));
+        if let Some(why) = withheld {
+            ui.info(&format!("  ⤷ ! {why}"));
+        }
         Ok(format!(
             "started background agent {id} ({name}). It works on its own from here: you will \
              be notified when it ends, and its report arrives then as a <subagent> block. Do \
@@ -729,7 +758,13 @@ impl Session {
                         "The CLI runs its own subagents. The following agents are unavailable on this backend.",
                     );
                 }
-                for line in agents::command(&self.agents(), &self.root) {
+                // Whether an agent's allow rules count is the session's to
+                // say (see `rules`).
+                let note = |agent: &Agent| {
+                    let own = Own::of(agent, &self.trust, &self.root)?;
+                    own.withheld().map(str::to_string)
+                };
+                for line in agents::command(&self.agents(), &self.root, &note) {
                     ui.info(&line);
                 }
                 let running = roster.listing();
@@ -1227,6 +1262,31 @@ mod tests {
             ui.0[at + 1].contains("`effort` names no variant"),
             "{:?}",
             ui.0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `/agents` says when an agent's allow rules do not count — here, a
+    /// file the project gained after the session looked at it.
+    #[test]
+    fn agents_lists_the_allow_rules_that_are_not_in_effect() {
+        let root = scratch("withheld");
+        let mut session = session(&root);
+        agent_file(
+            &root,
+            "runner",
+            "allow: bash(make *), bash\ndeny: bash(rm *)",
+        );
+        let mut ui = Lines::default();
+        dispatch(&mut session, "/agents", &mut ui);
+        let at = (ui.0.iter())
+            .position(|l| l.contains("runner.md"))
+            .expect("the agent is listed");
+        assert!(ui.0[at].ends_with("rules: 2 allow, 1 deny"), "{:?}", ui.0);
+        assert_eq!(
+            ui.0[at + 1],
+            "      ! 2 allow rules of its file are not in effect: the file gained them after \
+             this session started, and they wait for /trust"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

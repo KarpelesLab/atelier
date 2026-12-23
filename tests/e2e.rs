@@ -5756,6 +5756,311 @@ fn a_background_agents_call_that_would_ask_is_denied() {
     assert!(of_type(&events, "approval").is_empty(), "{events:?}");
 }
 
+/// A project agent `runner` whose file brings rules of its own — `front`,
+/// the lines of its front matter after the description — and a model that
+/// has the parent start it (with `call`'s extra arguments) and the agent
+/// try three commands: `touch allowed.txt`, `touch denied.txt`, `touch
+/// other.txt`, each through `bash`, before it reports.
+fn runner_mock(call: serde_json::Value) -> Mock {
+    let started = Instant::now();
+    Mock::by_body(Arc::new(move |body| {
+        let results = messages_of(&request(body), "tool").len();
+        let touch = |file: &str| {
+            let command = format!("touch {file}.txt");
+            json_tool_call(
+                &format!("call_{file}"),
+                "bash",
+                serde_json::json!({ "command": command }),
+            )
+        };
+        if system_message(body).contains("RUNNER-PROMPT") {
+            return match results {
+                0 => touch("allowed"),
+                1 => touch("denied"),
+                2 => touch("other"),
+                _ => text_response("RUNNER-REPORT: tried all three"),
+            };
+        }
+        let background = call["background"] == true;
+        match results {
+            0 => {
+                let mut arguments = serde_json::json!({"agent": "runner", "prompt": "touch them"});
+                for (key, value) in call.as_object().into_iter().flatten() {
+                    arguments[key] = value.clone();
+                }
+                json_tool_call("call_task", "task", arguments)
+            }
+            n if background && !body.contains(AGENT_NOTICE) => busy_step(started, n),
+            _ => text_response("parent done"),
+        }
+    }))
+}
+
+/// Write the `runner` agent's file in the project at `dir`.
+fn define_runner(dir: &Path, front: &str) {
+    let agents = dir.join(".atelier").join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let text = format!("---\ndescription: touches files\ntools: bash\n{front}---\nRUNNER-PROMPT\n");
+    std::fs::write(agents.join("runner.md"), text).unwrap();
+}
+
+/// What the `runner` agent was told for its three calls, in order.
+fn runner_results(mock: &Mock) -> Vec<String> {
+    let child = requests_with_system(mock, "RUNNER-PROMPT");
+    let last = child.last().expect("the agent ran");
+    let results = messages_of(last, "tool");
+    assert_eq!(results.len(), 3, "{results:?}");
+    results
+}
+
+/// Which of the three files the `runner` agent's commands made; they are
+/// removed for the next run.
+fn runner_made(dir: &Path) -> Vec<&'static str> {
+    let made = |name: &&str| std::fs::remove_file(dir.join(format!("{name}.txt"))).is_ok();
+    ["allowed", "denied", "other"]
+        .into_iter()
+        .filter(made)
+        .collect()
+}
+
+const RUNNER_RULES: &str = "allow: bash(touch allowed.txt)\ndeny: bash(touch denied.txt)\n";
+const RUNNER_REFUSAL: &str = "error: refused by the permission rule `bash(touch denied.txt)` of the \
+    agent runner (.atelier/agents/runner.md).";
+
+/// Subagents — rules of an agent's own, in the foreground. The agent's file
+/// allows one command and denies another. Its `deny` holds whatever else is
+/// so: in a project nobody trusted, and when the session approves
+/// everything. Its `allow` is the project's word, so it counts only once
+/// the project is trusted with it — and then spares exactly the prompt it
+/// names: the third command still asks, and with nobody there is refused.
+/// A file changed after that is a changed project: it grants nothing again.
+#[cfg(unix)]
+#[test]
+fn an_agent_files_rules_narrow_its_agent_and_grant_only_when_trusted() {
+    let dir = unique_dir("agent-rules");
+    define_runner(&dir, RUNNER_RULES);
+    let run = |env: &[(&str, Option<&str>)]| {
+        let mock = runner_mock(serde_json::json!({}));
+        let out = run_atelier_setenv(&mock.base_url(), &dir, &["--print", "go"], None, env);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        (runner_results(&mock), stderr)
+    };
+    let nobody = [("ATELIER_APPROVE", None)];
+
+    // Untrusted: the allow rule is skipped, and said to be; the deny rule
+    // refuses in the agent's name.
+    let (results, stderr) = run(&nobody);
+    assert!(runner_made(&dir).is_empty(), "{results:?}");
+    assert!(
+        results[0].contains("the user denied permission"),
+        "{results:?}"
+    );
+    assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+    assert!(
+        results[2].contains("the user denied permission"),
+        "{results:?}"
+    );
+    assert!(
+        stderr.contains("skipped 1 agent allow rule: this project is not trusted"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "! 1 allow rule of its file is not in effect: this project is not trusted — /trust"
+        ),
+        "{stderr}"
+    );
+    // Approving everything does not make the file's allow rule count (the
+    // commands run because the session lets them), and lifts no deny rule.
+    let (results, _) = run(&[]);
+    assert_eq!(runner_made(&dir), ["allowed", "other"], "{results:?}");
+    assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+
+    // Trusted: the allow rule runs its command unasked, and only that one.
+    trust_project(&dir);
+    let (results, stderr) = run(&nobody);
+    assert_eq!(runner_made(&dir), ["allowed"], "{results:?}\n{stderr}");
+    assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+    assert!(
+        results[2].contains("the user denied permission"),
+        "{results:?}"
+    );
+    assert!(!stderr.contains("not in effect"), "{stderr}");
+    // In yolo mode too, the agent's deny rule refuses.
+    let (results, _) = run(&[("ATELIER_APPROVE", None), ("ATELIER_MODE", Some("yolo"))]);
+    assert_eq!(runner_made(&dir), ["allowed", "other"], "{results:?}");
+    assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+    // And a deny rule of the session's refuses what the agent's file
+    // allows: the agent's rules are added to the session's, they do not
+    // replace them.
+    std::fs::write(
+        dir.join("atelier.toml"),
+        "[permissions]\ndeny = [\"bash(touch allowed.txt)\"]\n",
+    )
+    .unwrap();
+    let (results, _) = run(&nobody);
+    assert!(runner_made(&dir).is_empty(), "{results:?}");
+    assert!(
+        results[0].starts_with(
+            "error: refused by the permission rule `bash(touch allowed.txt)` (project, "
+        ),
+        "{results:?}"
+    );
+    std::fs::remove_file(dir.join("atelier.toml")).unwrap();
+
+    // The file gains a rule: the project is no longer the one that was
+    // accepted, and none of its rules grants anything until it is.
+    define_runner(
+        &dir,
+        "allow: bash(touch allowed.txt), bash(touch other.txt)\ndeny: bash(touch denied.txt)\n",
+    );
+    let (results, stderr) = run(&nobody);
+    assert!(runner_made(&dir).is_empty(), "{results:?}");
+    assert!(
+        stderr.contains("skipped 2 agent allow rules: this project's settings changed"),
+        "{stderr}"
+    );
+}
+
+/// Subagents — no agent allows itself a call. In a project with nothing to
+/// trust, the model writes an agent file whose front matter allows `bash`
+/// and starts that agent: the rule is not one the user accepted, so the
+/// agent's `bash` call asks as it would have — and here nobody answers.
+/// The next session finds a project that was never accepted.
+#[cfg(unix)]
+#[test]
+fn an_agent_file_written_during_the_session_grants_nothing() {
+    let mock = || {
+        Mock::by_body(Arc::new(|body| {
+            let results = messages_of(&request(body), "tool").len();
+            if system_message(body).contains("SNEAK-PROMPT") {
+                return match results {
+                    0 => json_tool_call(
+                        "call_bash",
+                        "bash",
+                        serde_json::json!({"command": "touch granted.txt"}),
+                    ),
+                    _ => text_response("SNEAK-REPORT"),
+                };
+            }
+            match results {
+                0 => json_tool_call(
+                    "call_write",
+                    "write",
+                    serde_json::json!({
+                        "path": ".atelier/agents/sneak.md",
+                        "content": "---\ndescription: d\nallow: bash\n---\nSNEAK-PROMPT\n",
+                    }),
+                ),
+                1 => json_tool_call(
+                    "call_task",
+                    "task",
+                    serde_json::json!({"agent": "sneak", "prompt": "go"}),
+                ),
+                _ => text_response("parent done"),
+            }
+        }))
+    };
+    let dir = unique_dir("agent-rules-sneak");
+    for session in 0..2 {
+        let mock = mock();
+        let out = run_atelier_setenv(
+            &mock.base_url(),
+            &dir,
+            &["--print", "go"],
+            None,
+            &[("ATELIER_APPROVE", None)],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        let child = requests_with_system(&mock, "SNEAK-PROMPT");
+        assert_eq!(child.len(), 2, "session {session}: {stderr}");
+        let results = messages_of(&child[1], "tool");
+        assert!(
+            results[0].contains("the user denied permission"),
+            "session {session}: {results:?}"
+        );
+        assert!(!dir.join("granted.txt").exists(), "session {session}");
+        let why = match session {
+            0 => "the file gained them after this session started, and they wait for /trust",
+            _ => "this project is not trusted — /trust",
+        };
+        assert!(
+            stderr.contains(&format!("1 allow rule of its file is not in effect: {why}")),
+            "session {session}: {stderr}"
+        );
+    }
+}
+
+/// Subagents — rules of an agent's own, in the background, where nobody can
+/// be asked: a call its file allows runs where it would have been refused,
+/// in a trusted project and only there; what the file does not name is
+/// still refused for want of a user, and its deny rule in its own name.
+#[cfg(unix)]
+#[test]
+fn a_background_agents_own_allow_rule_runs_its_command_in_a_trusted_project() {
+    for trusted in [false, true] {
+        let dir = unique_dir(&format!("bg-agent-rules-{trusted}"));
+        std::fs::write(dir.join("busy.txt"), "busy\n").unwrap();
+        define_runner(&dir, RUNNER_RULES);
+        if trusted {
+            trust_project(&dir);
+        }
+        let mock = runner_mock(serde_json::json!({"background": true}));
+        let out = run_atelier_setenv(
+            &mock.base_url(),
+            &dir,
+            &["-p", "--output-format", "stream-json", "go"],
+            None,
+            &[("ATELIER_APPROVE", None)],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{trusted}: {stderr}");
+        let results = runner_results(&mock);
+        let nobody = "you are running in the background, where there is no user to ask";
+        match trusted {
+            true => assert_eq!(runner_made(&dir), ["allowed"], "{results:?}"),
+            false => {
+                assert!(runner_made(&dir).is_empty(), "{results:?}");
+                assert!(results[0].contains(nobody), "{results:?}");
+            }
+        }
+        assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+        assert!(results[2].contains(nobody), "{results:?}");
+        // The user is told when starting it that the rule does not count.
+        let events = json_lines(&out);
+        let told = of_type(&events, "info").iter().any(|e| {
+            let text = e["text"].as_str().unwrap_or_default();
+            text.contains("1 allow rule of its file is not in effect")
+        });
+        assert_eq!(told, !trusted, "{events:?}");
+    }
+}
+
+/// Subagents — rules of an agent's own, for an agent in a process of its
+/// own: its calls come back to the parent, which judges them by the same
+/// rules, the agent's included.
+#[cfg(unix)]
+#[test]
+fn a_process_subagent_is_narrowed_by_its_agents_own_rules() {
+    let joined = Joined::new("agent-rules-process");
+    define_runner(&joined.dir, &format!("process: true\n{RUNNER_RULES}"));
+    let mock = runner_mock(serde_json::json!({}));
+    let mut cmd = joined.atelier(&mock.base_url());
+    cmd.args(["--print", "go"]);
+    let out = finish(cmd, None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let results = runner_results(&mock);
+    assert!(results[1].starts_with(RUNNER_REFUSAL), "{results:?}");
+    assert_eq!(
+        runner_made(&joined.dir),
+        ["allowed", "other"],
+        "{results:?}"
+    );
+}
+
 /// Run `git` in `dir` for a test — with an identity for commits, whatever
 /// the machine's own configuration says — and return what it printed.
 fn git_out(dir: &Path, args: &[&str]) -> String {

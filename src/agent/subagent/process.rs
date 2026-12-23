@@ -760,6 +760,8 @@ fn job(mut session: Session, told: &Value, link: Link) -> Result<Job> {
             model: None,
             effort: None,
             tools: None,
+            // The parent decides the calls, under the rules it read.
+            rules: Default::default(),
             max_steps,
             isolation: Isolation::Shared,
             process: false,

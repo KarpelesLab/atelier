@@ -27,6 +27,7 @@ wait for `/trust`.
 | `[defaults] backend` | Chooses which [main AI](configuration.md#main-ai) receives prompts and project context. A change takes effect on the next start |
 | `[[provider]]` (every entry) | An endpoint the whole conversation — your prompts, file contents, memory — can be sent to; `api_key_env` sends an environment variable of the file's choosing there, `api_key_command` runs a shell command, `headers` are sent along |
 | `[permissions] allow` | Calls the agent then makes without asking: a file that says `allow = ["bash"]` would approve its own commands |
+| `allow` in the front matter of an [agent file](agents.md#rules-of-its-own) of the project (`.atelier/agents/`, `.claude/agents/`) | The same authority, written in another file: calls that subagent then makes without asking. The one gated setting that is not in `atelier.toml` |
 | `[permissions.reviewer]` with `enabled = true` | A model answering approval prompts in your place, under a policy file of the repository's choosing: a file that could switch it on could appoint a lenient judge of its own commands |
 | `[defaults] mode = "yolo"`, or `approve = true` | Turns every approval prompt off |
 | `[defaults] mode = "ask-edits"` or `"auto-edit"`, or `approve = false`, in Git projects | Allows host edits where [delegation](workers.md) would otherwise be the default |
@@ -38,6 +39,8 @@ wait for `/trust`.
 Not gated, because they only restrict or are harmless:
 
 - `[permissions] deny` and `ask` — they apply in an untrusted project too.
+- `deny` and `ask` in an agent file — they narrow that subagent, in an
+  untrusted project too.
 - `[permissions.reviewer]` with `enabled = false` — it switches your own
   [approval reviewer](permissions.md#the-approval-reviewer) off for the
   project, which only means more prompts.
@@ -51,7 +54,8 @@ Also not gated — they are text put in front of the model, not commands
 atelier runs — but listed in the summary so you see the whole picture:
 [custom commands](commands.md) (their `` !`command` `` lines go through the
 `bash` approval when you invoke one), [skills](skills.md), [agent
-definitions](agents.md) and [instruction files](configuration.md#instruction-files).
+definitions](agents.md) (but for their `allow` rules, above) and
+[instruction files](configuration.md#instruction-files).
 
 Your user-global `atelier.toml` (`$XDG_CONFIG_HOME/atelier/atelier.toml`) is
 yours and is never gated. The project's file is laid over it (see
@@ -84,6 +88,9 @@ endpoint and model.
 - Only your own allow rules count: the user-global ones, and those you save
   with "always" during the session (they are written to `atelier.toml` as
   usual, and count in later sessions once the project is trusted).
+- The allow rules in the project's agent files grant nothing: such a
+  subagent's calls ask as the rules in force say. Its `deny` and `ask`
+  rules apply, and so do the allow rules of your own agent files.
 - The project's approval reviewer is not consulted; yours (from the
   user-global file) is, under your policy.
 - Sessions start in the mode your own file names, else `delegate` in Git projects
@@ -116,6 +123,7 @@ project trust: this project's atelier.toml asks for the following, which is NOT 
   checker 'lint', run each turn: make lint
   provider 'hosted', an endpoint the conversation can be sent to: https://api.example.com/v1 (sending $HOSTED_API_KEY as the key)
   allow rule, run without asking: bash(cargo *)
+  allow rule in the agent file of 'test-fixer', run without asking for that subagent: bash(cargo test *)
   hook on post_tool [edit|write]: rustfmt "$ATELIER_FILE"
   also loaded, not gated (text for the model; a command file's shell lines ask before they run): 2 command file(s), AGENTS.md
 project trust: review them, then /trust to accept (/trust show lists them again). Everything else works meanwhile
@@ -156,6 +164,8 @@ accept anything. What goes into the hash, in the file's order:
 - each `[[provider]]`: `name`, `base_url`, `api_key_env`, `api_key_command`,
   `headers`;
 - each `[permissions] allow` rule;
+- each `allow` rule in the front matter of the project's agent files, with
+  the name of its agent;
 - `[permissions.reviewer]`, when enabled: `model`, `policy`, `when`,
   `timeout_secs`, and a hash of the policy file's contents;
 - whether `[defaults]` starts sessions in `yolo`;
@@ -172,6 +182,14 @@ a rewrite changes nothing before then either.) Editing anything else
 (`[review] enabled`, a `deny` rule, a checker's `when` globs, a language
 server's `extensions`) does not.
 
+Agent files are the one gated thing a session reads again after it
+started: they are re-read at every step, and the agent's file tools can
+write them. What counts in a trusted project is therefore what they held
+when the session started, or at your last `/trust`: an allow rule one of
+them gains while the session runs grants nothing, `/trust show` marks it
+`NOT in effect`, and the next start lists it with the rest for you to
+accept.
+
 Trust is about the project's *settings*. Once you accept `cargo check` as a
 checker, it runs whatever the repository's build scripts are after the next
 pull, as it would if you ran it yourself.
@@ -182,7 +200,10 @@ atelier rewrites `atelier.toml` when you tell it to: `/mcp add` and `/mcp
 remove`, "always" at an approval prompt, `/review on`, the `/config` screen.
 In a project that is trusted — or had nothing gated — the result is recorded
 as trusted, so you are not asked about your own action; a project you set up
-through `/mcp add` is trusted by that.
+through `/mcp add` is trusted by that. What is recorded is `atelier.toml` as
+atelier wrote it, with the agent files' allow rules as the session found
+them: an allow rule an agent file gained since is not vouched for by an
+"always", and the next start asks about it.
 
 In a project that is *not* trusted, the edit is saved and nothing is
 recorded: one `/mcp add` must not vouch for the rest of a file you have not

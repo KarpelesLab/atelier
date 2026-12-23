@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::Outcome;
+use super::rules::Own;
 use crate::agent::approvals::Detached;
 use crate::agent::jobs::{Audience, Notice};
 use crate::permissions::{self, Mode, Policy, Shown};
@@ -476,7 +477,10 @@ impl Seat {
 /// and mode as they were when it started, over the agent's own tools and
 /// root. See the module docs for why nothing here asks.
 pub(super) struct Rules {
+    /// The session's rules as they apply, with the agent's own added.
     pub(super) permissions: Permissions,
+    /// The agent's own rules, whose denials are made in its name.
+    pub(super) own: Option<Own>,
     pub(super) mode: Mode,
     pub(super) root: PathBuf,
     pub(super) tools: ToolRegistry,
@@ -508,6 +512,11 @@ impl Rules {
         arguments: &str,
         activity: &mut dyn FnMut(String),
     ) -> Result<(), String> {
+        if let Some(refusal) =
+            (self.own.as_ref()).and_then(|own| own.refusal(tool, arguments, &self.root))
+        {
+            return Err(refusal);
+        }
         let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
         let known = self.tools.get(tool);
         let req = permissions::Request {
@@ -730,6 +739,7 @@ mod tests {
                     deny: deny.iter().map(|r| r.to_string()).collect(),
                     reviewer: None,
                 },
+                own: None,
                 mode,
                 root: root.clone(),
                 tools: crate::tools::builtin_registry(),

@@ -45,6 +45,9 @@
 //! - `process` — optional; `true` has every run of the agent be an atelier
 //!   process of its own, an instance on the coordinator (see
 //!   `agent::subagent`'s `process` module)
+//! - `allow`, `ask`, `deny` — optional; permission rules of the agent's own,
+//!   in the syntax of `[permissions]`, added to the session's for the calls
+//!   this agent makes (see [`Rules`])
 //!
 //! No agent ever gets the `task` tool, whatever `tools` says: subagents do
 //! not start subagents.
@@ -60,7 +63,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::commands::{config_home, front_matter};
-use crate::permissions::wild;
+use crate::permissions::{Rule, wild};
 
 /// The name of the tool that runs an agent — which no agent is given.
 pub const TASK_TOOL: &str = "task";
@@ -131,6 +134,44 @@ impl Effort {
     /// As the front matter spells it.
     pub fn name(&self) -> &str {
         self.variant().unwrap_or("off")
+    }
+}
+
+/// Permission rules of an agent's own: the `allow`, `ask` and `deny` lists
+/// of its front matter, each rule as `[permissions]` writes it. They are
+/// added to the session's rules for the calls this agent makes, so the
+/// usual order holds across both: a deny from either refuses, then an ask
+/// from either prompts, then an allow from either runs the call.
+///
+/// `deny` and `ask` only narrow the agent and always apply. `allow` hands
+/// out authority, so whether it counts depends on whose file this is — the
+/// user's own, or a project's, which has to be trusted first (see
+/// `agent::subagent`'s `rules` module and [`crate::trust`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rules {
+    pub allow: Vec<String>,
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl Rules {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.ask.is_empty() && self.deny.is_empty()
+    }
+
+    /// "1 allow, 2 deny", for `/agents`.
+    fn summary(&self) -> String {
+        let counted = [
+            (self.allow.len(), "allow"),
+            (self.ask.len(), "ask"),
+            (self.deny.len(), "deny"),
+        ];
+        let parts: Vec<String> = counted
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, list)| format!("{n} {list}"))
+            .collect();
+        parts.join(", ")
     }
 }
 
@@ -214,6 +255,8 @@ pub struct Agent {
     pub effort: Option<Effort>,
     /// Tool-name patterns it may call; `None` means every tool (but `task`).
     pub tools: Option<Vec<String>>,
+    /// Permission rules of its own, on top of the session's.
+    pub rules: Rules,
     /// Model requests it may make before tools are withdrawn.
     pub max_steps: u32,
     /// Where it works, unless the call that runs it asks for a worktree.
@@ -346,6 +389,7 @@ fn builtins() -> Vec<Agent> {
             model: None,
             effort: None,
             tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
+            rules: Rules::default(),
             max_steps: DEFAULT_MAX_STEPS,
             isolation: Isolation::Shared,
             process: false,
@@ -361,6 +405,7 @@ fn builtins() -> Vec<Agent> {
             model: None,
             effort: None,
             tools: None,
+            rules: Rules::default(),
             max_steps: DEFAULT_MAX_STEPS,
             isolation: Isolation::Shared,
             process: false,
@@ -456,12 +501,22 @@ fn parse(stem: &str, text: &str, claude_compat: bool) -> Result<Agent> {
         None => None,
         Some(value) => Some(Effort::parse(value).map_err(anyhow::Error::msg)?),
     };
+    let rules = |key: &str| match field(key) {
+        None => Ok(Vec::new()),
+        Some(value) => rule_list(key, value),
+    };
+    let rules = Rules {
+        allow: rules("allow")?,
+        ask: rules("ask")?,
+        deny: rules("deny")?,
+    };
     Ok(Agent {
         name: name.to_string(),
         description: description.to_string(),
         model,
         effort,
         tools: field("tools").map(tool_list),
+        rules,
         max_steps,
         isolation,
         process,
@@ -487,10 +542,59 @@ fn tool_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The rules of an `allow`, `ask` or `deny` value: a list as `tools` takes
+/// it, except that a comma inside a rule's parentheses is part of its
+/// pattern (`mcp__x__y({"a":1,"b":*})`). Every rule must be one
+/// `[permissions]` would accept: a file with a rule that does not parse is
+/// not used at all, since leaving a `deny` out would widen the agent.
+fn rule_list(key: &str, value: &str) -> Result<Vec<String>> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    let mut items = vec![String::new()];
+    let mut depth = 0usize;
+    for c in value.chars() {
+        match c {
+            ',' if depth == 0 => items.push(String::new()),
+            _ => {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                items.last_mut().expect("never empty").push(c);
+            }
+        }
+    }
+    // Where one rule ends would be a guess: `bash(echo "(" *), read(x)`
+    // must not be read as a single rule that drops the second.
+    if depth != 0 {
+        bail!(
+            "`{key}`: the parentheses do not balance, so the rules cannot be told apart — a \
+             pattern here must balance its own"
+        );
+    }
+    let mut rules = Vec::new();
+    for item in &items {
+        // Quotes around a rule; none can be part of one at either end.
+        let text = item.trim().trim_matches(['"', '\'']);
+        if text.is_empty() {
+            continue;
+        }
+        Rule::parse(text).map_err(|e| anyhow::anyhow!("`{key}` rule `{text}`: {e}"))?;
+        rules.push(text.to_string());
+    }
+    Ok(rules)
+}
+
 /// `/agents`: the agents in `found`, where each comes from and what it may
 /// do. `root` is the project's, which its own agents' files are shown
-/// relative to.
-pub fn command(found: &Found, root: &Path) -> Vec<String> {
+/// relative to. `note` is what the session has to add about an agent — a
+/// line of its own under it — which a scan cannot know (whether its allow
+/// rules count).
+pub fn command(found: &Found, root: &Path, note: &dyn Fn(&Agent) -> Option<String>) -> Vec<String> {
     let mut out = vec![format!("{} agent(s):", found.agents.len())];
     for a in &found.agents {
         out.push(format!("  {} — {}", a.name, a.description));
@@ -519,10 +623,17 @@ pub fn command(found: &Found, root: &Path) -> Vec<String> {
             Isolation::Worktree => " · isolation: worktree",
         };
         let process = if a.process { " · process" } else { "" };
+        let rules = match a.rules.is_empty() {
+            true => String::new(),
+            false => format!(" · rules: {}", a.rules.summary()),
+        };
         out.push(format!(
-            "      {source} · tools: {tools} · max {} steps{model}{effort}{isolation}{process}",
+            "      {source} · tools: {tools} · max {} steps{model}{effort}{isolation}{process}{rules}",
             a.max_steps
         ));
+        if let Some(note) = note(a) {
+            out.push(format!("      ! {note}"));
+        }
     }
     if !found.invalid.is_empty() {
         out.push("skipped:".to_string());
@@ -530,7 +641,7 @@ pub fn command(found: &Found, root: &Path) -> Vec<String> {
     }
     out.push(
         "  define one in .atelier/agents/<name>.md (front matter: description, tools, model, \
-         effort, max_steps, isolation, process; the body is its system prompt)"
+         effort, max_steps, isolation, process, allow, ask, deny; the body is its system prompt)"
             .to_string(),
     );
     out
@@ -618,7 +729,7 @@ mod tests {
             root.join(".atelier/agents/writer.md"),
             "---\ndescription: d\nisolation: worktree\n---\nBody",
         );
-        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root, &|_| None).join("\n");
         assert!(
             listing.contains(
                 ".atelier/agents/writer.md · tools: all · max 40 steps · isolation: worktree"
@@ -648,7 +759,7 @@ mod tests {
             root.join(".atelier/agents/talker.md"),
             "---\ndescription: d\nprocess: true\n---\nBody",
         );
-        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root, &|_| None).join("\n");
         assert!(
             listing.contains(".atelier/agents/talker.md · tools: all · max 40 steps · process"),
             "{listing}"
@@ -698,12 +809,93 @@ mod tests {
         );
         assert_eq!(found.skipped("typo"), Some(found.invalid[0].as_str()));
         assert_eq!(found.skipped("deep"), None);
-        let listing = command(&found, &root).join("\n");
+        let listing = command(&found, &root, &|_| None).join("\n");
         assert!(
             listing.contains(".atelier/agents/deep.md · tools: all · max 40 steps · effort: high"),
             "{listing}"
         );
         assert!(listing.contains("skipped:\n  ") && listing.contains("typo.md"));
+    }
+
+    #[test]
+    fn rules_are_lists_of_permission_rules() {
+        let agent = parse(
+            "fixer",
+            "---\ndescription: d\nallow: bash(cargo test *), \"web_fetch(domain:docs.rs)\"\n\
+             ask:\n  - bash(git push *)\n  - mcp__db__query({\"sql\":\"*\",\"db\":\"prod\"})\n\
+             deny: [bash(rm *), 'read(~/.ssh/**)', write(.github/**)]\n---\nBody",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            agent.rules.allow,
+            ["bash(cargo test *)", "web_fetch(domain:docs.rs)"]
+        );
+        // A comma inside the parentheses is the pattern's.
+        assert_eq!(
+            agent.rules.ask,
+            [
+                "bash(git push *)",
+                "mcp__db__query({\"sql\":\"*\",\"db\":\"prod\"})"
+            ]
+        );
+        assert_eq!(
+            agent.rules.deny,
+            ["bash(rm *)", "read(~/.ssh/**)", "write(.github/**)"]
+        );
+        assert_eq!(agent.rules.summary(), "2 allow, 2 ask, 3 deny");
+
+        let plain = parse("p", "---\ndescription: d\n---\nBody", false).unwrap();
+        assert!(plain.rules.is_empty());
+        // Claude Code's directory is read the same way.
+        let claude = parse(
+            "c",
+            "---\ndescription: d\ndeny: bash(rm *)\n---\nBody",
+            true,
+        );
+        assert_eq!(claude.unwrap().rules.deny, ["bash(rm *)"]);
+
+        // A rule that does not parse must not be dropped quietly — least of
+        // all a deny: the file is not used.
+        let broken = |line: &str| {
+            let text = format!("---\ndescription: d\n{line}\n---\nBody");
+            parse("b", &text, false).unwrap_err().to_string()
+        };
+        let err = broken("deny: bash()");
+        assert!(
+            err.contains("`deny` rule `bash()`: the pattern is empty"),
+            "{err}"
+        );
+        let err = broken("allow: read(src/[)");
+        assert!(
+            err.contains("`allow` rule") && err.contains("path glob"),
+            "{err}"
+        );
+        // Nor two rules read as one.
+        let err = broken("deny: bash(echo \"(\" *), read(.env)");
+        assert!(
+            err.contains("`deny`: the parentheses do not balance"),
+            "{err}"
+        );
+
+        let (root, global) = dirs("rules");
+        write(
+            root.join(".atelier/agents/fixer.md"),
+            "---\ndescription: d\nallow: bash(cargo test *)\ndeny: bash(rm *), write(.github/**)\n---\nBody",
+        );
+        let listing = command(&discover(&root, Some(&global)), &root, &|_| None).join("\n");
+        assert!(
+            listing.contains(
+                ".atelier/agents/fixer.md · tools: all · max 40 steps · rules: 1 allow, 2 deny"
+            ),
+            "{listing}"
+        );
+        // What the session has to say about an agent goes under its lines.
+        let note = |a: &Agent| (a.name == "fixer").then(|| "its allow rule waits".to_string());
+        let listing = command(&discover(&root, Some(&global)), &root, &note);
+        let at = listing.iter().position(|l| l.contains("fixer.md")).unwrap();
+        assert_eq!(listing[at + 1], "      ! its allow rule waits");
+        assert_eq!(listing.iter().filter(|l| l.contains("! ")).count(), 1);
     }
 
     #[test]
@@ -791,7 +983,7 @@ mod tests {
             Source::Builtin
         ));
 
-        let listing = command(&discover(&root, Some(&global)), &root).join("\n");
+        let listing = command(&discover(&root, Some(&global)), &root, &|_| None).join("\n");
         assert!(listing.contains("4 agent(s):"), "{listing}");
         assert!(listing.contains(".atelier/agents/other.md · tools: all · max 40 steps"));
         assert!(listing.contains("built-in · tools: all"));
