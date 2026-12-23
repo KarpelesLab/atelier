@@ -688,12 +688,10 @@ fn a_unix_socket_session_runs_a_turn() {
 
     let mock = Mock::scripted(|_, _| answer("hello over the socket"));
     let dir = unique_dir("unix");
-    // Short, in the temp directory (which `TMPDIR` names): a socket's path
-    // has to fit in its address. The directory is the listener's to make,
-    // and goes with the test.
-    let name = dir.file_name().unwrap().to_str().unwrap();
-    let tag = &name[name.len() - 12..];
-    let beside = Dir(std::env::temp_dir().join(format!("atl-{tag}")));
+    // Beside the project, in the test's own directory, whose names are
+    // short: a socket's path has to fit in its address. The directory is
+    // the listener's to make, and goes with the test.
+    let beside = Dir(dir.with_extension("sock"));
     let socket = beside.join("serve.sock");
     let arg = format!("unix:{}", socket.display());
     let mut listener = Listener::start(&mock, &dir, &["--listen", &arg], None);
