@@ -16,7 +16,7 @@ publish = false
 rsurl = "0.1.12"
 purecrypto = "0.10"
 # PDF text extraction for the `read` tool (pure Rust).
-oxideav-pdf = "0.2"
+oxideav-pdf = "0.3"
 # Decompresses release downloads for self-update (pure Rust).
 compcol = { version = "0.8", default-features = false, features = ["std", "gzip"] }
 serde = { version = "1", features = ["derive"] }

@@ -821,9 +821,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-pdf"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "638cd2bd467620bf39deadd5d55c703a4394687e874346845ffe2bc04e0db303"
+checksum = "f934cd28cdcfcbb068e4b2269a3fbec577c49b68488d7d4b13dba7d158dce487"
 dependencies = [
  "aes",
  "aes-kw",

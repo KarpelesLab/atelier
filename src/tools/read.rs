@@ -253,15 +253,20 @@ fn pdf_text(resolved: &Path, pages: Option<&str>) -> Result<String> {
 
 /// A page's runs as text lines, in the order the page draws them — which
 /// is reading order for the producers that matter (and keeps columns
-/// apart), and doesn't depend on which way the page's y axis points (run
-/// positions don't include the page's transform, and many producers flip
-/// it). A run whose baseline differs from the current line's (by more than
-/// half the font size) starts a new line; runs within a line are ordered
-/// left to right.
+/// apart), and doesn't depend on which way the page's y axis points (many
+/// producers flip it). A run whose baseline differs from the current line's
+/// (by more than half the font size) starts a new line; runs within a line
+/// are ordered left to right.
+///
+/// The font size here is the run's em as it is drawn
+/// ([`oxideav_pdf::TextRun::em`]), not the operand of `Tf`: positions are
+/// in the page's user space, with every scale the content applies, and a
+/// page drawn at a tenth of its coordinates (`0.1 0 0 0.1 0 0 cm`, then
+/// `/F1 110 Tf`) has lines 14 units apart, not 140.
 fn layout_lines(runs: Vec<&oxideav_pdf::TextRun>) -> Vec<String> {
     let mut lines: Vec<(f32, Vec<&oxideav_pdf::TextRun>)> = Vec::new();
     for run in runs {
-        let tolerance = (run.font_size.abs() * 0.5).max(1.0);
+        let tolerance = (run.em().abs() * 0.5).max(1.0);
         match lines.last_mut() {
             Some((y, line)) if (*y - run.position.1).abs() <= tolerance => line.push(run),
             _ => lines.push((run.position.1, vec![run])),
@@ -563,10 +568,9 @@ mod tests {
         assert!(parse_pages("x").is_err());
     }
 
-    #[test]
-    fn reads_pdf_text() {
-        // A one-page PDF saying "ZEBRA42".
-        let stream = b"BT /F1 24 Tf 20 40 Td (ZEBRA42) Tj ET";
+    /// A one-page PDF whose page content is `stream`, with Helvetica as
+    /// `/F1`.
+    fn one_page_pdf(stream: &[u8]) -> Vec<u8> {
         let objs: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -601,6 +605,13 @@ mod tests {
             )
             .bytes(),
         );
+        pdf
+    }
+
+    #[test]
+    fn reads_pdf_text() {
+        // A one-page PDF saying "ZEBRA42".
+        let pdf = one_page_pdf(b"BT /F1 24 Tf 20 40 Td (ZEBRA42) Tj ET");
         let root = tempdir("read-pdf");
         std::fs::write(root.join("d.pdf"), pdf).unwrap();
         let mut fstate = FileState::new();
@@ -621,16 +632,38 @@ mod tests {
         assert!(ReadTool.call(&mut ctx, json!({"path": "bad.pdf"})).is_err());
     }
 
+    /// Positions come in the page's user space: content drawn under a
+    /// scale has its lines told apart by the size the text is drawn at, not
+    /// by the operand of `Tf`.
+    #[test]
+    fn pdf_lines_stay_apart_under_a_scaled_page() {
+        // Ten units to the point, as PostScript converters write it.
+        let scaled = one_page_pdf(
+            b"q 0.1 0 0 0.1 0 0 cm BT /F1 110 Tf 720 7200 Td (First line) Tj \
+              0 -140 Td (Second line) Tj 0 -140 Td (Third line) Tj ET Q",
+        );
+        // A unit font, sized by the text matrix; the `2` sits two units low.
+        let matrix = one_page_pdf(
+            b"BT /F1 1 Tf 11 0 0 11 72 720 Tm (First line) Tj \
+              11 0 0 11 72 706 Tm (H) Tj 11 0 0 11 80 704 Tm (2) Tj \
+              11 0 0 11 86 706 Tm (O is water) Tj 11 0 0 11 72 692 Tm (Third line) Tj ET",
+        );
+        let root = tempdir("read-pdf-scaled");
+        std::fs::write(root.join("scaled.pdf"), scaled).unwrap();
+        std::fs::write(root.join("matrix.pdf"), matrix).unwrap();
+        assert_eq!(
+            pdf_text(&root.join("scaled.pdf"), None).unwrap(),
+            "[page 1]\nFirst line\nSecond line\nThird line\n"
+        );
+        assert_eq!(
+            pdf_text(&root.join("matrix.pdf"), None).unwrap(),
+            "[page 1]\nFirst line\nH2O is water\nThird line\n"
+        );
+    }
+
     #[test]
     fn pdf_runs_become_lines() {
-        let run = |text: &str, x: f32, y: f32| oxideav_pdf::TextRun {
-            text: text.into(),
-            position: (x, y),
-            font_name: "F1".into(),
-            font_size: 10.0,
-            render_mode: Default::default(),
-            text_rise: 0.0,
-        };
+        let run = |text: &str, x: f32, y: f32| oxideav_pdf::TextRun::new(text, (x, y), "F1", 10.0);
         // Lines come out in drawing order whichever way y points (this page
         // draws its first line at the larger y; a flipped one wouldn't);
         // within a line, runs are ordered by x, with their own space glyphs
