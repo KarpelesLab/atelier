@@ -4507,3 +4507,54 @@ fn a_terminal_gone_before_its_session_is_up_leaves_none_behind() {
     assert_eq!(next.exit(), 0);
     wait_until("the session's process to be gone", || !alive(host));
 }
+
+/// `/stop` in a turn that will not end — the model has not answered — is
+/// not waited for at the terminal, and the session ends where it is; an
+/// `atelier` started in that moment waits for it to be gone instead of
+/// joining it, and carries the conversation on in a session of its own.
+#[test]
+fn a_session_stopped_in_a_turn_that_will_not_end_makes_way_for_the_next() {
+    let release = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&release);
+    let mock = Mock::start(Arc::new(move |_, body, stream| {
+        let said = last_user(body);
+        if !said.contains("forever") {
+            let word = said.split_whitespace().last().unwrap_or("");
+            let _ = stream.write_all(&answer(&format!("re: {word}")));
+            return;
+        }
+        // The model that never answers.
+        while !held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }));
+    let dir = project("bg-stuck");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+    term.line("think forever");
+    wait_until("the request to reach the model", || mock.requests() == 2);
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    term.wait_for("the session was stopped: it has ended");
+
+    let mut next = Term::start(&mock, &dir, &["--continue"]);
+    next.wait_for("resumed session (");
+    next.wait_for("remote control of the session of pid");
+    assert!(!alive(host));
+    let after = background(&dir);
+    assert_ne!(after, host);
+    next.wait_for("re: one");
+    next.wait_for("── now ──");
+    next.line("say two");
+    next.wait_for("re: two");
+    wait_idle(&dir);
+    next.line("/stop");
+    assert_eq!(next.exit(), 0);
+    release.store(true, Ordering::SeqCst);
+    wait_until("the session's process to be gone", || !alive(after));
+    assert!(ateliers_in(&dir).is_empty());
+}

@@ -908,7 +908,8 @@ impl Hub {
             "jobs": jobs.iter().filter(|j| j.running).count(),
             "agents": state.agents.as_ref().map_or(0, |count| count()),
             "client": state.client,
-            "remote": state.sharing != Sharing::Closed,
+            // (Not while it is letting go: nobody can attach then.)
+            "remote": state.sharing != Sharing::Closed && state.yielding.is_none(),
             "request_only": state.sharing == Sharing::Requests,
             "remotes": state.remotes.len(),
         })
@@ -946,6 +947,12 @@ impl Hub {
             crate::tools::bash::kill_all();
             crate::workers::jobs::shutdown();
             crate::lsp::kill_all();
+            // Whoever takes a session over stops what its owner left
+            // running. Nobody comes after a session that was asked to end:
+            // it does that itself.
+            if stopped {
+                super::takeover::stop_own();
+            }
             // A script's run was cut short, and should hear of it; the
             // others ended as on a quit.
             let status = match hub.record.kind {

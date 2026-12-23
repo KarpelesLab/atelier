@@ -151,6 +151,13 @@ pub(super) fn run(live: &Live, seat: &mut Seat) -> Result<Outcome> {
     })
 }
 
+/// Stop everything this process started and has not stopped itself: for
+/// an owner that ends where it is with nobody taking its place (`/stop`
+/// on a session that could not let go in time).
+pub(super) fn stop_own() {
+    sweep(&proc::descendants(std::process::id()));
+}
+
 /// Stop what the owner left: each of `left` that is still the process it
 /// was, and what those started. Returns how many there were.
 fn sweep(left: &[proc::Proc]) -> usize {

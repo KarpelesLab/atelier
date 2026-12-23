@@ -1028,10 +1028,16 @@ mod imp {
     }
 
     /// On the way out: take the socket away. The claim goes with the
-    /// process.
+    /// process. A session that was asked to end (`/stop`) also stops what
+    /// it started and a quit would have left running — an agent's process
+    /// deep in a command, say: nobody takes its place to do that, and it
+    /// has no terminal whose closing would.
     pub fn release() {
         if let Some(hub) = owner() {
             hub.close();
+            if hub.stopped() {
+                takeover::stop_own();
+            }
         }
     }
 
