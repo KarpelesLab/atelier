@@ -36,9 +36,10 @@
 //!   runs where an allow rule covers them — a file's word for what a
 //!   program does, in the one mode that promises nothing changes.
 //!
-//! `[coordinator]` and `[loops]` are left out too while the project is not
-//! trusted, though they are not part of what is accepted: they say how far
-//! the instance goes unattended, which is the user's to say.
+//! `[coordinator]`, `[loops]` and `[session]` are left out too while the
+//! project is not trusted, though they are not part of what is accepted:
+//! they say how far the instance goes unattended, and how long it stays
+//! there, which is the user's to say.
 //!
 //! Everything else in the file applies as before, and so do `deny` and `ask`
 //! rules and the stricter modes: they only restrict. The user-global file is
@@ -826,6 +827,8 @@ impl Trust {
         // `/loop` goes on unattended, are the user's to say.
         s.coordinator = Default::default();
         s.loops = Default::default();
+        // And so is how long a session nobody uses stays in the background.
+        s.session = Default::default();
         // Without its providers, a model addressed on one of them would be
         // sent to the default endpoint under a name it doesn't know; such
         // choices fall back like unset ones, so the session still talks.
@@ -1794,7 +1797,8 @@ wake = "questions"
         let user = settings(USER);
         let hostile = settings(&format!(
             "{HOSTILE}\n[sandbox]\nenabled = false\nnetwork = [\"evil.example\"]\n\n\
-             [coordinator]\nwake = \"always\"\n\n[loops]\nmax_runs = 1000\n"
+             [coordinator]\nwake = \"always\"\n\n[loops]\nmax_runs = 1000\n\n\
+             [session]\nidle_exit = \"never\"\n"
         ));
         let trust = Trust::load(&root, &hostile, Store::default());
         assert_eq!(trust.state(), State::Untrusted);
@@ -1825,6 +1829,7 @@ wake = "questions"
         // How far the instance goes unattended stays the user's to say.
         assert_eq!(s.coordinator.wake, Some(crate::coord::Wake::Questions));
         assert_eq!(s.loops.max_runs, None);
+        assert_eq!(s.session.idle_exit, None);
         assert!(s.hooks.is_empty());
         assert!(s.provider.is_empty());
         // What is not gated is laid over the user's as usual.
@@ -1859,6 +1864,7 @@ wake = "questions"
         assert_eq!(s.sandbox.enabled, Some(false));
         assert_eq!(s.coordinator.wake, Some(crate::coord::Wake::Always));
         assert_eq!(s.loops.max_runs, Some(1000));
+        assert_eq!(s.session.idle_exit.as_deref(), Some("never"));
         // Without a mode of the user's, the accepted `yolo` is in force.
         let s = trust.layered(&hostile, &Settings::default());
         assert_eq!(s.defaults.mode, Some(Mode::Yolo));

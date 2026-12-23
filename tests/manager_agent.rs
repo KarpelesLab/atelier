@@ -695,6 +695,106 @@ fn it_is_told_when_a_session_it_sent_work_to_is_done_or_asks() {
     end(&home);
 }
 
+// ------------------------------------------------------ left to itself
+
+/// A [`Project`] that goes with its test whether it passed or not: what
+/// its sessions and the Manager agent wrote is beside it.
+/// (`ATELIER_TEST_KEEP=1` leaves it, to look at what a failed test left.)
+struct Home(Option<Project>);
+
+fn home(name: &str) -> Home {
+    Home(Some(project(name)))
+}
+
+impl std::ops::Deref for Home {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.0.as_ref().expect("the project")
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let Some(project) = self.0.take() else {
+            return;
+        };
+        let dir = project.to_path_buf();
+        // What is still running is ended first.
+        drop(project);
+        if std::env::var_os("ATELIER_TEST_KEEP").is_some() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for beside in ["run", "state", "data", "home", "config"] {
+            let _ = std::fs::remove_dir_all(dir.with_extension(beside));
+        }
+    }
+}
+
+/// `[session] idle_exit` is the operator's word for the Manager agent
+/// too: left alone it ends by itself, and the next order starts it again
+/// with the conversation it had. But not while a session it sent work to
+/// is still at it: its own turn is over and nobody is attached to it, and
+/// it is waiting to be told how that went.
+#[test]
+fn it_is_not_left_to_end_while_a_session_it_sent_work_to_is_at_it() {
+    use std::time::{Duration, Instant};
+    let mock = model();
+    let home = home("idle");
+    configure(&home, "[session]\nidle_exit = \"3s\"\n");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please hold" } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    wait_until("the command to start", || home.join("started").exists());
+    let pid = agent_pid(&home);
+    wait_until("the agent's own turn to be over", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    // For a good while longer than it may be left alone.
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        assert!(alive(pid), "it ended while a session it sent work to ran");
+        let row = agent_row(&mock, &home);
+        assert!(row["ends_in"].is_null(), "{row}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // The session is done: the agent is told, deals with it — and then
+    // nothing is left for it to wait for.
+    std::fs::write(home.join("go"), "").unwrap();
+    wait_until("news of the turn's end", || {
+        (mock.prompts().iter()).any(|p| p.contains("Nobody typed this") && p.contains("Turn over:"))
+    });
+    wait_until("the Manager agent to end by itself", || !alive(pid));
+    wait_until("its session to be nobody's", || agent(&home).is_none());
+
+    // The next order starts it again, in the conversation it had.
+    let (code, out, err) = order(&mock, &home, &["anything new?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "heard: anything new?");
+    let again = agent_pid(&home);
+    assert_ne!(again, pid);
+    let bodies = mock.bodies();
+    let last = (bodies.iter().rev())
+        .find(|b| from_agent(&serde_json::from_str(b).unwrap()))
+        .expect("a request of the Manager agent's");
+    has(last, "please hold");
+    has(last, "Turn over:");
+
+    // And that one is left alone in its turn.
+    wait_until("the Manager agent to end by itself again", || {
+        !alive(again) && agent(&home).is_none()
+    });
+    repl.kill();
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}
+
 // -------------------------------------------------------- the dashboard
 
 const UP: &[u8] = b"\x1b[A";

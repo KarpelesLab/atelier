@@ -104,6 +104,9 @@ pub struct Settings {
     /// What plan mode takes a `bash` command to do.
     #[serde(default, skip_serializing_if = "PlanSettings::is_unset")]
     pub plan: PlanSettings,
+    /// How long a session in the background stays when nobody uses it.
+    #[serde(default, skip_serializing_if = "SessionSettings::is_unset")]
+    pub session: SessionSettings,
 }
 
 /// `[plan]`: commands the user vouches for as only reading, on top of the
@@ -126,6 +129,59 @@ impl PlanSettings {
     /// Nothing set: the table is left out when the settings are written.
     fn is_unset(&self) -> bool {
         self.reads.is_empty()
+    }
+}
+
+/// `[session]`: when a session that runs in the background ends by itself
+/// (see `docs/sessions.md`).
+///
+/// ```toml
+/// [session]
+/// idle_exit = "8h"
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    /// How long a session in the background stays with nobody attached to
+    /// it and nothing going on in it, before it saves and ends itself: a
+    /// whole number of seconds, minutes, hours or days (`90s`, `30m`, `8h`,
+    /// `2d`). Unset, or `never`: it stays until it is stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_exit: Option<String>,
+}
+
+impl SessionSettings {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The time `idle_exit` names, `None` when the session is to stay —
+    /// or, for a value that is no time, why not: the session stays then
+    /// too, which is the careful reading of a typo.
+    pub fn idle_exit(&self) -> Result<Option<std::time::Duration>, String> {
+        let Some(spec) = self.idle_exit.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if matches!(spec, "" | "never" | "off") {
+            return Ok(None);
+        }
+        let unit = match spec.chars().last() {
+            Some('s') => Some(1),
+            Some('m') => Some(60),
+            Some('h') => Some(3600),
+            Some('d') => Some(86400),
+            _ => None,
+        };
+        unit.and_then(|unit| {
+            let n = spec[..spec.len() - 1].parse::<u64>().ok()?;
+            n.checked_mul(unit).filter(|secs| *secs > 0)
+        })
+        .map(|secs| Some(std::time::Duration::from_secs(secs)))
+        .ok_or_else(|| {
+            format!(
+                "[session] idle_exit = \"{spec}\" is not a time (90s, 30m, 8h, 2d, or never): \
+                 the session stays until it is stopped"
+            )
+        })
     }
 }
 
@@ -815,8 +871,8 @@ impl Settings {
     /// rules, table by table (`docs/configuration.md` has them too):
     ///
     /// - **Scalar keys** (`[defaults]`, `[review]`, `[models]`, `[goals]`,
-    ///   `[agents]`, `[loops]`, `[coordinator]`, `[sandbox] enabled` and
-    ///   `memory_mb`) override key by key: the project's where it says,
+    ///   `[agents]`, `[loops]`, `[coordinator]`, `[session]`, `[sandbox]
+    ///   enabled` and `memory_mb`) override key by key: the project's where it says,
     ///   else the user's.
     /// - **The permission mode** (`[defaults] mode`, and `approve`, its
     ///   older spelling) is one setting per file, and a project's counts
@@ -971,6 +1027,9 @@ impl Settings {
             },
             loops: LoopSettings {
                 max_runs: p.loops.max_runs.or(u.loops.max_runs),
+            },
+            session: SessionSettings {
+                idle_exit: pick(&p.session.idle_exit, &u.session.idle_exit),
             },
         }
     }
@@ -1275,6 +1334,9 @@ wake_max = 7
 [loops]
 max_runs = 9
 
+[session]
+idle_exit = "8h"
+
 [models]
 small = "user-small"
 summary = "user-summary"
@@ -1324,6 +1386,7 @@ memory_mb = 2048
         assert_eq!(s.agents.max_background, Some(2));
         assert_eq!(s.coordinator.wake, Some(crate::coord::Wake::Questions));
         assert_eq!(s.loops.max_runs, Some(9));
+        assert_eq!(s.session.idle_exit.as_deref(), Some("8h"));
         assert_eq!(s.models.summary.as_deref(), Some("user-summary"));
         assert_eq!(s.sandbox.enabled, Some(true));
 
@@ -1619,6 +1682,46 @@ command = "cargo clippy"
         let s = Settings::layered(&user, &Settings::default());
         assert!(s.diagnostics.is_empty());
         assert_eq!(s.local.model.as_deref(), Some("user/weights"));
+    }
+
+    /// `[session] idle_exit` is a whole number of seconds, minutes, hours
+    /// or days; unset or `never`, the session stays, and so it does on a
+    /// value that is no time — which is said.
+    #[test]
+    fn idle_exit_is_a_time_or_never() {
+        use std::time::Duration;
+        let of = |spec: &str| {
+            parse(&format!("[session]\nidle_exit = \"{spec}\"\n"))
+                .session
+                .idle_exit()
+        };
+        assert_eq!(parse("").session.idle_exit(), Ok(None));
+        assert_eq!(of("never"), Ok(None));
+        assert_eq!(of("off"), Ok(None));
+        assert_eq!(of("90s"), Ok(Some(Duration::from_secs(90))));
+        assert_eq!(of("30m"), Ok(Some(Duration::from_secs(1800))));
+        assert_eq!(of(" 8h "), Ok(Some(Duration::from_secs(8 * 3600))));
+        assert_eq!(of("2d"), Ok(Some(Duration::from_secs(2 * 86400))));
+        for wrong in ["8", "h", "0h", "-1h", "1.5h", "8 hours", "soon"] {
+            let why = of(wrong).expect_err(wrong);
+            assert!(
+                why.contains("is not a time (90s, 30m, 8h, 2d, or never)"),
+                "{why}"
+            );
+        }
+        // The project's where it says, else the user's.
+        let user = parse("[session]\nidle_exit = \"8h\"\n");
+        let project = parse("[session]\nidle_exit = \"never\"\n");
+        let unset = Settings::default();
+        let layered = |u, p| Settings::layered(u, p).session.idle_exit();
+        assert_eq!(
+            layered(&user, &unset),
+            Ok(Some(Duration::from_secs(8 * 3600)))
+        );
+        assert_eq!(layered(&user, &project), Ok(None));
+        // Unset, nothing is written.
+        let plain = tomlproc::serde::to_string(&Settings::default()).unwrap();
+        assert!(!plain.contains("session"), "{plain}");
     }
 
     /// Who answers tool approvals is the user's to say, in either

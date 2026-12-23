@@ -262,13 +262,67 @@ atelier — remote control of the session of pid 4021
   which is answered there. A session that cannot start says why there, in
   its own words, and nothing is left running. A terminal that is closed or
   interrupted before its session is up takes the starting session with it.
-- **Nothing ends it but you.** It does not exit when the last terminal
-  leaves or after a time without one, and it does not come back after a
-  reboot. An idle one costs a process, its language and MCP servers, and
-  the CLI of a Claude or Codex backend.
+- **Nothing ends it but you**, unless you set it to end by itself. It
+  does not exit when the last terminal leaves, and it does not come back
+  after a reboot. An idle one costs a process, its language and MCP
+  servers, and the CLI of a Claude or Codex backend: [`[session]
+  idle_exit`](#when-it-ends-by-itself) has it end once it has been left
+  alone for a time you choose.
 
 After an update, a session that is running goes on as the version it was
 started as; `/stop`, then `atelier --continue`, restarts it as the new one.
+
+#### When it ends by itself
+
+Off unless you set it. With
+
+```toml
+[session]
+idle_exit = "8h"
+```
+
+in your user-global `atelier.toml` (or in a [trusted](trust.md) project's),
+a background session ends itself once it has been left alone for that
+long: saved, and with its servers stopped, exactly as `/stop` leaves it.
+"Left alone" means all of this, for the whole time:
+
+- no terminal and no program is attached to it — one that only looks
+  counts as attached;
+- no turn and no command is running;
+- no background job, subagent or [worker](worker-review.md) it started is
+  running, and a Claude or Codex backend reports no background task;
+- nothing it asked is waiting for an answer, and nothing was sent to it
+  that it has not taken;
+- no [`/loop`](loops.md) is set, and no [wake](coordinator.md#waking-an-idle-instance)
+  is due.
+
+Anything of that starts the time again from zero. The session looks once a
+second, so it ends within a second of the time you set; the time is counted
+on the machine's monotonic clock, which on Linux and macOS does not run
+while the machine is suspended.
+
+**Before**: `atelier manager list` says when a session that is counting
+will end, and the JSON snapshot and `owner/status` have it in seconds
+(`ends_in`; `idle_exit` is the setting):
+
+```text
+   4021  idle          api · managed · qwen3-coder · /home/me/api
+         Reply   The migration is in place.
+         Ends    in 7h 12m if nobody attaches and nothing starts ([session] idle_exit)
+```
+
+**After**: the next `atelier` in the directory starts a session of its
+own, as after `/stop`, and is told what became of the last one, once:
+
+```text
+$ atelier
+the session that ran here in the background ended by itself 2d 3h ago: nobody had been attached to it, and nothing had run in it, for 8h ([session] idle_exit). `atelier --continue` picks its conversation up.
+```
+
+The [Manager agent](manager.md) is a background session, and your setting
+is its too — but it is not left alone while a session it sent work to is
+still at it, or while it has news of one that it has not acted on: it is
+waiting. The next order starts it again, in the conversation it had.
 
 ### In the terminal's own process: `--foreground`
 

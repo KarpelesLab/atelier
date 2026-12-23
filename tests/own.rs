@@ -5081,6 +5081,171 @@ fn a_terminal_of_a_background_session_reviews_the_workers() {
     wait_until("the session's process to be gone", || !alive(host));
 }
 
+/// The user's own settings file of the test whose project is `dir`.
+fn user_settings(dir: &Path, text: &str) {
+    let config = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("atelier.toml"), text).unwrap();
+}
+
+/// `[session] idle_exit`: a session in the background that nobody is
+/// attached to, and in which nothing runs, ends by itself after that long
+/// — saved, as `/stop` leaves it — and not before: not with a terminal or
+/// a program on it, nor while a job it started is running. Whoever looks
+/// is told when it will (`owner/status`, Manager's list). The next
+/// `atelier` in the directory is told what became of it, once, and
+/// `--continue` picks its conversation up.
+#[test]
+fn a_background_session_left_alone_ends_by_itself_when_it_is_set_to() {
+    let mock = Mock::scripted(|n, body| {
+        let said = last_user(body);
+        match said.split_whitespace().last() {
+            _ if after_tool(body) => answer("started"),
+            Some(gate) if gate.starts_with("go-") => tool_calls(&[(
+                &format!("call_{n}"),
+                "bash",
+                json!({
+                    "command": format!("while [ ! -e {gate} ]; do sleep 0.02; done"),
+                    "background": true,
+                }),
+            )]),
+            _ => answer("re"),
+        }
+    });
+    let dir = project("idle");
+    user_settings(&dir, "[session]\nidle_exit = \"3s\"\n");
+    let allowed = Duration::from_secs(3);
+    // Nothing ends it for a good while longer than it may be left alone.
+    let stays = |host: u32, why: &str| {
+        let mut asking = Remote::connect(&dir);
+        let until = Instant::now() + allowed + Duration::from_secs(2);
+        while Instant::now() < until {
+            assert!(alive(host), "the session ended {why}");
+            let status = asking.result("owner/status", json!({}));
+            assert_eq!(status["idle_exit"], 3, "{status}");
+            assert!(status["ends_in"].is_null(), "{why}: {status}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    term.line("work go-job");
+    term.wait_for("started");
+    wait_idle(&dir);
+    stays(host, "with a terminal on it");
+    assert!(board(&mock, &dir)["sessions"][0]["ends_in"].is_null());
+
+    // The terminal leaves, and the job is still running.
+    term.keys(b"\x04");
+    assert_eq!(term.exit(), 0);
+    let mut asking = Remote::connect(&dir);
+    wait_until("the terminal to have left", || {
+        asking.result("owner/status", json!({}))["remotes"] == 0
+    });
+    stays(host, "while a job it started was running");
+
+    // The job ends: the time runs from here, and is said.
+    std::fs::write(dir.join("go-job"), "").unwrap();
+    wait_until("the session to say when it ends", || {
+        asking.result("owner/status", json!({}))["ends_in"].is_u64()
+    });
+    let status = asking.result("owner/status", json!({}));
+    assert!(status["ends_in"].as_u64().unwrap() <= 3, "{status}");
+    let listed = board(&mock, &dir);
+    assert!(listed["sessions"][0]["ends_in"].is_u64(), "{listed}");
+    let out = atelier(&mock.base_url(), &dir, &["manager", "list"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.contains("s if nobody attaches and nothing starts ([session] idle_exit)"),
+        "{out}"
+    );
+
+    // A program on it holds it too, and its leaving starts the time again.
+    let program = Remote::attach(&dir, false);
+    stays(host, "with a program on it");
+    let left = Instant::now();
+    drop(program);
+    wait_until("the session to end by itself", || !alive(host));
+    assert!(left.elapsed() + Duration::from_millis(500) >= allowed);
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+    assert!(ateliers_in(&dir).is_empty());
+
+    // The next one there is told, and starts a conversation of its own.
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("the session that ran here in the background ended by itself ");
+    term.wait_for(
+        "nobody had been attached to it, and nothing had run in it, for 3s ([session] idle_exit). \
+         `atelier --continue` picks its conversation up.",
+    );
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    assert!(!term.text().contains("── now ──"));
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+
+    // Told once; and the conversation it had is there to continue.
+    let mut term = Term::start(&mock, &dir, &["--continue"]);
+    term.wait_for("resumed session (");
+    term.wait_for("remote control of the session of pid");
+    term.wait_for("› work go-job");
+    term.wait_for("── now ──");
+    assert!(!term.text().contains("ended by itself"), "{}", term.text());
+    let host = background(&dir);
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
+
+/// A `[session] idle_exit` that is no time ends nothing, and is said to
+/// the first terminal; and without the setting a session that is left
+/// alone stays, with nothing said of an end.
+#[test]
+fn a_session_stays_when_idle_exit_is_unset_or_no_time() {
+    let mock = echo();
+    for setting in [Some("soon"), None] {
+        let dir = project(if setting.is_some() {
+            "idle-no"
+        } else {
+            "idle-off"
+        });
+        if let Some(value) = setting {
+            user_settings(&dir, &format!("[session]\nidle_exit = \"{value}\"\n"));
+        }
+        let mut term = Term::start(&mock, &dir, &[]);
+        term.wait_for("remote control of the session of pid");
+        let host = background(&dir);
+        if setting.is_some() {
+            term.wait_for(
+                "[session] idle_exit = \"soon\" is not a time (90s, 30m, 8h, 2d, or never): \
+                 the session stays until it is stopped",
+            );
+        }
+        term.keys(b"\x04");
+        assert_eq!(term.exit(), 0);
+        let mut asking = Remote::connect(&dir);
+        wait_until("the terminal to have left", || {
+            asking.result("owner/status", json!({}))["remotes"] == 0
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let status = asking.result("owner/status", json!({}));
+            assert!(alive(host) && status["idle_exit"].is_null(), "{status}");
+            assert!(status["ends_in"].is_null(), "{status}");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let mut term = Term::start(&mock, &dir, &[]);
+        term.wait_for(&format!("remote control of the session of pid {host}"));
+        term.line("/stop");
+        assert_eq!(term.exit(), 0);
+        wait_until("the session's process to be gone", || !alive(host));
+    }
+}
+
 /// `--foreground`, or `ATELIER_FOREGROUND=1`: the session is the
 /// terminal's own process's, as it was before sessions ran in the
 /// background, and ends with it.

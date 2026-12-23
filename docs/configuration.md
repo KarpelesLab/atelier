@@ -104,7 +104,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[review]` | both | per key | |
 | `[models]` | both | per key | |
 | `[goals]`, `[agents]` | both | per key | |
-| `[coordinator]`, `[loops]` | both | per key; the project's only once trusted | how far the instance goes unattended is yours to say |
+| `[coordinator]`, `[loops]`, `[session]` | both | per key; the project's only once trusted | how far the instance goes unattended, and how long it stays, is yours to say |
 | `[permissions] allow`, `ask`, `deny` | both | yours, then the project's; the project's `allow` once trusted | rules only add; a project cannot remove one of yours |
 | `[permissions.reviewer]` | both | whole table; an untrusted project's only to switch it off | `policy` is a path relative to its own file |
 | `[plan] reads` | both | yours, then the project's (once trusted) | what a program does is not a repository's to say unasked |
@@ -719,6 +719,36 @@ How long a [`/loop`](loops.md) may go on.
 [loops]
 max_runs = 50   # runs one loop gets before it stops by itself (default 50)
 ```
+
+## `[session]`
+
+When a [session in the background](sessions.md#a-session-in-the-background)
+ends by itself. Unset, it never does: it stays until `/stop`.
+
+```toml
+[session]
+idle_exit = "8h"   # ends itself once nobody has used it for this long
+```
+
+| Field       | Type   | Meaning |
+|-------------|--------|---------|
+| `idle_exit` | string | How long the session may be left alone before it saves and ends itself, as `/stop` would end it: a whole number of seconds, minutes, hours or days (`90s`, `30m`, `8h`, `2d`). `never`, or no value (the default): it stays |
+
+The time counts while **all** of this holds, and starts again from zero
+whenever one of them stops holding: no terminal and no program is attached
+to the session; no turn and no command is running; no background job,
+subagent or [worker](worker-review.md) of its is running; nothing is asked
+and waiting for an answer; and no [`/loop`](loops.md) is set. See [When it
+ends by itself](sessions.md#when-it-ends-by-itself) for what you are told,
+before and after.
+
+The setting is read while the session runs: a change made with `/config`
+counts from then on. A value that is no time ends nothing, and the first
+terminal on the session is told so. It applies to background sessions only —
+a `--foreground` session, the line REPL, `--print`, `serve` and `acp` end
+with what runs them. Put it in your user-global `atelier.toml` to make it
+your choice for every project, the [Manager agent](manager.md) included; a
+project's counts only once the project is [trusted](trust.md).
 
 ## `[coordinator]`
 

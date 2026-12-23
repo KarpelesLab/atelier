@@ -679,6 +679,11 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
         if r.queued_len() > 0 {
             return Ok(Idle::Queued);
         }
+        // Left alone for as long as `[session] idle_exit` allows: the
+        // session ends, as one that was asked to.
+        if r.front == Front::Managed && host::unattended(r, session) {
+            return Ok(Idle::Yield);
+        }
         let wait = match remote::attached() {
             0 => IDLE_POLL,
             _ => KEY_POLL,
@@ -1469,6 +1474,11 @@ struct Renderer {
     /// What a session without a terminal had to say as it started, kept
     /// for the first front end that shows it (see [`Hosted`]).
     greeting: Vec<String>,
+    /// For a session without a terminal: when it last looked at whether it
+    /// has been left alone for long enough to end by itself, and what it
+    /// said of a `[session] idle_exit` that is no time (see
+    /// [`host::unattended`]).
+    unattended: (Option<Instant>, Option<String>),
     /// The full screen of this terminal's that is up: the keys are its
     /// own, and nothing is drawn under it (see [`screen`]).
     screen: Option<screen::Up>,
@@ -1500,6 +1510,7 @@ impl Renderer {
             inbox: VecDeque::new(),
             turn_error: None,
             greeting: Vec::new(),
+            unattended: (None, None),
             screen: None,
             settings: None,
         }

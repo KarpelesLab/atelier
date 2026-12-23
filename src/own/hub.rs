@@ -471,6 +471,23 @@ struct State {
     /// say it on (`event/idle`'s params), and when: for the next remote
     /// that does (see [`Hub::missed`]). The last [`MISSED`] of it.
     missed: VecDeque<(Instant, Value)>,
+    /// `[session] idle_exit`, while it is set ([`Hub::unattended`]).
+    unattended: Option<Unattended>,
+}
+
+/// A session that ends itself once nobody has used it for a time: what its
+/// interface last said of that, and since when nothing has gone on.
+struct Unattended {
+    after: Duration,
+    /// The session has something of its own waiting to go on — a `/loop`
+    /// that will fire, a wake that is due: it is not idle, however quiet.
+    standing: bool,
+    /// The last moment somebody was on the session, or something went on
+    /// in it.
+    since: Instant,
+    /// When the interface last looked: what it said of `standing` is of
+    /// then, and says nothing of a session that has been busy since.
+    looked: Instant,
 }
 
 /// How much of what nobody was there to hear is kept.
@@ -479,6 +496,32 @@ const MISSED: usize = 100;
 impl State {
     fn busy(&self) -> bool {
         self.running.is_some() || (self.sharing == Sharing::Requests && self.turn)
+    }
+
+    /// Whether nobody is on the session and nothing goes on in it: no
+    /// front end attached, no turn or command, nothing asked or queued,
+    /// and — as counted by whoever asks — no background job, worker or
+    /// subagent running. What Manager may close, and what `[session]
+    /// idle_exit` counts the time of.
+    fn quiet(&self, jobs: u64, workers: u64, agents: u64) -> bool {
+        self.sharing == Sharing::Full
+            && !self.turn
+            && self.running.is_none()
+            && self.pending.is_empty()
+            && self.remotes.is_empty()
+            && self.queued == 0
+            && jobs == 0
+            && workers == 0
+            && agents == 0
+            && self.snapshot.status["background"].as_u64().unwrap_or(0) == 0
+    }
+
+    /// Somebody came or went, or something started or ended: the time a
+    /// session is left alone for counts from here.
+    fn touch(&mut self) {
+        if let Some(unattended) = &mut self.unattended {
+            unattended.since = Instant::now();
+        }
     }
 
     /// The remotes a message goes to.
@@ -674,18 +717,9 @@ impl Hub {
                     return Err(Failure::params("the selected background session is gone"));
                 }
                 let status = self.status();
+                let count = |what: &str| status[what].as_u64().unwrap_or(u64::MAX);
                 let mut state = lock(&self.state);
-                if state.sharing != Sharing::Full
-                    || state.turn
-                    || state.running.is_some()
-                    || !state.pending.is_empty()
-                    || !state.remotes.is_empty()
-                    || state.queued != 0
-                    || status["jobs"] != 0
-                    || status["workers"] != 0
-                    || status["agents"] != 0
-                    || state.snapshot.status["background"].as_u64().unwrap_or(0) > 0
-                {
+                if !state.quiet(count("jobs"), count("workers"), count("agents")) {
                     return Err(Failure::new(
                         code::TURN_RUNNING,
                         "session is busy or has attached clients",
@@ -1023,6 +1057,7 @@ impl Hub {
             remote.send(&pending.line);
         }
         state.remotes.insert(remote.id(), Arc::clone(remote));
+        state.touch();
         *attached = state.sharing;
         // Program owners never drain the terminal's inbox.
         if !full {
@@ -1045,6 +1080,7 @@ impl Hub {
     /// A remote went away: whatever it held is let go.
     fn detach(&self, remote: &Remote) {
         let mut state = lock(&self.state);
+        state.touch();
         if state.remotes.remove(&remote.id()).is_none() || state.sharing != Sharing::Full {
             return;
         }
@@ -1077,6 +1113,21 @@ impl Hub {
         let workers = std::env::current_dir().map_or(0, |dir| crate::workers::jobs::active(&dir));
         let state = lock(&self.state);
         let session = &state.snapshot.describe;
+        let running = jobs.iter().filter(|j| j.running).count();
+        let agents = state.agents.as_ref().map_or(0, |count| count());
+        // When the session ends by itself, if nobody comes and nothing
+        // starts: only while that time is running.
+        let ends_in = state.unattended.as_ref().and_then(|unattended| {
+            let quiet = !unattended.standing
+                && unattended.looked >= unattended.since
+                && state.yielding.is_none()
+                && state.quiet(running as u64, workers as u64, agents as u64);
+            quiet.then(|| {
+                (unattended.since + unattended.after)
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+            })
+        });
         json!({
             "pid": self.record.pid,
             "started": self.record.started,
@@ -1096,8 +1147,10 @@ impl Hub {
             "tty": self.record.tty,
             "version": self.record.version,
             "busy": state.turn || matches!(state.running, Some(Running::Turn(_))),
-            "jobs": jobs.iter().filter(|j| j.running).count(),
-            "agents": state.agents.as_ref().map_or(0, |count| count()),
+            "jobs": running,
+            "agents": agents,
+            "idle_exit": state.unattended.as_ref().map(|u| u.after.as_secs()),
+            "ends_in": ends_in,
             "client": state.client,
             // (Not while it is letting go: nobody can attach then.)
             "remote": state.sharing != Sharing::Closed && state.yielding.is_none(),
@@ -1119,6 +1172,57 @@ impl Hub {
             state.stopped = stopped;
             state.on_yield.clone()
         };
+        self.let_go(hooks, by, stopped);
+    }
+
+    /// `[session] idle_exit`, as the interface of a session with no
+    /// terminal reads it while the session is idle: `after` that long with
+    /// nobody on the session and nothing going on in it ([`State::quiet`];
+    /// `standing`: something of the session's own waits to go on, which
+    /// only its interface knows), the session is to end as one that was
+    /// asked to (`session/stop`). Returns whether that is now: the
+    /// interface then leaves, as it does when the session is asked for.
+    /// Looked at and decided in one step, so that a front end attaching
+    /// at this moment either stops it or finds a session that is ending.
+    pub(super) fn unattended(self: &Arc<Self>, after: Option<Duration>, standing: bool) -> bool {
+        let Some(after) = after else {
+            lock(&self.state).unattended = None;
+            return false;
+        };
+        let status = self.status();
+        let count = |what: &str| status[what].as_u64().unwrap_or(u64::MAX);
+        let hooks = {
+            let mut state = lock(&self.state);
+            let now = Instant::now();
+            let quiet = !standing
+                && !state.closing
+                && state.yielding.is_none()
+                && state.quiet(count("jobs"), count("workers"), count("agents"));
+            let since = match &state.unattended {
+                Some(was) if quiet => was.since,
+                _ => now,
+            };
+            state.unattended = Some(Unattended {
+                after,
+                standing,
+                since,
+                looked: now,
+            });
+            if !quiet || now.duration_since(since) < after {
+                return false;
+            }
+            state.yielding = Some(super::IDLE.to_string());
+            state.stopped = true;
+            state.on_yield.clone()
+        };
+        self.let_go(hooks, super::IDLE, true);
+        true
+    }
+
+    /// The session is on its way out ([`yield_to`](Self::yield_to)): tell
+    /// the remotes, wake the interface, and end the process if it has not
+    /// ended by itself in a while.
+    fn let_go(self: &Arc<Self>, hooks: Vec<Arc<Hook>>, by: &str, stopped: bool) {
         let reason = if stopped { "stopped" } else { "taken_over" };
         self.close_remotes(reason, Some(by));
         for hook in hooks {
@@ -1378,6 +1482,7 @@ impl Hub {
         if matches!(state.running, Some(Running::Busy)) {
             state.running = None;
         }
+        state.touch();
     }
 
     /// A turn starts, with the prompt `text` from `by`. Returns its id.
@@ -1399,6 +1504,7 @@ impl Hub {
             let turn = state.turns;
             state.running = Some(Running::Turn(turn));
             state.queued = 0;
+            state.touch();
             let started = json!({ "turn": turn, "text": text, "from": origin(by) });
             let started = notification("turn/started", started);
             state.replay = Replay {
@@ -1432,6 +1538,7 @@ impl Hub {
             state.queued = 0;
             state.replay = Replay::default();
             state.snapshot = snapshot;
+            state.touch();
             state.targets(false)
         };
         let line = notification("turn/ended", ended);

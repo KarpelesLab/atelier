@@ -63,8 +63,8 @@ yours and is never gated. The project's file is laid over it (see
 [precedence](configuration.md#precedence)), and what an untrusted project's
 file is not allowed to say leaves your value standing: its `[sandbox]
 enabled = false` does not switch off a sandbox you turned on, its MCP
-servers do not replace yours of the same name, its `[coordinator]` and
-`[loops]` do not override yours. A project's mode never counts where it is
+servers do not replace yours of the same name, its `[coordinator]`,
+`[loops]` and `[session]` do not override yours. A project's mode never counts where it is
 looser than the one your file names, trusted or not.
 
 ### A provider without a key is gated too
@@ -98,7 +98,8 @@ endpoint and model.
   or `auto-edit` elsewhere, unless
   you choose otherwise (`--mode`, `ATELIER_MODE`, `ATELIER_APPROVE`); the
   project can only make it more careful.
-- `[coordinator]` and `[loops]` are yours: the project's are not read.
+- `[coordinator]`, `[loops]` and `[session]` are yours: the project's are
+  not read.
 - Project hooks do not run. Your own do.
 - `web_search` ignores `[search] key_env` and `url`: `ATELIER_SEARCH_KEY`
   still works, and goes to the provider's own endpoint (or

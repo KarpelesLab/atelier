@@ -100,6 +100,70 @@ pub const EXIT_CANCELLED: u8 = 8;
 /// regardless (and, a little later, before the newcomer signals it).
 pub const YIELD_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Who ended a session that ended by itself, nobody having used it for as
+/// long as `[session] idle_exit` allows: where a front end's name is
+/// otherwise (`session/closed`'s `by`).
+pub(crate) const IDLE: &str = "idle";
+
+/// The file, in a project's state directory, that says its session in the
+/// background ended by itself: when (seconds since the epoch), and after
+/// how long unattended (seconds).
+const IDLE_EXIT_FILE: &str = "idle-exit";
+
+/// Note that the session of `root` ended by itself after `after` with
+/// nobody on it, for the next one that starts there ([`idle_exit_taken`]).
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) fn idle_exit_noted(root: &std::path::Path, after: std::time::Duration) {
+    let Some(dir) = crate::state::dir(root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(
+        dir.join(IDLE_EXIT_FILE),
+        format!("{now} {}\n", after.as_secs()),
+    );
+}
+
+/// What [`idle_exit_noted`] left for the session of `root`, taken away:
+/// how long ago the session before this one ended by itself, and after how
+/// long unattended. Taken by every session that starts in the directory,
+/// so that it is said once, and of the session just before.
+pub(crate) fn idle_exit_taken(
+    root: &std::path::Path,
+) -> Option<(std::time::Duration, std::time::Duration)> {
+    let path = crate::state::dir(root)?.join(IDLE_EXIT_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let mut numbers = text.split_whitespace().map(str::parse::<u64>);
+    let (at, after) = (numbers.next()?.ok()?, numbers.next()?.ok()?);
+    let ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+        .unwrap_or_default();
+    Some((ago, std::time::Duration::from_secs(after)))
+}
+
+/// A length of time to the precision a glance needs, in its two largest
+/// units: `45s`, `12m`, `7h 30m`, `2d 3h`.
+pub(crate) fn span(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    let (unit, name, below, lower) = match secs {
+        0..60 => return format!("{secs}s"),
+        60..3600 => (60, "m", 1, "s"),
+        3600..86400 => (3600, "h", 60, "m"),
+        _ => (86400, "d", 3600, "h"),
+    };
+    let (whole, rest) = (secs / unit, (secs % unit) / below);
+    // (Seconds are noise beside minutes, once there are a few.)
+    if rest == 0 || (unit == 60 && whole >= 5) {
+        format!("{whole}{name}")
+    } else {
+        format!("{whole}{name} {rest}{lower}")
+    }
+}
+
 /// The kind of run that owns a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -273,6 +337,11 @@ pub enum Start {
 /// it was asked to end instead (`/stop` at one of its front ends), when it
 /// has.
 pub fn taken_over_line(by: &str) -> String {
+    if stopped() && by == IDLE {
+        return "this session ended by itself: nobody was attached to it and nothing ran in it \
+                for as long as `[session] idle_exit` allows."
+            .to_string();
+    }
     if stopped() {
         // Remotes are named `remote-2` on the wire.
         let by = by.replace("remote-", "remote ");
@@ -888,6 +957,12 @@ mod imp {
         let start = start_owning(root, kind, choice, interactive)?;
         if owner().is_some() {
             let _ = CLAIMED.set(claims::project_key(root));
+        }
+        // What a session in the background left for the next one there is
+        // said by the next one in the background (`manager::host`), and
+        // is nothing to say after any other.
+        if matches!(start, Start::Go { .. }) && kind != Kind::Managed {
+            let _ = idle_exit_taken(root);
         }
         Ok(start)
     }

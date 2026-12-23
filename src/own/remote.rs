@@ -45,6 +45,16 @@ pub fn closing() -> bool {
     hub().is_some_and(|hub| hub.closing())
 }
 
+/// `[session] idle_exit` is `after`, and `standing` says whether something
+/// of the session's own waits to go on: whether the session is to end by
+/// itself now, nobody having been on it and nothing having gone on in it
+/// for that long. Called while the session is idle, by an interface that
+/// has no terminal; the session is then on its way out as one that was
+/// asked to end is ([`crate::own::yielding`]).
+pub fn unattended(after: Option<std::time::Duration>, standing: bool) -> bool {
+    hub().is_some_and(|hub| hub.unattended(after, standing))
+}
+
 /// How many remotes are attached.
 pub fn attached() -> usize {
     hub().map_or(0, |hub| hub.remotes())

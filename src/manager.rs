@@ -86,6 +86,10 @@ pub(crate) struct Entry {
     pub workers: u64,
     pub jobs: u64,
     pub agents: u64,
+    /// Seconds until the session ends by itself (`[session] idle_exit`),
+    /// if nobody attaches to it and nothing starts in it: only for a
+    /// session that is set to, and only while that time is running.
+    pub ends_in: Option<u64>,
     pub preview: String,
     pub reply: String,
     pub error: String,
@@ -168,6 +172,7 @@ impl Entry {
             workers: s["workers"].as_u64().unwrap_or(0),
             jobs: s["jobs"].as_u64().unwrap_or(0),
             agents: s["agents"].as_u64().unwrap_or(0),
+            ends_in: s["ends_in"].as_u64(),
             preview,
             reply: s["reply"].as_str().unwrap_or_default().into(),
             error: s["error"].as_str().unwrap_or_default().into(),
@@ -340,6 +345,13 @@ impl Board {
                 println!("         Error   {}", clean(&entry.error));
             } else if !entry.reply.is_empty() {
                 println!("         Reply   {}", clean(&entry.reply));
+            }
+            if let Some(secs) = entry.ends_in {
+                println!(
+                    "         Ends    in {} if nobody attaches and nothing starts \
+                     ([session] idle_exit)",
+                    own::span(std::time::Duration::from_secs(secs))
+                );
             }
         }
     }
@@ -544,7 +556,25 @@ fn host(args: &[String], attended: bool) -> Result<()> {
     };
     let root = std::env::current_dir()?;
     let took_over = match own::start(&root, own::Kind::Managed, cli.live, false)? {
-        own::Start::Go { took_over } => took_over,
+        own::Start::Go { took_over } => {
+            // The session that ran here before ended by itself: said to
+            // whoever starts the next one, with how to go on from it.
+            if let Some((ago, after)) = own::idle_exit_taken(&root) {
+                let picked = cli.resume || took_over || cli.saved.is_some() || agent::hosting();
+                say(format!(
+                    "the session that ran here in the background ended by itself {} ago: \
+                     nobody had been attached to it, and nothing had run in it, for {} \
+                     ([session] idle_exit).{}",
+                    own::span(ago),
+                    own::span(after),
+                    match picked {
+                        true => "",
+                        false => " `atelier --continue` picks its conversation up.",
+                    }
+                ));
+            }
+            took_over
+        }
         // Somebody else got there first: the starter looks again.
         own::Start::InUse(live) => {
             let _ = tell(json!({

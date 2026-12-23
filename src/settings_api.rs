@@ -492,6 +492,15 @@ pub const SPECS: &[Spec] = &[
     .needs_trust()
     .default(Builtin::Int(50)),
     spec(
+        "session.idle_exit",
+        Kind::Text,
+        "How long a session in the background stays with nobody attached and nothing \
+         running before it saves and ends itself (`8h`, `30m`, `2d`); unset or `never`, \
+         it stays until stopped",
+    )
+    .both()
+    .needs_trust(),
+    spec(
         "coordinator.wake",
         Kind::Choice(WAKE),
         "What from another instance starts a turn in this one while it is idle",

@@ -1475,6 +1475,14 @@ transcript. Other control methods such as `turn/start`, `command/run`
 and `settings/set` return `-32601`. The optional `conversation_id` in
 `owner/status` and `session/status` identifies the saved conversation.
 
+A background session that is set to end by itself ([`[session]
+idle_exit`](sessions.md#when-it-ends-by-itself)) says so in `owner/status`:
+`idle_exit` is the setting in seconds (`null` when it is unset), and
+`ends_in` the seconds left before the session ends if nobody attaches and
+nothing starts — `null` whenever that time is not running, which is the case
+while anything is attached, running or waiting. A session that ended this
+way sent no `session/closed`: nobody was attached to hear it.
+
 `owner/status` also lists what the session is waiting on, so that a client
 can show a pending request without attaching: `requests` is an array, oldest
 first, of `{"id", "kind", "params"}`, with `kind` `"question"` or

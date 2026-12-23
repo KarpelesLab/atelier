@@ -215,15 +215,28 @@ pub(crate) fn registry(policy: Policy) -> ToolRegistry {
 /// process (see the module docs), and what tells it about the sessions it
 /// sent work to: asked while the agent is idle, it gives the prompt of a
 /// turn to start when one of them has finished or needs attention.
+///
+/// With them, whether it still expects such news: a session it sent work
+/// to is still at it, or what became of one has not been told yet. An
+/// agent that waits like that is not idle (`[session] idle_exit`).
 #[cfg_attr(not(tui), allow(dead_code))]
-pub(crate) fn agent_registry(policy: Policy) -> (ToolRegistry, News) {
+pub(crate) fn agent_registry(policy: Policy) -> (ToolRegistry, News, Expecting) {
     let watched = Arc::new(Mutex::new(Watched::default()));
     let news = {
         let watched = Arc::clone(&watched);
         Box::new(move || lock(&watched).take_news())
     };
-    (Shared::new(policy, Some(watched)).tools(), news)
+    let expecting = {
+        let watched = Arc::clone(&watched);
+        Box::new(move || lock(&watched).expecting())
+    };
+    (Shared::new(policy, Some(watched)).tools(), news, expecting)
 }
+
+/// What [`agent_registry`] hands out with the tools and the news: see
+/// [`crate::agent::role::Expecting`].
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) type Expecting = Box<dyn Fn() -> bool + Send>;
 
 /// What [`agent_registry`] hands out with the tools: see
 /// [`crate::agent::role::News`].
@@ -2061,6 +2074,12 @@ impl Watched {
             self.news.remove(0);
         }
         self.news.push((Self::key(record), text));
+    }
+
+    /// Whether there is still something to hear of: a session that was
+    /// sent work is watched, or news of one has not been told.
+    fn expecting(&self) -> bool {
+        !self.sessions.is_empty() || !self.news.is_empty()
     }
 
     /// Everything there is to tell, as the prompt of one turn.

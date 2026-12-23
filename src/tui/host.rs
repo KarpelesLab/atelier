@@ -67,6 +67,46 @@ pub(super) fn publish(session: &Session) {
     remote::publish(|| snapshot(session));
 }
 
+/// How often a session with no terminal looks at whether it has been left
+/// alone for as long as `[session] idle_exit` allows.
+const UNATTENDED_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `[session] idle_exit`, for a session with no terminal that is idle:
+/// whether it is to end by itself now — nobody attached to it, nothing
+/// running in it and nothing waiting to, for as long as the setting says
+/// (see [`remote::unattended`]). The session is then on its way out, as
+/// one that was asked to end, and the next one in the directory is told
+/// what became of it. The setting is read each time, so a change of it
+/// (`/config`, `/trust`) counts at once; a value that is no time is said to
+/// the next front end, once, and the session stays.
+pub(super) fn unattended(r: &mut Renderer, session: &Session) -> bool {
+    let now = std::time::Instant::now();
+    if (r.unattended.0).is_some_and(|at| now.duration_since(at) < UNATTENDED_CHECK) {
+        return false;
+    }
+    r.unattended.0 = Some(now);
+    let after = match session.layered().session.idle_exit() {
+        Ok(after) => {
+            r.unattended.1 = None;
+            after
+        }
+        Err(why) => {
+            if r.unattended.1.as_deref() != Some(why.as_str()) {
+                r.greeting.push(format!("! {why}"));
+                r.unattended.1 = Some(why);
+            }
+            None
+        }
+    };
+    if !remote::unattended(after, session.standing_work()) {
+        return false;
+    }
+    if let (Some(after), Ok(root)) = (after, std::env::current_dir()) {
+        crate::own::idle_exit_noted(&root, after);
+    }
+    true
+}
+
 /// The conversation the session holds, for whether a command replaced it
 /// (see [`Held::replaced_by`]): the remotes are told by the hub, which
 /// compares what is published, and this terminal by its own loop.

@@ -282,7 +282,9 @@ atelier manager --json
 Piping `atelier manager` also gives a text snapshot. JSON contains
 `connected` and a `sessions` array. Each row has the process ID, project,
 state, saved `conversation_id` when available, `remote` and `request_only`
-flags, running job counts and any
+flags, running job counts, `ends_in` — the seconds before a background
+session that is [set to](sessions.md#when-it-ends-by-itself) ends by
+itself, while that time is running — and any
 available previews. A row that waits on a question or a tool approval has
 it in full as `request` (`id`, `kind` and `params`, each text cut at 2000
 characters); the text snapshot shows its options, or the tool's arguments

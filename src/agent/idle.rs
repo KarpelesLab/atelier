@@ -255,6 +255,15 @@ impl Session {
         Some(firing.prompt)
     }
 
+    /// Whether the session has something of its own waiting to go on: a
+    /// `/loop` that will fire, a wake that is due, or news its role still
+    /// expects. Such a session is not left alone, however quiet it is
+    /// between two turns.
+    #[cfg_attr(not(tui), allow(dead_code))]
+    pub fn standing_work(&self) -> bool {
+        self.idle.due.is_some() || !self.idle.loops.is_empty() || self.role_expects_news()
+    }
+
     /// `/loop …` (see [`super::loops`]).
     pub(super) fn loop_command(&mut self, rest: &str, ui: &mut dyn Ui) {
         for line in self.idle.loops.command(rest, Instant::now()) {

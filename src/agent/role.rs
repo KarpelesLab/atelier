@@ -53,10 +53,17 @@ gathered just before sending it; the user did not type it.";
 /// turn that then starts — and keeps it otherwise. It must not block.
 pub(crate) type News = Box<dyn FnMut() -> Option<String> + Send>;
 
+/// Whether a role still expects news: something it started is under way
+/// elsewhere, or there is news it has not told yet. A session that is
+/// waiting like that is not idle for good (`[session] idle_exit`). It must
+/// not block.
+pub(crate) type Expecting = Box<dyn Fn() -> bool + Send>;
+
 /// A session's role (see the module docs).
 pub(super) struct Role {
     system: String,
     news: Option<News>,
+    expecting: Option<Expecting>,
     /// Turns its news may start between two words of the user's.
     news_max: u32,
     /// Turns its news started since the user last said anything.
@@ -87,6 +94,7 @@ impl Session {
         self.role = Some(Role {
             system,
             news: None,
+            expecting: None,
             news_max: 0,
             started: 0,
         });
@@ -109,6 +117,23 @@ impl Session {
             role.news = Some(news);
             role.news_max = max;
         }
+    }
+
+    /// Let `expecting` say whether the role of this session still waits
+    /// for news ([`Expecting`]). For a session with a role only.
+    #[cfg_attr(not(all(unixlike, tui)), allow(dead_code))]
+    pub(crate) fn set_expecting(&mut self, expecting: Expecting) {
+        if let Some(role) = &mut self.role {
+            role.expecting = Some(expecting);
+        }
+    }
+
+    /// Whether the role of this session still waits for news.
+    pub(super) fn role_expects_news(&self) -> bool {
+        self.role
+            .as_ref()
+            .and_then(|role| role.expecting.as_ref())
+            .is_some_and(|expecting| expecting())
     }
 
     /// Start a turn for what the role has to tell, if it has something and

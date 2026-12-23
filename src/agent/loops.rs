@@ -159,6 +159,11 @@ impl Loops {
         }
     }
 
+    /// Whether there is no loop.
+    pub(super) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
     /// End every loop; returns how many there were.
     pub(super) fn stop_all(&mut self) -> usize {
         let n = self.all.len();

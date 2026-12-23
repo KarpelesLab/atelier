@@ -164,7 +164,7 @@ pub(super) fn open(ui: &mut dyn crate::agent::Ui) -> Result<crate::agent::Sessio
     let manager = crate::settings::Settings::load_user()
         .map(|user| user.manager)
         .unwrap_or_default();
-    let (mut tools, news) = tools::agent_registry(policy);
+    let (mut tools, news, expecting) = tools::agent_registry(policy);
     tools.absorb(crate::tools::builtin_registry().filtered(|name| OWN_TOOLS.contains(&name)));
     let mut session = crate::app::open_role(
         format!("{ROLE}\n\n{}", tools::guide(policy)),
@@ -174,6 +174,8 @@ pub(super) fn open(ui: &mut dyn crate::agent::Ui) -> Result<crate::agent::Sessio
         ui,
     )?;
     session.set_news(news, manager.wake_max.unwrap_or(DEFAULT_WAKE_MAX));
+    // (While it waits to hear of a session, it is not left alone for good.)
+    session.set_expecting(expecting);
     Ok(session)
 }
 
@@ -637,7 +639,7 @@ mod tests {
     fn its_prompt_names_only_tools_it_has() {
         for approvals in [true, false] {
             let policy = Policy { approvals };
-            let (mut tools, _news) = tools::agent_registry(policy);
+            let (mut tools, _news, _expecting) = tools::agent_registry(policy);
             tools.absorb(crate::tools::builtin_registry().filtered(|n| OWN_TOOLS.contains(&n)));
             let prompt = format!("{ROLE}\n\n{}", tools::guide(policy));
             for word in prompt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
