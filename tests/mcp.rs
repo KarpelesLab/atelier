@@ -26,6 +26,8 @@ use serde_json::{Value, json};
 
 /// One HTTP request as a fake server sees it.
 struct Request {
+    /// `POST`, `GET`, `DELETE`.
+    method: String,
     /// Path and query.
     target: String,
     /// Header names lower-cased.
@@ -50,8 +52,10 @@ impl Reply {
     }
 }
 
-/// An HTTP/1.1 server on a loopback port. Every request is answered by the
-/// closure and recorded; it stops when dropped.
+/// An HTTP/1.1 server on a loopback port. Every POST is answered by the
+/// closure and recorded; anything else is answered `405` — these servers
+/// have no stream for atelier to listen to and no session to end. It stops
+/// when dropped.
 struct Server {
     port: u16,
     requests: Arc<Mutex<Vec<Request>>>,
@@ -74,6 +78,12 @@ impl Server {
                 let Some(request) = read_request(&mut stream) else {
                     continue;
                 };
+                if request.method != "POST" {
+                    let refusal =
+                        "HTTP/1.1 405 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(refusal.as_bytes());
+                    continue;
+                }
                 // Handled in arrival order on this one thread: the index a
                 // handler is given is the request's place in the exchange.
                 let n = seen.lock().unwrap().len();
@@ -120,7 +130,9 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
-    let target = line.split_whitespace().nth(1)?.to_string();
+    let mut words = line.split_whitespace();
+    let method = words.next()?.to_string();
+    let target = words.next()?.to_string();
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
@@ -133,10 +145,15 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let length: usize = headers.get("content-length")?.parse().ok()?;
+    // A `GET` has no body, and says so by having no length.
+    let length: usize = match headers.get("content-length") {
+        Some(length) => length.parse().ok()?,
+        None => 0,
+    };
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).ok()?;
     Some(Request {
+        method,
         target,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
@@ -218,8 +235,34 @@ fn mcp_server(initialize: Value, tools: Value) -> Server {
     })
 }
 
+/// A project directory of a test's own, under the system's temporary
+/// directory. It and what atelier keeps beside it (see [`BESIDE`]) are
+/// removed when the test ends, passed or failed.
+struct Project(PathBuf);
+
+/// The directories [`run_repl_env`] points atelier at, as extensions of the
+/// project's path: its user-global files, its state and its sockets.
+const BESIDE: [&str; 5] = ["data", "config", "state", "run", "home"];
+
+impl std::ops::Deref for Project {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        for beside in BESIDE {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(beside));
+        }
+    }
+}
+
 /// A fresh project directory holding `settings` as its `atelier.toml`.
-fn project(name: &str, settings: &str) -> PathBuf {
+fn project(name: &str, settings: &str) -> Project {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -228,7 +271,7 @@ fn project(name: &str, settings: &str) -> PathBuf {
         std::env::temp_dir().join(format!("atelier-mcp-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create the project directory");
     std::fs::write(dir.join("atelier.toml"), settings).expect("write atelier.toml");
-    dir
+    Project(dir)
 }
 
 /// Run the line REPL in `cwd` with `input` as everything typed (approval
@@ -486,6 +529,90 @@ fn a_servers_prompt_runs_as_a_slash_command_and_is_sent_literally() {
     assert!(
         stdout.contains("unknown command '/mcp:kb:nope'"),
         "{stdout}"
+    );
+}
+
+/// A server may answer a call with an SSE stream, and say things of its own
+/// in it before the answer — here a `ping` and a notification, batched with
+/// the response as the 2025-03-26 revision allows. The model gets the
+/// answer, the server its pong, and nothing is sent to it as a batch.
+#[test]
+fn a_streamed_answer_with_a_ping_before_it_reaches_the_model() {
+    let tracker = Server::start(|request, _| {
+        let msg: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+        let (Some(id), Some(method)) = (msg.get("id"), msg["method"].as_str()) else {
+            // A notification, or the answer to the ping below.
+            return Reply {
+                status: 202,
+                headers: Vec::new(),
+                body: String::new(),
+            };
+        };
+        let result = match method {
+            "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+            "tools/list" => json!({ "tools": [{ "name": "lookup" }] }),
+            "tools/call" => {
+                let answer = json!({ "content": [{ "type": "text", "text": "STREAMED-MARK" }] });
+                let batch = json!([
+                    { "jsonrpc": "2.0", "method": "notifications/progress" },
+                    { "jsonrpc": "2.0", "id": "srv-ping", "method": "ping" },
+                    { "jsonrpc": "2.0", "id": id, "result": answer },
+                ]);
+                return Reply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/event-stream".into())],
+                    body: format!(": warming up\n\nid: 1\nevent: message\ndata: {batch}\n\n"),
+                };
+            }
+            _ => {
+                let error = json!({ "code": -32601, "message": "Method not found" });
+                return Reply::json(&json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+            }
+        };
+        Reply::json(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    });
+    let model = model(vec![call("mcp__tracker__lookup", json!({})), say("done")]);
+    let dir = project(
+        "streamed",
+        &format!(
+            "[[mcp_http]]\nname = \"tracker\"\nurl = \"{}\"\n",
+            tracker.url("/mcp")
+        ),
+    );
+
+    // `y` answers the approval prompt.
+    let out = run_repl(&model, &dir, "go\ny\n");
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    let bodies = model.bodies();
+    assert_eq!(bodies.len(), 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(bodies[1].contains("STREAMED-MARK"), "{}", bodies[1]);
+
+    let received: Vec<Value> = tracker
+        .bodies()
+        .iter()
+        .map(|body| serde_json::from_str(body).expect("JSON"))
+        .collect();
+    assert!(received.iter().all(Value::is_object), "{received:?}");
+    let pong = received.iter().find(|msg| msg["id"] == "srv-ping");
+    assert_eq!(
+        pong,
+        Some(&json!({ "jsonrpc": "2.0", "id": "srv-ping", "result": {} })),
+        "{received:?}"
+    );
+    // From `initialize` on, every request names the revision it answered.
+    let requests = tracker.requests.lock().unwrap();
+    let versions: Vec<&str> = requests
+        .iter()
+        .map(|r| {
+            r.headers
+                .get("mcp-protocol-version")
+                .map_or("", String::as_str)
+        })
+        .collect();
+    assert_eq!(versions[0], "");
+    assert!(
+        versions[1..].iter().all(|v| *v == "2025-03-26"),
+        "{versions:?}"
     );
 }
 
