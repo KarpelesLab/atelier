@@ -48,7 +48,7 @@ dependencies = [
  "kataan",
  "nixvm",
  "oxideav-pdf",
- "purecrypto 0.8.1",
+ "purecrypto",
  "regex",
  "rsurl",
  "serde",
@@ -165,12 +165,6 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
-
-[[package]]
-name = "compcol"
-version = "0.4.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e65b9ac28430d193e8cc280c5a814c5c9a5b820c57ad8611f348d46e2550554f"
 
 [[package]]
 name = "compcol"
@@ -744,7 +738,7 @@ dependencies = [
  "compcol 0.7.9",
  "fstool",
  "oscall",
- "purecrypto 0.10.6",
+ "purecrypto",
  "rsurl",
 ]
 
@@ -1032,19 +1026,9 @@ checksum = "118aa93c415a3c228e2a29ba411c6b36d8b53627e580fb9993cfbd919ffeea85"
 
 [[package]]
 name = "purecrypto"
-version = "0.8.1"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c76b9dafbf5f30cdbe9fd2eb487d04a951eb97b4a847079005a51cb92b401a"
-dependencies = [
- "cacrt",
- "compcol 0.4.7",
-]
-
-[[package]]
-name = "purecrypto"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36f943243cf00add6222fc0decfc3a17f37942bd82e8465a9d354eeb13822263"
+checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
 dependencies = [
  "cacrt",
  "compcol 0.8.3",
@@ -1064,7 +1048,7 @@ checksum = "f01cf7f3c71453d6a4621225bea4633860aa7d94a23e420c4487e6b098e90eb5"
 dependencies = [
  "compcol 0.7.9",
  "libc",
- "purecrypto 0.10.6",
+ "purecrypto",
 ]
 
 [[package]]
@@ -1197,7 +1181,7 @@ dependencies = [
  "intl 0.6.5",
  "js-sys",
  "psl2",
- "purecrypto 0.10.6",
+ "purecrypto",
  "puressh",
  "wasm-bindgen",
  "wasm-bindgen-futures",
