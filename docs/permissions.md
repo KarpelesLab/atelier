@@ -76,22 +76,87 @@ And with [rules](#rules):
   `ask-edits` prompt saves a rule for that one file.
 - In **`plan`** mode an allow rule does not make a modifying tool available,
   with one exception: **`bash` runs a command that allow rules *with a
-  pattern* cover in full** — `allow = ["bash(git log *)", "bash(rg *)"]`
-  keeps those usable while planning. A whole-tool rule (`allow = ["bash"]`)
-  does not count: it names no command, so it says nothing about what is
-  safe to run in a read-only mode. Every other `bash` call is refused, and
-  the refusal says so. Since an allow rule never covers a command that
-  redirects output to a file, sets variables or cannot be followed (see
-  [`bash` patterns](#bash-patterns)), those are refused too — but atelier
-  does not know what a program does: `bash(cargo *)` lets `cargo build`
-  write `target/` in plan mode. Allow, for planning, the commands you
-  consider read-only.
+  pattern* cover in full and that is [known to only
+  read](#bash-in-plan-mode)** — `allow = ["bash(git *)", "bash(rg *)"]`
+  keeps `git log` and `rg TODO src` usable while planning, and not
+  `git push`. A whole-tool rule (`allow = ["bash"]`) does not count: it
+  names no command. Every other `bash` call is refused, and the refusal
+  says why.
 
 A refused call in plan mode returns, as the tool result:
 
 ```text
 error: plan mode: write is not available — investigate with the read-only tools, then present a plan; the user will switch modes to let you carry it out.
 ```
+
+### `bash` in plan mode
+
+An allow rule says who may run a program, not what the program does:
+`bash(cargo *)` covers `cargo build`, which writes `target/`, and
+`bash(git *)` covers `git push`. So in plan mode a command the rules cover
+is also read, and runs only if every command in it — each side of a pipe,
+each command of a `&&` list, of a `$(…)` and of a plain `sh -c '…'` — is
+one atelier knows to only read. That is a short list, on purpose:
+
+- **Programs that print what they are pointed at**, with any arguments:
+  `cat` `head` `tail` `wc` `nl` `tac` `od` `hexdump` `strings` `stat`
+  `readlink` `realpath` `basename` `dirname` `md5sum` `sha1sum` `sha224sum`
+  `sha256sum` `sha384sum` `sha512sum` `cksum` `b2sum` `du` `df` `ls` `pwd`
+  `echo` `true` `false` `test` `[` `whoami` `id` `groups` `uname` `arch`
+  `nproc` `printenv` `which` `type` `cut` `tr` `column` `comm` `join`
+  `paste` `fold` `fmt` `expand` `unexpand` `rev` `seq` `diff` `cmp` `grep`
+  `egrep` `fgrep` `jq` `cd` `sleep` `uptime`.
+- **The same, but for the options that make them write or run something:**
+  `sort` (not `-o`, `--output`, `--compress-program`), `file` (not `-C`),
+  `tree` (not `-o`, `-R`), `rg` (not `--pre`, `--pre-glob`,
+  `--hostname-bin`), `fd` / `fdfind` (not `-x`, `-X`, `--exec`,
+  `--exec-batch`), `find` (not `-exec`, `-execdir`, `-ok`, `-okdir`,
+  `-delete`, `-fprint`, `-fprint0`, `-fprintf`, `-fls`), `uniq` (no second
+  file), `printf` (not `-v`), `date` and `hostname` (only the forms that
+  print), `command -v`.
+- **`xargs`** in front of one of the programs of the first group, with its
+  plain options (`-0`, `-r`, `-t`, `-n`, `-P`, `-L`, `-I`, `-d`, `-s`,
+  `-E`): what it runs is handed arguments nobody wrote.
+- **`git`**, by subcommand: `status`, `log`, `diff`, `show`, `blame`,
+  `annotate`, `ls-files`, `ls-tree`, `rev-parse`, `rev-list`, `describe`,
+  `shortlog`, `cat-file`, `grep`, `merge-base`, `name-rev`, `for-each-ref`,
+  `show-ref`, `show-branch`, `whatchanged`, `count-objects`, `check-ignore`,
+  `check-attr`, `check-mailmap`, `diff-tree`, `diff-index`, `diff-files`,
+  `cherry`, `range-diff`, `var`, `version` — without `--output`,
+  `--ext-diff`, or `git grep`'s `-O` / `--open-files-in-pager`; and the
+  listing forms of `branch`, `tag`, `remote` (bare, `-v`, `get-url`),
+  `stash list` / `show`, `reflog` (bare, `show`, `exists`), `worktree list`,
+  `submodule status`, and `config` with a reading action (`--get…`,
+  `--list`, `get`, `list`). Ahead of the subcommand only `--no-pager`,
+  `--no-optional-locks`, the pathspec options, `-C`, `--git-dir` and
+  `--work-tree` are taken — not `-c`, which can name a program to run.
+  `fetch`, `pull` and `ls-remote` are not on the list.
+- **`<program> --version`** for the usual toolchains (`cargo`, `rustc`,
+  `node`, `npm`, `python`, `go`, `make`, `docker`, …).
+
+Everything else is refused in plan mode, whatever it would have done:
+`sed`, `awk`, an interpreter, a build or test run, `curl`, a script of
+yours. So are a program named by a path other than `/bin`, `/usr/bin` or
+`/usr/local/bin` (`./cat` is whatever is there), and — for every program
+outside the first group — a command some of whose arguments the shell
+computes (`sort $OPTS f`, `git log $(…)`, `find . {-delete,-print}`): the
+result could be one of the options above. The refusal names the command and
+the reason, so the model can ask for the same thing another way:
+
+```text
+error: plan mode: bash is not available — investigate with the read-only tools, then present a plan; the user will switch modes to let you carry it out. (In plan mode bash runs only commands that a [permissions] allow rule names, such as `bash(git log *)`, and that are known to only read. A rule covers this one, but `cargo build` is not known to only read: of this program only `--version` is known to only read.)
+```
+
+The rules about what an allow rule covers apply first, here as in every
+mode: a command that redirects output to a file, sets a variable in front
+of a program or cannot be followed (see [`bash` patterns](#bash-patterns))
+is covered by no allow rule, so it does not run in plan mode either.
+
+The check reads the command as written. It is not a sandbox, and a program
+also does what its configuration and environment tell it: `git diff` runs a
+diff driver or a `textconv` filter that the repository's configuration
+names, and `cat` is whichever `cat` comes first on `PATH`. Outside plan mode
+nothing changes: a rule-allowed command runs as it did.
 
 The model is also told up front: while plan mode is on, a standing line in
 its context says which tools are refused and what is expected of it (and one
@@ -361,6 +426,13 @@ $ atelier permissions check --mode plan -- git log -3
 decision: allow
 rule:     bash(git log *) (project, /work/proj/atelier.toml)
   `git log -3` is allowed by `bash(git log *)`
+
+$ atelier permissions check --mode plan -- git log --output=x
+decision: deny
+rule:     bash(git log *) (project, /work/proj/atelier.toml)
+mode:     plan — read-only: `bash` runs only what an allow rule with a pattern covers and is known to only read
+  `git log --output=x` is allowed by `bash(git log *)`
+  `git log --output=x` is not known to only read: `--output=x` makes `git log` write or run something
 ```
 
 `/permissions` in a session lists the rules in force, by source, and says
@@ -699,8 +771,6 @@ nor when the approval reviewer has already decided the call.
 - `web_fetch` rules judge the URL asked for; redirects are followed without
   being re-checked.
 - MCP tools have no risk-signal analysis.
-- In `plan` mode, `bash` commands covered by a pattern allow rule run
-  unexamined: atelier does not check that they only read.
 - The [sandbox network list](sandbox.md#the-network) checks TLS server
   names and plain HTTP/1 hosts. Encrypted traffic after the handshake and
   traffic after an HTTP upgrade request are opaque. A public IP rule

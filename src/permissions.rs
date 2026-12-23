@@ -104,10 +104,11 @@
 //!   ([`Tool::mutates`](crate::tools::Tool::mutates)) is refused, with a
 //!   message telling the model to investigate and present a plan. The one
 //!   way through is `bash` with a command that allow rules *with a pattern*
-//!   cover (`bash(git log *)`): the user has named that command as fine to
-//!   run unread. A whole-tool `bash` rule does not count — it says nothing
-//!   about what is read-only — and neither does a prompt: nobody is asked
-//!   to approve a change in plan mode.
+//!   cover (`bash(git log *)`) and that is known to only read (see
+//!   [`readonly`]): the user has named the command, and a rule that names
+//!   `git` does not make `git push` a way of looking. A whole-tool `bash`
+//!   rule does not count — it names nothing — and neither does a prompt:
+//!   nobody is asked to approve a change in plan mode.
 //! - **`ask-edits`** — the modifying tools that normally run unasked because
 //!   they are confined to the project (`write`, `edit`, …) ask first, unless
 //!   an allow rule covers the call.
@@ -126,6 +127,7 @@
 //! ever stands in for the prompt: nothing that decided without asking is
 //! put to it.
 
+pub(crate) mod readonly;
 pub mod reviewer;
 pub(crate) mod shell;
 
@@ -268,9 +270,9 @@ impl Mode {
             ),
             Mode::Plan => Some(
                 "PLAN MODE (read-only) is on. Tools that can change anything — write, edit, \
-                 multiedit, apply_patch, notebook_edit, node, bash (but for commands the user's \
-                 allow rules name), saving or deleting memories, MCP tools not marked \
-                 read-only — are refused. Investigate with the read-only tools (read, grep, \
+                 multiedit, apply_patch, notebook_edit, node, bash (but for commands that only \
+                 read and that the user's allow rules name), saving or deleting memories, MCP \
+                 tools not marked read-only — are refused. Investigate with the read-only tools (read, grep, \
                  glob, ls, tree, symbols, web_fetch, web_search), then present a concrete plan of the changes you would make and stop. The user \
                  will switch modes to let you carry it out."
                     .to_string(),
@@ -1288,7 +1290,10 @@ pub fn judge(
         {
             Ruling::Planning
         }
-        _ if mode == Mode::Plan && req.mutates && !plan_exempt(policy, req.tool, args, root) => {
+        _ if mode == Mode::Plan
+            && req.mutates
+            && !(req.tool == "bash" && plan_bash(policy, args, root) == PlanBash::Runs) =>
+        {
             Ruling::Planning
         }
         Decision::Allow => Ruling::Run,
@@ -1308,20 +1313,53 @@ pub fn judge(
     (ruling, verdict)
 }
 
-/// The one modifying call plan mode lets through: a `bash` command that allow
-/// rules with a pattern cover in full. Such a rule names the command, and an
-/// allow never covers a part that writes to a file, sets variables or cannot
-/// be followed (see [`Policy::allowed`]); a whole-tool `bash` rule names
-/// nothing, so it does not make the shell read-only — the command is judged
-/// as if only the rules with a pattern were there.
-fn plan_exempt(policy: &Policy, tool: &str, args: &Value, root: &Path) -> bool {
-    tool == "bash"
-        && args["persist_packages"] != true
-        && policy.naming_rules().decide(tool, args, root).decision == Decision::Allow
+/// What plan mode makes of a `bash` call.
+#[derive(Debug, PartialEq, Eq)]
+enum PlanBash {
+    /// The one modifying call plan mode lets through.
+    Runs,
+    /// No allow rule with a pattern covers the command in full.
+    Unnamed,
+    /// The rules cover it, but it is not known to only read: why, for each
+    /// part that is not.
+    Writes(Vec<String>),
+}
+
+/// Whether plan mode runs a `bash` call: when allow rules with a pattern
+/// cover the command in full, and every command in it is known to only read
+/// ([`readonly`]). Such a rule names the command, and an allow never covers
+/// a part that writes to a file, sets variables or cannot be followed (see
+/// [`Policy::allowed`]); a whole-tool `bash` rule names nothing, so the
+/// command is judged as if only the rules with a pattern were there. But a
+/// rule says who may run a program, not what the program does — `bash(git
+/// *)` covers `git push` — so the command is read as well.
+fn plan_bash(policy: &Policy, args: &Value, root: &Path) -> PlanBash {
+    if policy.naming_rules().decide("bash", args, root).decision != Decision::Allow {
+        return PlanBash::Unnamed;
+    }
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+    // Followed, or no rule would have covered it.
+    let Ok(parts) = shell::split(command) else {
+        return PlanBash::Unnamed;
+    };
+    let mut writes: Vec<String> = parts
+        .iter()
+        // A plain `sh -c '…'` is its script, whose commands are parts.
+        .filter(|part| !part.wrapper)
+        .filter_map(readonly::objection)
+        .collect();
+    if args["persist_packages"] == true {
+        writes.push("`persist_packages` keeps what the command changes in the sandbox".into());
+    }
+    if writes.is_empty() {
+        PlanBash::Runs
+    } else {
+        PlanBash::Writes(writes)
+    }
 }
 
 /// The tool result for a call plan mode refuses: what to do instead.
-fn plan_refusal(mode: Mode, tool: &str) -> String {
+fn plan_refusal(policy: &Policy, mode: Mode, tool: &str, args: &Value, root: &Path) -> String {
     if mode == Mode::Delegate {
         return format!(
             "error: delegate mode: {tool} is unavailable. Use vm_test for commands and vm_task for changes. Review results with vm_git."
@@ -1333,9 +1371,16 @@ fn plan_refusal(mode: Mode, tool: &str) -> String {
     );
     if tool == "bash" {
         msg.push_str(
-            " (In plan mode bash runs only the commands a [permissions] allow rule names, \
-             such as `bash(git log *)`; no such rule covers this one.)",
+            " (In plan mode bash runs only commands that a [permissions] allow rule names, \
+             such as `bash(git log *)`, and that are known to only read",
         );
+        match plan_bash(policy, args, root) {
+            PlanBash::Writes(why) => msg.push_str(&format!(
+                ". A rule covers this one, but {}.)",
+                why.join("; ")
+            )),
+            _ => msg.push_str("; no such rule covers this one.)"),
+        }
     }
     msg
 }
@@ -1406,7 +1451,7 @@ pub(crate) fn approve_with(
     match ruling {
         Ruling::Run => return Ok(()),
         Ruling::Denied => return Err(deny_refusal(&verdict, root)),
-        Ruling::Planning => return Err(plan_refusal(mode, req.tool)),
+        Ruling::Planning => return Err(plan_refusal(policy, mode, req.tool, &args, root)),
         // A `pre_tool` hook's approval answers the prompt — nothing more.
         Ruling::Ask if req.hook_allowed => return Ok(()),
         Ruling::Ask => {}
@@ -1567,7 +1612,7 @@ pub fn approve_unattended(
     match ruling {
         Ruling::Run => Ok(()),
         Ruling::Denied => Err(deny_refusal(&verdict, root)),
-        Ruling::Planning => Err(plan_refusal(mode, req.tool)),
+        Ruling::Planning => Err(plan_refusal(policy, mode, req.tool, &args, root)),
         Ruling::Ask if req.hook_allowed => Ok(()),
         Ruling::Ask => policy
             .reviewer()
@@ -1758,7 +1803,8 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
             "mode:     {mode} — {}",
             match mode {
                 Mode::Plan if tool == "bash" =>
-                    "read-only: `bash` runs only what an allow rule with a pattern covers",
+                    "read-only: `bash` runs only what an allow rule with a pattern covers \
+                     and is known to only read",
                 Mode::Plan => "read-only: this call can modify something",
                 Mode::Delegate => "host changes must be delegated to vm_task",
                 Mode::AskEdits => "a modifying tool asks first",
@@ -1767,6 +1813,14 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
         ));
     }
     out.extend(verdict.notes.iter().map(|n| format!("  {n}")));
+    // What plan mode holds against a command the rules cover.
+    if mode == Mode::Plan
+        && tool == "bash"
+        && ruling == Ruling::Planning
+        && let PlanBash::Writes(why) = plan_bash(policy, args, root)
+    {
+        out.extend(why.iter().map(|w| format!("  {w}")));
+    }
     out.extend(policy.problems.iter().map(|p| format!("! {p}")));
     out
 }
@@ -3590,6 +3644,94 @@ mod tests {
         assert_eq!(ui.asked, 0);
     }
 
+    /// A rule names who may run a program, not what the program does.
+    #[test]
+    fn plan_mode_runs_no_writing_command_an_allow_rule_covers() {
+        let mut ui = Scripted::new(|| Approval::Once);
+        let rules = perms(
+            &[
+                "bash(cargo *)",
+                "bash(git *)",
+                "bash(find *)",
+                "bash(sort *)",
+                "bash(xargs *)",
+                "bash(cat *)",
+                "bash(rm *)",
+                "bash(./check.sh)",
+                "bash(sed *)",
+            ],
+            &[],
+            &[],
+        );
+        let mut gate = Gate::new("plan-bash-writes", rules);
+        gate.mode = Mode::Plan;
+        // Known to read, and named by a rule.
+        for cmd in [
+            "git status",
+            "git log --oneline | cat",
+            "git diff HEAD~1 -- src",
+            "git branch -a",
+            "find . -name '*.rs'",
+            "find . -name '*.rs' | xargs cat",
+            "sort -u names.txt",
+            "cargo --version",
+            "sh -c 'git status && git log -1'",
+            "cat $(git ls-files)",
+        ] {
+            let ran = gate.bash(cmd, &mut ui);
+            assert!(ran.is_ok(), "{cmd:?}: {ran:?}");
+        }
+        // Named by a rule all the same, and refused.
+        for cmd in [
+            "cargo build",
+            "cargo test",
+            "cargo fmt",
+            "git push",
+            "git commit -am x",
+            "git checkout -- .",
+            "git branch -D old",
+            "git stash",
+            "git -c core.pager='rm -rf x' log",
+            "git log --output=out.txt",
+            "find . -name '*.o' -delete",
+            "find . -exec rm {} +",
+            "sort -o names.txt names.txt",
+            "git ls-files | xargs rm",
+            "rm -rf target",
+            "./check.sh",
+            "sed -i s/a/b/ f",
+            "git status && cargo build",
+            "sh -c 'git status; git push'",
+            "cat $(git stash)",
+            "git log $OPTS",
+        ] {
+            let err = gate.bash(cmd, &mut ui).unwrap_err();
+            assert!(
+                err.contains("plan mode: bash is not available"),
+                "{cmd:?}: {err}"
+            );
+            assert!(
+                err.contains("A rule covers this one, but"),
+                "{cmd:?}: {err}"
+            );
+            assert!(err.contains("is not known to only read"), "{cmd:?}: {err}");
+        }
+        let err = gate.bash("git status && cargo build", &mut ui).unwrap_err();
+        assert!(
+            err.contains("but `cargo build` is not known to only read"),
+            "{err}"
+        );
+        assert!(!err.contains("`git status` is not"), "{err}");
+        assert_eq!(ui.asked, 0);
+
+        // Outside plan mode the rules are what they were.
+        gate.mode = Mode::AutoEdit;
+        for cmd in ["cargo build", "git push", "rm -rf target", "./check.sh"] {
+            assert!(gate.bash(cmd, &mut ui).is_ok(), "{cmd}");
+        }
+        assert_eq!(ui.asked, 0);
+    }
+
     #[test]
     fn ask_edits_asks_before_confined_edits_unless_a_rule_allows() {
         let mut gate = Gate::new("ask-edits", perms(&["edit(docs/**)"], &[], &[]));
@@ -3677,6 +3819,19 @@ mod tests {
         let out = run(Mode::Plan, "bash", json!({"command": "git log -3"}), true);
         assert_eq!(out[0], "decision: allow");
         assert!(!out.iter().any(|l| l.starts_with("mode:")), "{out:?}");
+        // Covered by the rule, and not a command that only reads: why.
+        let args = json!({"command": "git log --output=x"});
+        let out = run(Mode::Plan, "bash", args.clone(), true);
+        assert_eq!(out[0], "decision: deny", "{out:?}");
+        assert!(out.iter().any(|l| l.contains("known to only read")));
+        assert!(
+            out.iter()
+                .any(|l| l.contains("`--output=x` makes `git log` write")),
+            "{out:?}"
+        );
+        let out = run(Mode::AutoEdit, "bash", args, true);
+        assert_eq!(out[0], "decision: allow", "{out:?}");
+        assert!(!out.iter().any(|l| l.contains("only read")), "{out:?}");
 
         let out = run(Mode::AskEdits, "write", write.clone(), false);
         assert_eq!(out[0], "decision: ask");

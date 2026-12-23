@@ -57,6 +57,10 @@ pub struct Part {
     /// A plain `sh -c '<script>'`: its script's commands are parts of their
     /// own, so this one needs no allow rule itself.
     pub wrapper: bool,
+    /// The shell computes some of its words — a variable, a command
+    /// substitution, a brace expansion: what the program is handed is not
+    /// what is written.
+    pub computed: bool,
 }
 
 /// Every simple command `command` would run, or why it cannot be followed.
@@ -83,6 +87,7 @@ fn split_into(command: &str, depth: usize, parts: &mut Vec<Part>) -> Result<(), 
             .count();
         let words = words[stripped..].to_vec();
         let mut blocker = None;
+        let computed = simple.computed;
         if simple.writes {
             blocker = Some("redirects output to a file");
         }
@@ -100,6 +105,7 @@ fn split_into(command: &str, depth: usize, parts: &mut Vec<Part>) -> Result<(), 
                     words,
                     blocker,
                     wrapper: false,
+                    computed,
                 });
             }
             continue;
@@ -119,6 +125,7 @@ fn split_into(command: &str, depth: usize, parts: &mut Vec<Part>) -> Result<(), 
             words,
             blocker,
             wrapper,
+            computed,
         });
     }
     Ok(())
@@ -276,6 +283,9 @@ struct Simple {
     /// A `|` (or `|&`) of the command line itself — not of a substitution
     /// inside it — feeds it the output of the command before it.
     piped: bool,
+    /// Some of its text is expanded by the shell: `$x`, `$(…)`, backticks,
+    /// `{a,b}`.
+    computed: bool,
 }
 
 /// What ends the list being scanned.
@@ -322,9 +332,12 @@ impl Scanner<'_> {
             };
             match c {
                 '\'' => self.single(&mut cur.text)?,
-                '"' => self.double(&mut cur.text, depth)?,
-                '`' => self.backtick(&mut cur.text, depth)?,
-                '$' => self.dollar(&mut cur.text, depth, false)?,
+                '"' => cur.computed |= self.double(&mut cur.text, depth)?,
+                '`' => {
+                    self.backtick(&mut cur.text, depth)?;
+                    cur.computed = true;
+                }
+                '$' => cur.computed |= self.dollar(&mut cur.text, depth, false)?,
                 '\\' => return Err("a backslash escape".into()),
                 '#' if cur.text.is_empty() || cur.text.ends_with(char::is_whitespace) => {
                     return Err("a comment".into());
@@ -362,6 +375,9 @@ impl Scanner<'_> {
                     return Err("a control character".into());
                 }
                 c => {
+                    // `{a,b}` and `{1..3}` become other words; `{}` is
+                    // itself (the placeholder of `find` and `xargs`).
+                    cur.computed |= c == '{' && self.peek(1) != Some('}');
                     cur.text.push(c);
                     self.pos += 1;
                 }
@@ -384,16 +400,17 @@ impl Scanner<'_> {
     }
 
     /// A `"…"` string: copied, with the command substitutions inside it
-    /// followed.
-    fn double(&mut self, text: &mut String, depth: usize) -> Result<(), String> {
+    /// followed. Whether the shell expands anything in it.
+    fn double(&mut self, text: &mut String, depth: usize) -> Result<bool, String> {
         text.push('"');
         self.pos += 1;
+        let mut computed = false;
         loop {
             match self.peek(0).ok_or("an unterminated quote")? {
                 '"' => {
                     text.push('"');
                     self.pos += 1;
-                    return Ok(());
+                    return Ok(computed);
                 }
                 '\\' => {
                     let escaped = self.peek(1).ok_or("an unterminated quote")?;
@@ -401,8 +418,11 @@ impl Scanner<'_> {
                     text.push(escaped);
                     self.pos += 2;
                 }
-                '`' => self.backtick(text, depth)?,
-                '$' => self.dollar(text, depth, true)?,
+                '`' => {
+                    self.backtick(text, depth)?;
+                    computed = true;
+                }
+                '$' => computed |= self.dollar(text, depth, true)?,
                 c => {
                     text.push(c);
                     self.pos += 1;
@@ -414,8 +434,12 @@ impl Scanner<'_> {
     /// A `$`: a command substitution (followed), a `${…}` (accepted when it
     /// plainly holds no command), or a plain variable. `quoted`: inside
     /// `"…"`, where a `$` before a quote is just a `$` (`grep "x$"`).
-    fn dollar(&mut self, text: &mut String, depth: usize, quoted: bool) -> Result<(), String> {
+    /// Whether it is an expansion at all, and not that lone `$`.
+    fn dollar(&mut self, text: &mut String, depth: usize, quoted: bool) -> Result<bool, String> {
         let start = self.pos;
+        // A name or a special parameter follows: `$x`, `$1`, `$@`, `$?`.
+        let mut expands =
+            matches!(self.peek(1), Some(c) if c.is_ascii_alphanumeric() || "_@*#?$!-".contains(c));
         match self.peek(1) {
             Some('(') if self.peek(2) == Some('(') => {
                 return Err("an arithmetic expansion".into());
@@ -423,9 +447,11 @@ impl Scanner<'_> {
             Some('(') => {
                 self.pos += 2;
                 self.list(Until::Paren, depth + 1)?;
+                expands = true;
             }
             Some('{') => {
                 self.pos += 2;
+                expands = true;
                 loop {
                     let c = self.peek(0).ok_or("an unclosed `${`")?;
                     self.pos += 1;
@@ -442,7 +468,7 @@ impl Scanner<'_> {
             _ => self.pos += 1,
         }
         text.extend(&self.src[start..self.pos]);
-        Ok(())
+        Ok(expands)
     }
 
     /// A `` `…` `` command substitution, followed.
@@ -766,6 +792,38 @@ mod tests {
             parts("echo $HOME ${USER} \"$x\" a#b $#"),
             ["echo $HOME ${USER} $x a#b $#"]
         );
+    }
+
+    #[test]
+    fn words_the_shell_computes_are_noted() {
+        for cmd in [
+            "sort $OPTS f",
+            "sort \"$OPTS\" f",
+            "sort ${OPTS} f",
+            "cat $(ls)",
+            "cat \"`ls`\"",
+            "cat `ls`",
+            "echo $1 $@",
+            "find . {-delete,-print}",
+            "echo {1..3}",
+        ] {
+            assert!(split(cmd).unwrap().last().unwrap().computed, "{cmd}");
+        }
+        for cmd in [
+            "sort -u f",
+            "grep 'a$' f",
+            "grep \"a$\" f",
+            "echo '$HOME' '$(ls)' '{a,b}' '`x`'",
+            "echo \"{a,b}\"",
+            "find . -name x -exec echo {} +",
+            "echo a $ b",
+        ] {
+            assert!(!split(cmd).unwrap().last().unwrap().computed, "{cmd}");
+        }
+        // The commands of a substitution are their own parts, and plain.
+        let parts = split("cat $(ls -a)").unwrap();
+        assert_eq!(render(&parts[0].words), "ls -a");
+        assert!(!parts[0].computed && parts[1].computed);
     }
 
     #[test]
