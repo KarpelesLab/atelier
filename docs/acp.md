@@ -35,9 +35,11 @@ starts the process with.
 > release 1.31.0). Every message atelier sends is checked against that
 > schema by the test suite (`tests/acp.rs`), which plays the editor's part.
 > It has been run against the protocol's own TypeScript client library
-> ([below](#tried-against)), with a model behind it. **It has not been run
-> in an editor yet**: how Zed or another client lays out what it is sent is
-> untested. Reports are welcome.
+> ([below](#tried-against)), with a model behind it — before the saved
+> sessions, `session/close` and the configuration option were added, which
+> only the test suite has exercised. **It has not been run in an editor
+> yet**: how Zed or another client lays out what it is sent, and when it
+> lists, loads and closes sessions, is untested. Reports are welcome.
 
 ## Setting it up
 
@@ -78,31 +80,37 @@ protocol messages to stdout.
 | ACP | atelier |
 |-----|---------|
 | `initialize` | Version negotiation (always answers version 1) and capabilities — below. No authentication is asked for (`authMethods` is empty): the model backends authenticate out of band (`ATELIER_API_KEY`, `/login`, claude's own sign-in) |
-| `session/new` | Opens the session in `cwd` and connects the MCP servers: the project's configured ones (if the project is [trusted](trust.md)) and the ones the client sends. Answers with the session id and the modes. Several on one connection, one per directory ([below](#sessions-and-directories)) |
-| `session/prompt` | A turn of the conversation, or a slash command. The response is the stop reason: `end_turn`, `cancelled`, `max_turn_requests` |
+| `session/new` | Opens the session in `cwd` and connects the MCP servers: the project's configured ones (if the project is [trusted](trust.md)) and the ones the client sends. Answers with the session id, the modes and the configuration options. Several on one connection, one per directory ([below](#sessions-and-directories)) |
+| `session/list` | The [saved conversations](#saved-sessions) of a directory, the one changed last first |
+| `session/load` | Opens a saved conversation as its directory's session: the conversation so far is sent as `session/update`s, then the request is answered, with the modes and the configuration options |
+| `session/resume` | The same, without sending the conversation |
+| `session/close` | Stops what the session is doing and ends it; its directory is free for the next ([below](#closing-a-session)) |
+| `session/delete` | Takes a saved conversation off the list |
+| `session/prompt` | A turn of the conversation, or a slash command. The response is the [stop reason](#stop-reasons): `end_turn`, `cancelled`, `max_turn_requests`, `max_tokens`, `refusal` |
 | `session/cancel` | Interrupts the running turn (and prompts still queued behind it); they end as `cancelled` |
 | `$/cancel_request` | For a `session/prompt` request: cancels that prompt alone |
-| `session/set_mode` | Switches the permission mode |
-| `session/update` | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `usage_update`, `notice` |
+| `session/set_mode`, `session/set_config_option` | Switch the permission mode, the older way and the newer ([below](#permissions-and-modes)) |
+| `session/update` | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update`, `usage_update`, `notice`; and `user_message_chunk`, in the conversation `session/load` sends |
 | `session/request_permission` | atelier's approval prompt |
 | `fs/read_text_file`, `fs/write_text_file` | Used by `read`, `write`, `edit`, `multiedit` when the client offers them |
 | `elicitation/create` (form) | The `ask` tool's question, when the client offers form elicitation |
 
-Advertised agent capabilities: `promptCapabilities.image` and
-`.embeddedContext` (not `audio`), `mcpCapabilities.http` (not `sse`),
-`loadSession: false`.
+Advertised agent capabilities: `loadSession`; `sessionCapabilities.list`,
+`.resume`, `.close` and `.delete` (not `additionalDirectories`, not
+`systemPrompt`); `promptCapabilities.image` and `.embeddedContext` (not
+`audio`); `mcpCapabilities.http` (not `sse`).
 
 ### Sessions and directories
 
 ACP lets one agent process hold several sessions, each with its own working
 directory. atelier's session is a process's — its tools and the sandbox go
 by the process's current directory — so `atelier acp` changes to the `cwd`
-of the first `session/new` and opens the session there, and runs each
-`session/new` in **another directory** in an `atelier acp` of its own: one
-it starts with its own arguments (`--take-over`, `--max-turns`, the model
-flags), hands the client's `initialize` and the `session/new`, and speaks
-to on the client's behalf from then on. The client sees one agent with
-several sessions:
+of the first request that opens a session (`session/new`, `session/load`,
+`session/resume`) and opens it there, and runs each one in **another
+directory** in an `atelier acp` of its own: one it starts with its own
+arguments (`--take-over`, `--max-turns`, the model flags), hands the
+client's `initialize` and the request, and speaks to on the client's behalf
+from then on. The client sees one agent with several sessions:
 
 - what it sends for a session goes to the process that has it, and what
   that process sends — updates, permission requests, `fs/*`, forms —
@@ -114,33 +122,126 @@ several sessions:
   background work;
 - when the client goes, every session ends.
 
-A `session/new` in a directory that already has a session **on this
-connection** fails with error `1001`, the open session's id as
-`data.sessionId`: a directory has one session, and the client is to prompt
-that one.
+A `session/new`, `session/load` or `session/resume` in a directory that
+already has a session **on this connection** fails with error `1001`, the
+open session's id as `data.sessionId`: a directory has one session, and the
+client is to prompt that one, or to [close it](#closing-a-session) first.
+That holds for a saved conversation too: two conversations of one directory
+are open one after the other, not side by side.
 
 The session is also the directory's: one atelier at a time
 [owns a project's session](sessions.md#one-session-one-owner), and every
-`session/new` claims its directory, in whichever process runs it, exactly
-as a start at a terminal does. When another atelier is running in `cwd` —
-a terminal, another editor's agent — that `session/new` fails with
-`-32603` and a message naming it (pid, kind, what it is doing) and the way
-out, `atelier acp --take-over`; nothing there is touched, and the
-connection's other sessions go on. An editor cannot be asked the question
-a terminal is, so the answer is given beforehand: start the agent as
-`atelier acp --take-over` to have it stop the other one and continue its
-session instead, for every `session/new` (`--cancel` is the default spelled
-out). An ACP session takes no remote, and is not attached to one:
-`--attach` is refused.
+request that opens a session claims its directory, in whichever process
+runs it, exactly as a start at a terminal does. When another atelier is
+running in `cwd` — a terminal, another editor's agent — the request fails
+with `-32603` and a message naming it (pid, kind, what it is doing) and the
+way out, `atelier acp --take-over`; nothing there is touched, and the
+connection's other sessions go on. `session/load` and `session/resume` fail
+there exactly as `session/new` does; `session/list` owns nothing, and
+answers. An editor cannot be asked the question a terminal is, so the
+answer is given beforehand: start the agent as `atelier acp --take-over` to
+have it stop the other one and continue its session instead, for every
+session it opens (`--cancel` is the default spelled out). An ACP session
+takes no remote, and is not attached to one: `--attach` is refused.
 
-A claim lasts as long as the process that made it: a session's directory is
-given up when the client goes (or the agent process ends some other way).
-ACP's `session/close` is not offered, so a session is not given up before.
-A session that is taken over by another atelier ends there: its process
-exits, what was asked of it and not answered fails with `-32603`, and its
-id is unknown from then on (`-32002`); the connection's other sessions go
-on — unless it was the agent process's own, the first, whose end is the
-agent's.
+A claim lasts as long as the process that made it. A session that is taken
+over by another atelier ends there: its process exits, what was asked of it
+and not answered fails with `-32603`, and its id is unknown from then on
+(`-32002`); the connection's other sessions go on — unless it was the agent
+process's own, the first, whose end is the agent's.
+
+### Closing a session
+
+`session/close` stops what the session is doing, as `session/cancel` does —
+the prompt that runs and those queued behind it end as `cancelled` — and
+then ends it: the request is answered once that is done, and the id is
+unknown from the moment it was received (`-32002`). Closing a session that
+is not open — closed already, never opened — answers the same empty result.
+The conversation stays [saved](#saved-sessions).
+
+What becomes of the directory depends on whose process the session was:
+
+- A session in an `atelier acp` of its own (any directory but the first)
+  ends that process, which gives the directory up: `session/close` is
+  answered when it has. Another session there, or another atelier, finds
+  it free.
+- The agent process's own session — the directory of the first session the
+  connection opened — cannot give its directory up, because the claim is
+  the process's: the directory stays the agent's until the client goes. On
+  this connection it is free: the next `session/new`, `session/load` or
+  `session/resume` there is a new conversation, or a saved one, in the
+  session the directory already has, as `/new` and `/resume` are at the
+  terminal. It starts in the mode the first one started in; the MCP servers
+  the closed session's client named stay connected (one named again is not
+  connected twice); and a `session/load` there fails while background
+  agents of the closed session still run.
+
+### Saved sessions
+
+What ACP calls a session that can be listed and loaded is one of the
+directory's [saved conversations](sessions.md#choosing-a-conversation): the
+ones `atelier sessions` lists and `--resume` opens. A conversation is saved
+when its first prompt ends, so a session that was never prompted is not
+listed.
+
+**Ids.** A session opened with `session/new` keeps the id it was given
+(`sess_…`): that id lists its conversation and opens it again, from any
+later agent. atelier's own id for a conversation (16 hex digits, as
+`atelier sessions` prints) is taken wherever a session id is, so a
+conversation made at the terminal can be loaded from the editor.
+`session/list` names a conversation by the id it was last opened under, an
+editor's or atelier's. Which conversation an editor's id stands for is kept
+in `acp-sessions.json` in the project's
+[state directory](sessions.md#where-atelier-keeps-a-projects-state), and
+follows the session: after a `/new` or a `/resume ID` typed in it, the id
+stands for the conversation the session then holds.
+
+**`session/list`** answers with the saved conversations of `cwd`: for each
+its id, `cwd`, `title` (the first prompt, or what `/rename` made of it) and
+`updatedAt` (UTC, to the second), and under `_meta.atelier` atelier's own
+id (`conversation`), the `backend` that made it and its `turns`. The one
+changed last comes first; a page holds 100, and `nextCursor` is there when
+more follow. Without `cwd` the directories this connection has named so far
+are listed together (in a `session/list`, or by opening a session), and
+before it has named any, the directory the agent was started in: atelier
+keeps conversations per project and has no list of all projects. A cursor
+this agent did not give is refused (`-32602`).
+
+A session's title is also told as it becomes known — after its first
+prompt, after `/rename` — in a `session_info_update`.
+
+**`session/load`** opens the conversation as its directory's session, as
+`session/new` opens a new one (the directory is claimed, the configured and
+the client's MCP servers are connected), sends what was said so far, and
+then answers. What is sent is what atelier keeps of the conversation, which
+is what the model is given:
+
+| Sent as | What |
+|---------|------|
+| `user_message_chunk` | A message of the user's, as it was sent: with what the harness added to it (a hook's context, a notice that a background job ended) |
+| `agent_message_chunk` | The agent's text. Each replayed message carries a `messageId` of its own |
+| `tool_call` | A tool call with its result: `completed` or `failed`, title, kind, `rawInput`, locations, and its output as content (no diff: the files have moved on) |
+| `agent_message_chunk` (first) | Where the conversation was [compacted](sessions.md#compaction): the summary that stands for the turns before, introduced as such. Those turns themselves are gone |
+
+Not sent: the model's reasoning (never kept), images (only their number is
+kept), plans. With the Claude or the Codex backend atelier keeps no
+transcript at all — the CLI does — so the conversation is taken up and
+nothing is replayed; a note says so. A conversation made with another
+backend than the agent runs is refused (`-32603`): the backend is the one
+`atelier acp` was started with.
+
+**`session/resume`** does the same and sends nothing.
+
+**`session/delete`** removes the conversation from the directory's list:
+it can no longer be loaded, resumed or forked, at the terminal either. The
+request names no directory, so the conversation is looked for where
+`session/list` without a `cwd` looks. The texts of its messages stay in the
+project's content store, which conversations share and which is not
+collected. A
+conversation that is open on this connection is not deleted (`-32600`):
+close its session first. Deleting what is not there answers the same empty
+result. A conversation that another atelier still has open is saved again
+by it at its next prompt.
 
 ### Prompts
 
@@ -222,9 +323,37 @@ offered — is a refusal. `session/cancel` answers a pending request itself;
 atelier does not wait for the client's `cancelled`.
 
 The five permission modes have the same ids in ACP. They are `plan`, `delegate`,
-`ask-edits`, `auto-edit`, `yolo`. `session/set_mode` switches; a switch
-made with `/mode` is reported as `current_mode_update`. A `session/set_mode`
-sent while a turn runs takes effect, and is answered, when that turn ends.
+`ask-edits`, `auto-edit`, `yolo`. They are offered both ways the protocol
+has, and a client may use either:
+
+- as **session modes**: `modes` in the answer that opens a session,
+  `session/set_mode` to switch, `current_mode_update` when it changed;
+- as a **configuration option**: `configOptions` in the same answer holds
+  one option, `mode` (category `mode`, a `select` among the five),
+  `session/set_config_option` sets it and answers with the option as it
+  then is, `config_option_update` says when it changed.
+
+The two are kept in step: a switch made one way is told the other way, and
+a switch made with `/mode` is told both ways. A switch sent while a turn
+runs takes effect, and is answered, when that turn ends. `mode` is the only
+option: the model is not one, because `/model` takes any
+`provider/model#variant` the providers serve, and which those are is known
+only by asking each of them — use `/model`.
+
+### Stop reasons
+
+| Stop reason | When |
+|-------------|------|
+| `end_turn` | The turn ended, or the prompt was a slash command that ran |
+| `cancelled` | `session/cancel`, `$/cancel_request` or `session/close` stopped it |
+| `max_turn_requests` | `--max-turns` was reached |
+| `max_tokens` | The model stopped at its output limit in the middle of the turn's last answer (`finish_reason` `length`). The answer is kept as far as it got, marked as cut for the model. Not with the Claude or the Codex backend, whose answers atelier does not keep |
+| `refusal` | A `user_prompt` [hook](hooks.md) blocked the prompt. It is not part of the conversation, which is what the protocol means by this reason; the hook's reason is a `notice`, or a paragraph of the answer for a client that shows no notices |
+
+A provider's content filter ending an answer is not told apart from the end
+of a turn (and that turn stays in the conversation). Any other failure —
+the model's endpoint, a budget that is used up — is the request's error
+(`-32603`), with the reason as its message.
 
 ### Files through the editor
 
@@ -267,9 +396,9 @@ itself, as in a [headless run](headless.md).
 
 ### MCP servers from the client
 
-The servers in `session/new`'s `mcpServers` — stdio ones with their `env`,
-and `http` ones with their `headers` — are connected for the session, next
-to the configured ones. They are not written to `atelier.toml`, and they
+The servers in the `mcpServers` of `session/new`, `session/load` and
+`session/resume` — stdio ones with their `env`, and `http` ones with their
+`headers` — are connected for the session, next to the configured ones. They are not written to `atelier.toml`, and they
 are connected whether or not the project is [trusted](trust.md): trust is
 about what a *repository* may start, and these are your editor's. A server
 whose name a configured one already has is skipped. With the Claude backend
@@ -287,29 +416,34 @@ the capability, a paragraph in the answer.
 
 ## What is not supported
 
-| | |
+| | Why |
 |---|---|
-| `session/load`, `session/resume`, `session/list`, `session/close`, `session/delete` | The editor starts a live session with `session/new`. Saved [Atelier conversations](sessions.md) are selected outside the ACP session lifecycle |
-| `terminal/*` | Never used |
+| `additionalDirectories` on the requests that open a session | Not advertised; ignored if sent. A session's tools, its permission rules and its sandbox are confined to one directory; a path outside it is approved call by call |
+| `systemPrompt` on the same | Not advertised; ignored if sent. atelier builds its system prompt for every request from the instruction files, the memory notes and the tools, and has no place for a client's addition: put the text in an [instruction file](configuration.md#instruction-files) |
+| A model or a reasoning level as configuration options | `/model` and `/effort` are slash commands: see [Permissions and modes](#permissions-and-modes) |
+| A `session/set_mode` or `session/set_config_option` that takes effect in the middle of a turn | It waits for the turn to end |
+| `terminal/*` | Never used: see [Files through the editor](#files-through-the-editor) |
 | Typing to a running command | No mechanism in ACP: commands are not interactive (`atelier serve` has [one](protocol.md#typing-to-a-command)) |
-| `authenticate`, `logout` | No authentication methods |
-| `audio` content, the `sse` MCP transport | Not advertised; refused |
-| `session/set_config_option` (config options) | Modes are offered the older way only (`modes`, `session/set_mode`) |
-| `additionalDirectories`, `systemPrompt` on `session/new` | Not advertised; ignored |
-| Stop reasons `max_tokens`, `refusal` | Never sent. A prompt a `user_prompt` [hook](hooks.md) blocks, like any other failure of a turn, is the request's error (`-32603`) with the reason as its message |
-| Compaction updates, message ids | Not sent. `/compact` reports as text |
+| `authenticate`, `logout` | No authentication methods are offered: the backends sign in outside the protocol (an API key in the environment, `/login`, the CLI's own sign-in) |
+| `audio` content | Not advertised; refused. No backend is given audio |
+| The `sse` MCP transport | Not advertised; refused. atelier's MCP client speaks stdio and [Streamable HTTP](mcp.md#the-streamable-http-transport-in-detail) |
+| Compaction updates (`compaction_update`, `compaction_summary_chunk`) | Not sent. Compaction reports as text, and a loaded conversation gives the summary as a message |
+| `messageId` on live chunks | Only the messages `session/load` replays carry one |
+| The stop reason `refusal` for a provider's content filter | See [Stop reasons](#stop-reasons) |
+| Giving up the first session's directory before the client goes | See [Closing a session](#closing-a-session) |
+| What the schema marks unstable (`session/fork`, `session/archive`, …) and the methods newer than schema 1.31.0 (`session/options`, `session/set_title`) | Not implemented: `-32601` |
 
 ## Errors
 
 | Code | When |
 |------|------|
 | `-32700` | A line that is not JSON (answered with a `null` id) |
-| `-32600` | Not a JSON-RPC message; a request before `initialize`; a second `initialize` |
+| `-32600` | Not a JSON-RPC message; a request before `initialize`; a second `initialize`; a `session/delete` of a session that is open |
 | `-32601` | A method atelier does not implement |
-| `-32602` | Malformed or unsupported parameters: a relative `cwd`, an unknown mode, an `audio` block, an `sse` server |
-| `-32603` | The turn failed (the model's endpoint, a hook that blocked the prompt): the message says how |
-| `-32002` | A `sessionId` this connection did not create (`data.sessionId` repeats it) |
-| `1001` | A `session/new` in a directory that has a session on this connection (`data.sessionId` is that session's) |
+| `-32602` | Malformed or unsupported parameters: a relative `cwd`, an unknown mode or configuration option, an `audio` block, an `sse` server, a cursor that was not given |
+| `-32603` | The turn failed (the model's endpoint): the message says how. A session could not be opened: its directory is another atelier's, or the saved conversation is another backend's |
+| `-32002` | A `sessionId` that is not open on this connection, or, for `session/load` and `session/resume`, not saved in that directory (`data.sessionId` repeats it) |
+| `1001` | A session asked for in a directory that has one on this connection (`data.sessionId` is that session's) |
 
 ## Tried against
 
@@ -356,7 +490,10 @@ ahead of it.
 Not tried: an editor (Zed, JetBrains, Neovim); the Rust or Python client
 libraries; an older client, which may not know `usage_update` or `notice`;
 `--claude` as the backend of an ACP session; an `http` MCP server from the
-client; the v2 draft of the protocol, which atelier does not speak.
+client; the v2 draft of the protocol, which atelier does not speak. Nor,
+with any client but the test suite: `session/list`, `session/load`,
+`session/resume`, `session/close`, `session/delete` and
+`session/set_config_option`, which were added after that run.
 
 ## See also
 
