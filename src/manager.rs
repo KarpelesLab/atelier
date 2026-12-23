@@ -30,7 +30,10 @@
 //!   from a session started in it. The starter removes the file once the
 //!   session is up; the host keeps writing to it, to nobody.
 
+mod link;
+mod mcp;
 pub(crate) mod requests;
+pub(crate) mod tools;
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -43,13 +46,15 @@ use crate::{coord, own};
 
 const USAGE: &str = "\
 usage: atelier manager [list | --json]
+       atelier manager mcp [--no-approvals]
 
 Open the live session dashboard. Enter opens the selected session.
 Answer questions, approve tools or send work there. Ctrl-D returns here.
 Press m to send work, n to open a project or h to browse its saved conversations.
 Use x to close an idle background session. Leaving Manager keeps sessions running.
 Use list for a text snapshot, or --json for a machine-readable snapshot.
-With redirected input or output, the default is list.";
+With redirected input or output, the default is list.
+mcp serves the same controls to an agent, as MCP tools on stdin/stdout.";
 
 #[derive(Default, Serialize)]
 pub(crate) struct Board {
@@ -79,7 +84,6 @@ pub(crate) struct Entry {
     pub preview: String,
     pub reply: String,
     pub error: String,
-    #[cfg(tui)]
     #[serde(skip)]
     pub live: Option<own::Live>,
 }
@@ -144,7 +148,6 @@ impl Entry {
             preview,
             reply: s["reply"].as_str().unwrap_or_default().into(),
             error: s["error"].as_str().unwrap_or_default().into(),
-            #[cfg(tui)]
             live: record.map(|record| own::Live { record, status }),
         }
     }
@@ -270,6 +273,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
         [s] if s == "list" => Board::read()?.print(),
         [s] if s == "--json" => println!("{}", serde_json::to_string(&Board::read()?)?),
         [s] if s == "--help" || s == "-h" => println!("{USAGE}"),
+        [s, rest @ ..] if s == "mcp" => return mcp::run(rest),
         _ => {
             eprintln!("{USAGE}");
             return Ok(crate::headless::EXIT_USAGE);
