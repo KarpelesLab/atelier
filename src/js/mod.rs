@@ -1445,6 +1445,174 @@ false
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // Regular expressions: kataan's own engine, which is in the build only
+    // with its `regex` feature. Without it a script that so much as holds a
+    // regex literal ends in `Unsupported("bytecode VM fault")`.
+
+    #[test]
+    fn a_regex_literal_tests_and_captures() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                console.log(/ab+c/.test("xabbbc"), /ab+c/.test("ac"));
+                var m = /(\d+)-(\d+)/.exec("range 10-20");
+                console.log(m[0], m[1], m[2], m.index, m.input);
+                var named = /(?<key>\w+)=(?<value>\w+)/.exec("k=v");
+                console.log(named.groups.key, named.groups.value);
+                console.log(/(?<=\$)\d+/.exec("cost $42")[0], /\d+(?!px)/.exec("12px 34em")[0]);
+                console.log(/(a)\1/.test("aa"), /a{2,3}?/.exec("aaaa")[0], /^\s*$/.test(" \t"));
+                // A `/` that divides is still a division.
+                var a = 8, b = 2, g = 1;
+                console.log(a / b / g, String(/a\/b/));
+            "#,
+        );
+        assert_eq!(
+            out,
+            "true false\n10-20 10 20 6 range 10-20\nk v\n42 1\ntrue aa true\n4 /a\\/b/\n"
+        );
+    }
+
+    #[test]
+    fn regexp_takes_its_flags() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                console.log(new RegExp("hello", "i").test("HeLLo"));
+                console.log(new RegExp("^b", "m").test("a\nb"), new RegExp("^b").test("a\nb"));
+                console.log(new RegExp("a.b", "s").test("a\nb"), new RegExp("a.b").test("a\nb"));
+                console.log(new RegExp("^.$", "u").test("\u{1F600}"), new RegExp("^.$").test("\u{1F600}"));
+                var all = new RegExp("a", "dgimsuy");
+                console.log(all.flags, all.global, all.ignoreCase, all.sticky, all.source);
+                // `g` remembers where it stopped; `y` matches there or not at all.
+                var each = new RegExp("a", "g"), s = "aXa";
+                console.log(each.test(s), each.lastIndex, each.test(s), each.lastIndex, each.test(s));
+                var here = new RegExp("a", "y");
+                here.lastIndex = 1;
+                console.log(here.test("ba"), here.test("ba"));
+                console.log(new RegExp(/a/g, "i").flags, RegExp.escape("a.b*c"));
+                console.log(new RegExp("[\\p{L}--[a-z]]", "v").test("A"));
+                try { new RegExp("(") } catch (e) { console.log(e.name, e.message) }
+                try { new RegExp("a", "z") } catch (e) { console.log(e.name) }
+            "#,
+        );
+        assert_eq!(
+            out,
+            "true\ntrue false\ntrue false\ntrue false\n\
+             dgimsuy true true true a\ntrue 1 true 3 false\ntrue false\n\
+             i \\x61\\.b\\*c\ntrue\n\
+             SyntaxError Invalid regular expression: /(/\nSyntaxError\n"
+        );
+    }
+
+    #[test]
+    fn strings_match_replace_and_split_with_a_regex() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                var show = function (v) { console.log(JSON.stringify(v)); };
+                // match: every match with `g`, the first and its groups without.
+                show("a1b22c333".match(/\d+/g));
+                var date = "2026-12-24".match(/(\d+)-(\d+)-(\d+)/);
+                show([date.length, date[1], date[3], date.index]);
+                show(["abc".match(/z/), "abc".match(/z/g)]);
+                show(Array.from("a1b22".matchAll(/\d+/g), function (m) { return m[0] + "@" + m.index; }));
+                show("hello world".search(/o w/));
+                // replace: the first match, or all with `g`; `$n`, `$<name>`, a function.
+                show(["aaa".replace(/a/, "b"), "aaa".replace(/a/g, "b"), "a1b2".replaceAll(/\d/g, "_")]);
+                show("John Smith".replace(/(\w+)\s(\w+)/, "$2, $1"));
+                show("2026-12".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"));
+                show("x-y_z".replace(/[-_]/g, function (c) { return c === "-" ? "+" : "="; }));
+                show("ab".replace(/(a)(b)?/, "[$&|$1|$2|$$]"));
+                show("camelCaseName".replace(/([A-Z])/g, " $1").toLowerCase());
+                show("a\nb".replace(/^/gm, "> "));
+                // split: on the pattern, keeping what its groups captured.
+                show("a, b;c".split(/[,;]\s*/));
+                show("a1b2c".split(/(\d)/));
+                show("a,b,c".split(/,/, 2));
+                show("a b  c".split(/\s+/));
+            "#,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                r#"["1","22","333"]"#,
+                r#"[4,"2026","24",0]"#,
+                "[null,null]",
+                r#"["1@1","22@3"]"#,
+                "4",
+                r#"["baa","bbb","a_b_"]"#,
+                r#""Smith, John""#,
+                r#""12/2026""#,
+                r#""x+y=z""#,
+                r#""[ab|a|b|$]""#,
+                r#""camel case name""#,
+                r#""> a\n> b""#,
+                r#"["a","b","c"]"#,
+                r#"["a","1","b","2","c"]"#,
+                r#"["a","b"]"#,
+                r#"["a","b","c"]"#,
+            ],
+            "{out}"
+        );
+    }
+
+    /// A pattern that makes a backtracking engine take forever does not:
+    /// the script ends well inside its time, with the right answer.
+    #[test]
+    fn a_pattern_that_backtracks_badly_still_ends() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                var s = "a".repeat(40) + "!";
+                console.log(/^(a+)+$/.test(s), /^(a|aa)+$/.test(s), /(x+x+)+y/.test("x".repeat(40)));
+                var long = "ab".repeat(50000) + "c";
+                console.log(/^(a|b)*c$/.test(long), long.match(/b/g).length);
+            "#,
+        );
+        assert_eq!(out, "false false false\ntrue 50000\n");
+    }
+
+    /// What `docs/scripting.md` says of `\p{…}`: kataan is built without
+    /// its Unicode tables, so the properties Rust's `char` can answer work
+    /// and the others — scripts, the finer categories — are accepted and
+    /// match nothing. When this fails because one of those matches, the
+    /// list in the documentation is what to shorten.
+    #[test]
+    fn property_escapes_work_as_far_as_documented() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                var t = function (src, s) {
+                    try { return new RegExp(src, "u").test(s); } catch (e) { return e.name; }
+                };
+                console.log(/\p{L}+/u.exec("héllo wörld")[0], /\p{Lu}\p{Ll}+/u.exec("xx Hello")[0]);
+                console.log(t("\\p{N}", "5"), t("\\p{Lo}", "中"), t("\\P{L}", "1"), t("\\p{Zs}", " "));
+                console.log(t("\\p{Alphabetic}", "é"), t("\\p{Uppercase}", "É"), t("\\p{White_Space}", "\t"));
+                console.log(t("\\p{ASCII}", "a"), t("\\p{Emoji}", "\u{1F600}"), t("\\p{ID_Start}", "a"));
+                // Accepted, and matching nothing.
+                console.log(t("\\p{Script=Greek}", "α"), t("\\p{sc=Cyrl}", "я"), t("\\p{scx=Han}", "中"));
+                console.log(t("\\p{Sc}", "$"), t("\\p{S}", "+"), t("\\p{M}", "\u0301"), t("\\p{Pd}", "-"));
+                console.log(t("\\p{Lt}", "\u01c5"), t("\\p{Assigned}", "a"), t("\\p{Dash}", "-"));
+                // ASCII only.
+                console.log(t("\\p{P}", "!"), t("\\p{P}", "\u00bf"), t("\\p{Nd}", "7"), t("\\p{Nd}", "\u0663"));
+                // A name that is no property is an error, as everywhere.
+                console.log(t("\\p{Nope}", "a"));
+            "#,
+        );
+        assert_eq!(
+            out,
+            "héllo Hello\ntrue true true true\ntrue true true\ntrue true true\n\
+             false false false\nfalse false false false\nfalse false false\n\
+             true false true false\nSyntaxError\n"
+        );
+    }
+
     /// Grants are made absolute: relative to the root, `~` the home.
     #[test]
     fn grants_are_absolute_and_normalized() {

@@ -336,7 +336,42 @@ console.log(res.status, res.body);
 console.log(httpGet("https://example.com/robots.txt"));
 ```
 
+## Regular expressions
+
+Regular expressions are the engine's own: literals (`/…/flags`), `RegExp`,
+and the string methods that take one — `match`, `matchAll`, `replace`,
+`replaceAll`, `search`, `split`.
+
+```js
+const m = "2026-12-24".match(/(?<y>\d+)-(?<m>\d+)-(?<d>\d+)/);
+console.log(m.groups.y, "a1b22".match(/\d+/g), "a, b;c".split(/[,;]\s*/));
+console.log("John Smith".replace(/(\w+)\s(\w+)/, "$2, $1"));
+```
+
+Every flag is there (`d` `g` `i` `m` `s` `u` `v` `y`), with capturing and
+named groups, backreferences (`\1`, `\k<name>`), lookahead and lookbehind,
+lazy quantifiers, `lastIndex`, `RegExp.escape`, the `v` flag's set
+operations, and the replacement patterns (`$1`, `$<name>`, `$&`, a
+function). A pattern that is not one is a `SyntaxError` the script can
+catch. Patterns that make a backtracking engine run for minutes
+(`/^(a+)+$/` on a long run of `a` that does not match) answer at once here.
+
+What is missing is part of **`\p{…}`** (Unicode property escapes, under `u`
+or `v`). The engine is built without its Unicode tables, so a property
+that needs them is accepted and matches nothing:
+
+| | |
+|---|---|
+| Work | `\p{L}` `\p{Lu}` `\p{Ll}` `\p{Lo}` `\p{N}` `\p{Z}` `\p{Zs}` `\p{Cc}`; `Alphabetic`, `Uppercase`, `Lowercase`, `White_Space`, `ASCII`, `Any`, `ID_Start`, `ID_Continue`; the emoji properties (`Emoji`, `Emoji_Presentation`, `Extended_Pictographic`, `RGI_Emoji` under `v`, …) |
+| ASCII only | `\p{P}` (punctuation), `\p{Nd}` (digits), `\p{Hex_Digit}`; `\p{C}` is the control characters only |
+| Match nothing | Scripts: `\p{Script=Greek}`, `\p{sc=…}`, `\p{Script_Extensions=…}`, `\p{scx=…}`. `\p{M}`, `\p{S}`, and every two-letter category not in the first row (`\p{Sc}`, `\p{Sm}`, `\p{Pd}`, `\p{Mn}`, `\p{Lt}`, `\p{Lm}`, `\p{Nl}`, …). `Assigned`, `Cased`, `Dash`, `Math`, `Diacritic`, `Quotation_Mark`, `Bidi_Mirrored`, `Default_Ignorable_Code_Point`, `XID_Start`, `XID_Continue`, the `Changes_When_…` family |
+
+Where one of those is needed, write the range: `/[\u0370-\u03FF]/` for
+Greek, `/[$€£¥]/` for the currency signs a file can hold. A name that is no
+property at all (`\p{Nope}`) is a `SyntaxError`, as everywhere.
+
 ## What's not there yet
 
 Request and response bodies are strings. The runtime does not support
-binary bodies or report unhandled promise rejections.
+binary bodies or report unhandled promise rejections. In a regular
+expression, [part of `\p{…}`](#regular-expressions) matches nothing.
