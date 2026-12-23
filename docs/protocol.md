@@ -1122,10 +1122,10 @@ codes are stable:
 | `-32600` | invalid request | JSON, but not a request, notification or answer (an array, a missing or non-string `method`). `id` is the message's, or `null` |
 | `-32601` | method not found | Unknown method |
 | `-32602` | invalid params | A required param is missing or of the wrong type; for `settings/set`, also a setting that does not exist or cannot be set |
-| `-32603` | internal error | A settings file could not be read or written (`settings/set`) |
-| `-32001` | turn running | `turn/start`, `command/run`, `session/history`, `settings/get`, `settings/set`, a [query](#queries) or unforced `shutdown` while a turn or command runs. `data: {"turn": n}` for a turn |
+| `-32603` | internal error | A settings file could not be read or written (`settings/set`); on a [shared session](#a-terminals-keys-and-screens), a worker tool refused or failed (`workers/list`, `workers/view`) |
+| `-32001` | turn running | `turn/start`, `command/run`, `session/history`, `settings/get`, `settings/set`, a [query](#queries) or unforced `shutdown` while a turn or command runs — and `workers/list`, `workers/view` and `loops/stop` on a [shared session](#a-terminals-keys-and-screens). `data: {"turn": n}` for a turn |
 | `-32002` | not initialized | A request other than `initialize` came first |
-| `-32003` | no turn running | `turn/steer` or `turn/interrupt` with nothing to act on |
+| `-32003` | no turn running | `turn/steer`, `turn/interrupt` or (on a shared session) `turn/unsteer` with nothing to act on |
 | `-32004` | background running | Unforced `shutdown` with background tasks running. `data: {"background": n}` |
 | `-32005` | already initialized | A second `initialize` |
 | `-32006` | no command | [`command/input`](#commandinput) with no command running on a terminal |
@@ -1453,7 +1453,7 @@ running now. `session` is as of the last time the session was idle.
 | `turn/start` | The prompt is served at the owner's terminal as if typed there (and shown there as the remote's). `images` as usual; `max_turns` is not supported and is ignored. Turn ids are the session's: they count every turn since the owner started, not this remote's |
 | `turn/steer`, `turn/interrupt` | As usual, on the running turn whoever started it. An optional `turn` number on `turn/steer` rejects delivery to a different turn. A steering message the turn did not take is not returned in `turn/ended`: it becomes the next prompt, as a line still queued at the owner's terminal does |
 | `turn/ended` | Sent to every remote. No `undelivered` |
-| `command/run` | The command runs **in the owner's process**, which is where the session's settings live: `/model`, `/mode`, `/mcp add`, `/compact`, `/new` change the one session for everybody. With `"start": true`, a line that is a prompt (or a command that stands for one) is sent at once, on the model the command asks for, and the result is `{"handled": true, "kind": "prompt" \| "expanded", "turn": 7}`; without it the line is handed back, as usual. `/config` and `/quit` come back as `config` and `quit`: the settings screen is the owner terminal's, and leaving is `shutdown` |
+| `command/run` | The command runs **in the owner's process**, which is where the session's settings live: `/model`, `/mode`, `/mcp add`, `/compact`, `/new` change the one session for everybody. With `"start": true`, a line that is a prompt (or a command that stands for one) is sent at once, on the model the command asks for, and the result is `{"handled": true, "kind": "prompt" \| "expanded", "turn": 7}`; without it the line is handed back, as usual. `/config` and `/quit` come back as `config` and `quit`: a settings screen is each front end's own, drawn on [`settings/get`](#settingsget) and saved with [`settings/set`](#settingsset) (atelier's remote terminal does exactly that), and leaving is `shutdown` |
 | `event/*` between turns | `event/idle`, which also carries the output of commands typed at the owner's terminal |
 | `event/input` | A slash command was entered at another front end: `{"text": "/mode plan", "from": "terminal"}`, ahead of its output. (Inside `event/idle`, with `kind: "input"`, when it was typed at the owner's terminal; a prompt is announced by its `turn/started` instead) |
 | `session/status` | Also `remotes`: how many are attached |
@@ -1463,6 +1463,45 @@ running now. `session` is as of the last time the session was idle.
 A remote may start a turn while the owner's user is typing: the session
 serves lines in the order it gets them, and a prompt that arrives while a
 turn runs is refused with `-32001` like any other (steer instead).
+
+### A terminal's keys and screens
+
+What the owner's terminal does with a key or a screen of its own, a remote
+can ask for. These methods are a shared session's only — `serve` answers
+`-32601`, and so does an owner from before they existed. They are what
+atelier's own remote terminal uses to do what the owner's does.
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `workers/list` | none | `{"status", "jobs", "results"}`: what the [`/workers` screen](worker-review.md) lists, as text. `status` is the checkout (`## branch`, then one line per local change); `jobs` has one line per job of the session (`job-<id> …`); `results` one per saved Git result (`<id> <commit> <subject>`). A section with nothing in it holds a sentence saying so |
+| `workers/view` | `{"view": "job" \| "review" \| "log" \| "diff", "id"}` | `{"text"}`: a job's progress or final report (`job`), or a Git result's commits (`log`), its changes (`diff`), or both (`review`) |
+| `turn/unsteer` | none | `{"turn": 7, "dropped": 2}`: everything that waited for the running turn is dropped, whoever queued it — the first thing Ctrl-C on an empty line does at the owner's terminal, which notes it (`! dropped 2 queued message(s) (asked at remote 2)`) |
+| `loops/stop` | none | `{"stopped": true}`: every [`/loop`](loops.md) is ended — what Ctrl-C at an empty prompt does between turns. `false` when there was none. The line saying so (`⏰ stopped 1 loop(s)`) is an `event/info` |
+| `session/typing` | `{"typing": true}` | `{}`. Somebody has a line under way at this remote (`false`: no longer) |
+
+- **`workers/list` and `workers/view` read through the session's worker
+  tools**, as `/workers` does: its hooks run, and what its rules ask about
+  is put to everybody as an [`approval/request`](#approvalrequest) before
+  the answer comes. They need the session idle (`-32001`) and in
+  [delegate mode](workers.md) in a Git project: otherwise, and for an id
+  that names nothing, they fail with `-32603` and the reason as the
+  message. `-32602` for a `view` that is none of the four, or no `id`. What
+  the screen's action keys prepare — cancel, test, rebase, merge — are the
+  `/workers …` commands, for `command/run`.
+- **`turn/unsteer` cannot take back what the turn has taken**: a message
+  reported by `event/delivered` is part of the conversation. `dropped: 0`
+  says nothing was waiting any more; the terminal's key then stops the turn
+  ([`turn/interrupt`](#turninterrupt)), and a client that wants the same
+  does the same. `-32003` when no turn is running: what a turn left queued
+  at its end is being served as prompts by then.
+- **`loops/stop` needs the session idle** (`-32001`), like a command:
+  during a turn Ctrl-C means the turn.
+- **`session/typing` keeps the session from starting anything of its own**
+  — a loop's run, a wake-up — while it is `true` for any attached remote,
+  as text on the input line of the owner's own terminal does (see [When a
+  loop runs](loops.md)). A turn somebody asks for starts as ever. It may be
+  sent as a notification. A remote that detaches takes its word back;
+  `-32602` when `typing` is not a boolean.
 
 ### Requests are put to everybody
 

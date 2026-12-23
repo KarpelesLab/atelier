@@ -55,6 +55,13 @@ pub fn viewers() -> usize {
     hub().map_or(0, |hub| hub.viewers())
 }
 
+/// Whether the user of an attached remote is in the middle of a line (or
+/// of a screen): the session starts no turn of its own meanwhile, as it
+/// starts none while a line is being typed at its own terminal.
+pub fn typing() -> bool {
+    hub().is_some_and(|hub| hub.typing())
+}
+
 /// Leave the session as it is now, for what remotes are answered without
 /// it (`session/status`, `session/history`, `initialize`).
 pub fn publish(snapshot: impl FnOnce() -> Snapshot) {

@@ -412,10 +412,12 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
                 }
                 r.refresh()?;
             }
-            // The settings screen is this terminal's.
+            // The settings screen is this terminal's; a remote has its own
+            // (see `client`), and where there is no terminal — a pipe, or
+            // a session that only remotes look at — there is none to draw.
             agent::Dispatch::Config => match &asked {
                 Some(asked) => answer(asked, false, "config"),
-                None if front == Front::Repl => {
+                None if front != Front::Terminal => {
                     let mut ui = TuiUi { r: &mut r };
                     for line in agent::config_summary(&session) {
                         ui.info(&line);
@@ -628,18 +630,18 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             if heard
                 && let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice)
             {
+                // For the remotes too, whatever screen the owner has.
+                remote::event("notice", || events::text(&notice));
                 if r.front == Front::Repl {
                     eprintln!("{notice}");
                 } else {
-                    if r.front == Front::Managed {
-                        remote::event("notice", || events::text(&notice));
-                    }
                     r.push_line(format!("! {notice}"), true);
                     r.refresh()?;
                 }
             }
-            // Never under the user's fingers: not while a line is being typed.
-            let typing = !r.editor.is_empty();
+            // Never under the user's fingers: not while a line is being
+            // typed, here or at a remote.
+            let typing = !r.editor.is_empty() || remote::typing();
             if let Some(prompt) = session.idle_tick(typing, &mut TuiUi { r: &mut *r }) {
                 return Ok(Idle::Start(prompt));
             }

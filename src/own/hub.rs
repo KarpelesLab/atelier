@@ -132,6 +132,19 @@ pub(crate) enum Inbound {
         set: bool,
         params: Value,
     },
+    /// `workers/list` (no `view`) or `workers/view` (which one, and of
+    /// what): what the `/workers` screen shows, to read through the
+    /// session's worker tools.
+    Workers {
+        remote: u64,
+        id: Id,
+        view: Option<(String, String)>,
+    },
+    /// `turn/unsteer`: drop what is queued for the turn `turn`, and answer
+    /// with how much that was.
+    Unsteer { remote: u64, id: Id, turn: u64 },
+    /// `loops/stop`: end the `/loop`s, as Ctrl-C at an empty prompt does.
+    StopLoops { remote: u64, id: Id },
 }
 
 /// A remote's answer to a request put to all ([`Hub::request`]).
@@ -341,6 +354,10 @@ struct State {
     queued: usize,
     /// While a command runs on a terminal.
     command: Option<Keys>,
+    /// The remotes whose user has a line under way (`session/typing`). One
+    /// that left without taking its word back is not among the remotes any
+    /// more, and does not count.
+    typing: BTreeSet<u64>,
 }
 
 impl State {
@@ -708,6 +725,66 @@ impl Hub {
                 });
                 Ok(Accepted::Later)
             }
+            // What the `/workers` screen shows. It is read with the
+            // session's worker tools — its hooks and approval rules
+            // included — so it is a job for the front, like a command.
+            "workers/list" | "workers/view" => {
+                let view = match method {
+                    "workers/view" => {
+                        let view = serve::string_param(params, "view")?;
+                        if !matches!(view.as_str(), "job" | "review" | "log" | "diff") {
+                            let why = "\"view\" must be job, review, log or diff";
+                            return Err(Failure::params(why));
+                        }
+                        Some((view, serve::string_param(params, "id")?))
+                    }
+                    _ => None,
+                };
+                free(&state)?;
+                state.running = Some(Running::Busy);
+                state.inbox.push_back(Inbound::Workers {
+                    remote: from,
+                    id: id.clone(),
+                    view,
+                });
+                Ok(Accepted::Later)
+            }
+            // The first thing Ctrl-C on an empty line does at the owner's
+            // terminal: what waits for the turn is dropped, whoever queued
+            // it. The front has the queue, and answers.
+            "turn/unsteer" => {
+                let Some(Running::Turn(turn)) = state.running else {
+                    return Err(Failure::new(code::NO_TURN, "no turn is running"));
+                };
+                state.queued = 0;
+                state.inbox.push_back(Inbound::Unsteer {
+                    remote: from,
+                    id: id.clone(),
+                    turn,
+                });
+                Ok(Accepted::Later)
+            }
+            // And what it does between turns: the `/loop`s end.
+            "loops/stop" => {
+                free(&state)?;
+                state.running = Some(Running::Busy);
+                state.inbox.push_back(Inbound::StopLoops {
+                    remote: from,
+                    id: id.clone(),
+                });
+                Ok(Accepted::Later)
+            }
+            // Somebody is in the middle of a line at this remote, or no
+            // longer: the session starts no turn of its own under their
+            // fingers (see `agent::idle`).
+            "session/typing" => {
+                match &params["typing"] {
+                    Value::Bool(true) => state.typing.insert(from),
+                    Value::Bool(false) => state.typing.remove(&from),
+                    _ => return Err(Failure::params("\"typing\" must be true or false")),
+                };
+                Ok(Accepted::Reply(json!({})))
+            }
             // Leaving is all a remote's `shutdown` is: the session is not
             // its to end.
             "shutdown" => Ok(Accepted::Bye(json!({}))),
@@ -1071,6 +1148,12 @@ impl Hub {
     /// reading, where one that only sends a message and goes is not.
     pub(super) fn viewers(&self) -> usize {
         lock(&self.state).targets(true).len()
+    }
+
+    /// Whether the user of an attached remote has a line under way.
+    pub(super) fn typing(&self) -> bool {
+        let state = lock(&self.state);
+        state.typing.iter().any(|r| state.remotes.contains_key(r))
     }
 
     /// Leave the session as it is now, for what is answered without it.

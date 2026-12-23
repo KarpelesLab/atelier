@@ -151,10 +151,66 @@ pub(super) fn at_idle(
                     Err(failure) => remote::fail(remote, &id, failure),
                 }
             }
+            Inbound::Workers { remote, id, view } => {
+                let result = workers(r, session, view.as_ref());
+                r.status = build_status(session, turn);
+                let _ = r.refresh();
+                remote::release();
+                match result {
+                    Ok(result) => remote::respond(remote, &id, result),
+                    Err(failure) => remote::fail(remote, &id, failure),
+                }
+            }
+            // The turn it was asked of ended first: what it left queued is
+            // what there is to drop.
+            Inbound::Unsteer { remote, id, turn } => unsteer(r, remote, &id, turn),
+            Inbound::StopLoops { remote, id } => {
+                let stopped = session.stop_loops(&mut TuiUi { r: &mut *r });
+                let _ = r.refresh();
+                remote::release();
+                remote::respond(remote, &id, json!({ "stopped": stopped }));
+            }
             Inbound::Joined { .. } | Inbound::Left { .. } => {}
         }
     }
     None
+}
+
+/// `workers/list` and `workers/view`: what the `/workers` screen of this
+/// terminal reads (see [`super::workers`]), for the same screen at a
+/// remote. Read as the screen reads it: through the worker tools, so the
+/// hooks run and what the rules ask about is asked of everybody.
+fn workers(
+    r: &mut Renderer,
+    session: &mut Session,
+    view: Option<&(String, String)>,
+) -> Result<Value, Failure> {
+    let mut ui = TuiUi { r };
+    let read = match view {
+        None => session.worker_overview(&mut ui).map(
+            |[status, jobs, results]| json!({ "status": status, "jobs": jobs, "results": results }),
+        ),
+        Some((view, id)) => session
+            .worker_detail(view, id, &mut ui)
+            .map(|text| json!({ "text": text })),
+    };
+    // What a tool said may hold anything; the display is the front end's.
+    read.map_err(|e| {
+        let why = format!("{e:#}").replace(char::is_control, " ");
+        Failure::new(rpc::code::INTERNAL_ERROR, why)
+    })
+}
+
+/// `turn/unsteer`: Ctrl-C on an empty line at a remote, where it drops
+/// what waits for the turn.
+fn unsteer(r: &mut Renderer, remote: u64, id: &Id, turn: u64) {
+    let dropped = r.clear_queue();
+    if dropped > 0 {
+        let line = format!("! dropped {dropped} queued message(s) (asked at remote {remote})");
+        r.push_line(line, true);
+        let _ = r.refresh();
+    }
+    remote::respond(remote, id, json!({ "turn": turn, "dropped": dropped }));
 }
 
 /// What remotes asked for while a turn runs: messages for it join the
@@ -190,6 +246,10 @@ pub(super) fn in_turn(
             | Inbound::Line { remote, id, .. }
             | Inbound::Query { remote, id, .. }
             | Inbound::Settings { remote, id, .. } => remote::fail_busy(remote, &id),
+            Inbound::Unsteer { remote, id, turn } => unsteer(r, remote, &id, turn),
+            Inbound::Workers { remote, id, .. } | Inbound::StopLoops { remote, id } => {
+                remote::fail_busy(remote, &id);
+            }
             Inbound::Joined { .. } | Inbound::Left { .. } => {}
         }
     }
