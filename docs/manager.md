@@ -9,15 +9,21 @@ To start work, press **n**, enter a project directory and press Enter. A blank
 line uses the current directory. Relative paths and `~/` work too. When the
 session is ready, press **m**, type your request and press Enter. You can
 leave with **q** while it runs. Reopen Manager and press **w** to find the
-next session that needs you. To have an agent do this for you, give it the
-same controls as [MCP tools](manager-tools.md): `atelier manager mcp`.
+next session that needs you.
+
+To have an agent do this for you, press **o** and give the
+[Manager agent](#the-manager-agent) an order: it directs the sessions and
+reports. Another agent — Claude Code, Codex, a session of your own — gets
+the same controls as [MCP tools](manager-tools.md) with `atelier manager
+mcp`.
 
 | Key | In the dashboard |
 |---|---|
-| ↑ / ↓ or k / j | Select a session and see its project, backend, permissions, jobs and latest exchange |
+| ↑ / ↓ or k / j | Select a session and see its project, backend, permissions, jobs and latest exchange. The Manager agent's row is above the first session |
 | w | Jump to the next question or approval |
 | Enter | Open the selected session as a [remote](sessions.md#one-session-one-owner) |
 | m | Send a literal prompt, or steer the turn currently in progress |
+| o | Give the [Manager agent](#the-manager-agent) an order, starting it if it is not running |
 | n | Start a background session in a project directory |
 | h | Browse saved conversations for a directory, then press Enter to resume or f to fork |
 | x then y | Close the selected background session if idle |
@@ -27,6 +33,156 @@ same controls as [MCP tools](manager-tools.md): `atelier manager mcp`.
 In the prompt or directory field, Enter submits and Esc cancels. Manager
 keeps the target of a message fixed while you type. If the turn you were
 steering ends, delivery fails. Check the session before resending.
+
+## The Manager agent
+
+The Manager agent is an agent that runs your sessions on your orders. Tell
+it what you want — "have the API project fix its failing test, and tell me
+what the other two are waiting on" — and it carries that out with the
+[Manager tools](manager-tools.md): it lists the sessions, starts one where
+none runs, sends each its work, waits, reads what was answered, answers the
+questions and tool approvals they stop on, and reports to you. It does none
+of the work itself. It has no tool that reads or changes a file or runs a
+command.
+
+There are three ways to give it an order, and each starts it if it is not
+running:
+
+- In the dashboard, press **o**, type the order and press Enter. The
+  dashboard says `Order given to the Manager agent` and goes on showing the
+  sessions while it works.
+- From a shell, [`atelier manager order`](#atelier-manager-order).
+- In its own conversation: select its row and press Enter. What you type
+  there is an order like the others, and you see everything it does.
+
+An order given while it is in the middle of a turn is added to that turn,
+as steering a session is: it reads the order at its next step.
+
+### Its row on the dashboard
+
+The row above the sessions is the Manager agent's, whether or not it is
+running: its state, its model, and the start of what it last said — or of
+what it asks you. Select it with ↑ from the first session.
+
+- **Enter** opens its conversation, like any session's. **Ctrl-D** on an
+  empty prompt returns to Manager.
+- **m** on its row is **o**.
+- What it asks you — a question of its own, or a tool call that one of
+  [your rules](#what-it-may-do) says to ask about — is counted among the
+  sessions that wait, and **w** finds it. Press Enter and answer. While it
+  waits for your answer it takes no order.
+- **x** then **y** closes it when it is idle, like any background session.
+  The next order starts it again, with the conversation it had.
+
+### `atelier manager order`
+
+```sh
+atelier manager order "have ~/src/api fix the failing test, then report"
+atelier manager order --no-wait -- run the linters in all three projects
+git log --oneline -5 | atelier manager order
+```
+
+The order is the arguments, joined with spaces, or standard input when
+there are none. The command gives the order to the Manager agent, starting
+it if it is not running, waits for the turn to end and prints the agent's
+reply — its last message of the turn — on standard output. Everything else
+it says goes to standard error. It can be run from any directory.
+
+| Option | |
+|---|---|
+| `--no-wait` | Return as soon as the order is given. The agent works on in the background, and the dashboard shows it |
+| `--` | What follows is the order, even if it starts with a dash |
+
+| Exit status | |
+|---|---|
+| 0 | The turn completed. With `--no-wait`: the order was given |
+| 1 | The order was not given, the turn failed or was interrupted, or the agent stopped to ask you something |
+| 2 | A usage error: no order, or an option the command does not know |
+
+When the agent stops to ask you something, the command does not wait for
+your answer: it prints what is asked on standard error and exits 1. The
+turn waits. Answer in the dashboard — Enter on the Manager agent's row — and
+the turn goes on. Until then another order is refused, and the command says
+what is waiting.
+
+An order given during a turn is added to it, and the command waits for the
+end of the turn that takes it up.
+
+### What it is
+
+A [background session](#background-sessions) of your own, on the same
+machinery as any project's: a process that keeps running when the dashboard
+is closed, a conversation that is saved and resumed, terminals that attach
+and leave. It runs until you close it — **x** on its row, or `/stop` in its
+conversation — and is not restarted after a reboot: the next order starts
+it.
+
+Its directory is atelier's, not a project: `manager` in atelier's
+[state directory](sessions.md#where-atelier-keeps-a-projects-state)
+(`~/.local/state/atelier/manager`, or under `$XDG_STATE_HOME` or
+`ATELIER_STATE_DIR` when set). A directory has one session, so there is one
+Manager agent per user, whichever dashboard or shell gave the order. Orders
+given at the same moment reach the same one.
+
+It runs on your normal [backend and model](configuration.md), from your
+user-global `atelier.toml` and the environment of the command that started
+it. [`[manager] model`](configuration.md#manager) gives it a model of its
+own. No project's file is read. Your MCP servers are not connected, it
+starts no subagents, and it takes no messages from other sessions' agents:
+the only orders it follows are yours. Your instruction files and
+[memory](memory.md) notes are in its context as in any session.
+
+Its tools are the eleven [Manager tools](manager-tools.md), and `ask`,
+`todo` and `memory`. With a CLI backend (Claude Code, Codex) the CLI is
+given them through atelier's relay, as a session's tools are. Claude Code's
+own file, search and shell tools are switched off, and a tool of the CLI's
+own that asks leave to run is refused. What a CLI runs without asking
+anyone still runs: Codex, for one, reads files with commands it holds
+safe, in the agent's directory.
+
+Its own session is on the list it sees, marked as its own, and is not one
+it can send to, interrupt, close or stop.
+
+### What it may do
+
+Giving it an order is the authorization: its calls to the Manager tools
+run without an approval prompt, in a session whose permission mode is
+`auto-edit` whatever your default is. Three things are still yours to set,
+all in your user-global `atelier.toml`:
+
+- **Tool approvals.** By default it decides the tool approvals your
+  sessions ask for, as the order calls for. With
+  [`[manager] approvals = false`](manager-tools.md#keeping-approvals-to-yourself)
+  it is told they are yours, its `session_approve` decides nothing, and the
+  requests wait for you.
+- **[Permission rules](permissions.md).** Your `[permissions]` rules apply
+  to the Manager tools by name. `ask = ["session_stop"]` has it ask you
+  before it stops a session; `deny = ["session_start"]` keeps it to the
+  sessions that are running.
+- **How often it acts unasked.** See below.
+
+These are read when the Manager agent starts. Close it and give an order to
+apply a change.
+
+A session's own permissions are unchanged by any of this: the work a
+session does is judged by that session's mode and rules, and what it asks
+about is asked — of the Manager agent, or of you.
+
+### Following up by itself
+
+The Manager agent's turn usually ends before the work it handed out does.
+When a session it sent work to then finishes its turn, stops on a question
+or a tool approval, or ends, the Manager agent is told, and starts a turn
+nobody typed: it reads the answer, answers what it can, passes on what you
+already asked for, and reports. Its conversation shows the turn with a
+prompt that begins `[Atelier Manager]`.
+
+It is told of each such event once, and only of sessions it sent work to
+since they last finished: what it already saw while waiting is not news.
+[`[manager] wake_max`](configuration.md#manager) bounds how many turns it
+starts this way in a row, 20 by default; an order, or anything typed in its
+conversation, starts the count again. `wake_max = 0` has it act on orders
+only.
 
 ## Answering a request
 
@@ -73,7 +229,8 @@ its own: every terminal on it is a remote. It is the session plain
 ([A session in the background](sessions.md#a-session-in-the-background)),
 and the one Manager starts with **n** or **h**. Manager lists both, opens
 both and closes both, and `atelier` in the project's directory comes back
-to either. Snapshots name the kind `managed`.
+to either. Its kind is shown as `background`; JSON snapshots name it
+`managed`.
 
 One that Manager starts uses the project's
 normal [backend selection](configuration.md), trust and permissions, and
@@ -121,8 +278,12 @@ Piping `atelier manager` also gives a text snapshot. JSON contains
 `connected` and a `sessions` array. Each row has the process ID, project,
 state, saved `conversation_id` when available, `remote` and `request_only`
 flags, running job counts and any
-available previews. Treat snapshots as private. They can contain prompts,
-replies, questions, errors and local paths.
+available previews. A row that waits on a question or a tool approval has
+it in full as `request` (`id`, `kind` and `params`, each text cut at 2000
+characters); the text snapshot shows its options, or the tool's arguments
+and risk signals. The Manager agent's row has `"agent": true`. Treat
+snapshots as private. They can contain prompts, replies, questions, tool
+arguments, errors and local paths.
 
 Manager reads the same per-user coordinator directory as your sessions.
 If you use `ATELIER_COORDINATOR_DIR`, use the same value in each terminal.

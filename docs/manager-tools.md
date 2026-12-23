@@ -12,6 +12,11 @@ from Claude Code, Codex, an atelier session, or any other MCP client. The
 sessions do the work, each in its own process and project with its own
 backend and permissions. The agent passes on what you want and reports back.
 
+Atelier has such an agent of its own, with nothing to set up: the
+[Manager agent](manager.md#the-manager-agent), which takes your orders from
+the dashboard or from `atelier manager order`. It has these same tools,
+with the differences listed [below](#in-the-manager-agent).
+
 ```
 atelier manager mcp [--no-approvals]
 ```
@@ -177,9 +182,14 @@ Sessions that need attention come first, each with its pending request in
 full: a question with its options, or a tool call with its arguments, risk
 signals and the rule that asked — and the **request id** an answer names.
 
-Listing reads the coordinator's board and attaches to nothing, with one
-exception: the full text of a pending request is read from the session
-itself, once per request.
+Listing attaches to nothing, however often it is called: the board is the
+coordinator's, and what a session asks is in the status its owner answers
+with. A session with a terminal is not told that anyone looked. (A session
+started by a version of atelier that did not yet list its requests there is
+attached to, once per request, to read it.)
+
+The [Manager agent's](manager.md#the-manager-agent) session is on the list
+when it runs, named `Manager agent` and marked as such.
 
 ### `saved_conversations`
 
@@ -449,6 +459,40 @@ With approvals off:
 A session started with `--approval-timeout` declines a request that nobody
 answered in time, whoever was meant to answer it.
 
+## In the Manager agent
+
+The [Manager agent](manager.md#the-manager-agent) has these tools built in,
+not through MCP, and uses them the same way. What differs:
+
+- **Its calls ask no approval.** In an atelier session a tool that acts
+  normally asks you first. In the Manager agent's session the Manager tools
+  do not: your order is the authorization. Your own
+  [`[permissions]`](permissions.md) rules, from your user-global
+  `atelier.toml`, still apply to them by name:
+
+  ```toml
+  [permissions]
+  ask = ["session_stop"]      # it asks you before it stops a session
+  deny = ["session_start"]    # it works with the sessions that are running
+  ```
+
+  A call that a rule says to ask about waits for you like any approval: in
+  the dashboard, **w**, then **Enter**.
+- **`[manager] approvals`** decides, as [above](#keeping-approvals-to-yourself),
+  whether its `session_approve` decides anything. There is no flag: the key
+  is the switch.
+- **Its own session is not one to manage.** `sessions_list` marks it as its
+  own, `session_wait` leaves it out, and `session_send`,
+  `session_interrupt`, `session_read`, `session_answer`, `session_approve`,
+  `session_close` and `session_stop` refuse it and do nothing.
+- **It is told what happens after its turn.** A session it gave work to
+  with `session_send` is watched once the agent's own turn is over; when
+  that session finishes, asks something or ends, the agent is told and
+  starts a turn
+  ([Following up by itself](manager.md#following-up-by-itself)).
+
+Its settings are read when it starts.
+
 ## What it cannot do
 
 - **Take a session over.**
@@ -492,10 +536,14 @@ stderr. The server ends when the client closes its input.
   during a call is answered at once.
 - The server asks nobody before it acts: what gates a call is the client's
   own tool permissions and, for approvals, the switch above.
-- Each call that reaches a session attaches to it as a
+- `sessions_list`, `saved_conversations` and `session_wait` — the calls an
+  agent repeats — attach to no session: they read the coordinator's board
+  and each owner's status. `session_send`, `session_interrupt`,
+  `session_read`, `session_answer`, `session_approve` and `session_stop`
+  attach to their session as a
   [remote](sessions.md#one-session-one-owner) for the length of the call. A
   session with a terminal shows a dim `· remote N attached
-  (atelier-manager-tools …)` line each time.
+  (atelier-manager-tools …)` line each time one does.
 
 The same tools are an ordinary tool registry inside atelier
 (`manager::tools::registry` in `src/manager/tools.rs`), independent of MCP.

@@ -119,7 +119,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[sandbox] network` | both | yours, then the project's (once trusted) | |
 | `[sandbox] root` | yours only | | it decides what of the host the guest can read |
 | `[local]` | yours only | | what to download and run is not a repository's to choose |
-| `[manager]` | yours only | | whether an agent may answer your sessions' tool approvals is not a repository's to choose |
+| `[manager]` | yours only | | whether an agent may answer your sessions' tool approvals, and what the Manager agent runs on, are not a repository's to choose |
 | `[[diagnostics]]` | the project's only | | checkers run the project's build (`cargo check` runs build scripts), and a list replaces detection: one list for every project would be wrong for most |
 
 The **backend** row in `/config` writes your user file.
@@ -730,21 +730,34 @@ repository's to decide.
 ## `[manager]`
 
 What an agent may decide in your place through the
-[Manager tools](manager-tools.md) (`atelier manager mcp`).
+[Manager tools](manager-tools.md) — the
+[Manager agent](manager.md#the-manager-agent), or another agent's
+`atelier manager mcp` — and what the Manager agent runs on.
 
 ```toml
 [manager]
-approvals = false   # keep tool approvals to yourself (default: true)
+approvals = false     # keep tool approvals to yourself (default: true)
+model = "gpt-5.5"     # the Manager agent's model (default: your main model)
+wake_max = 5          # turns it starts by itself between two orders (default: 20)
 ```
 
 | Field       | Type    | Meaning |
 |-------------|---------|---------|
 | `approvals` | boolean | `true` (default): the tools may answer a session's pending tool approval — once, always or deny. `false`: `session_approve` reports what is asked and leaves the decision to you, as `atelier manager mcp --no-approvals` does |
+| `model`     | string  | The model the Manager agent runs on, a [model address](#addressing-a-model), set as `/model` would set it in its session. Unset: your main model. For the Manager agent it wins over `ATELIER_MODEL` and `[models] main`; no other session uses it. The backend is your normal one |
+| `wake_max`  | integer | The most turns the Manager agent starts by itself in a row, when sessions it sent work to finish or ask something ([Following up by itself](manager.md#following-up-by-itself)). An order, or anything typed in its conversation, starts the count again. Default 20; `0`: it acts on orders only |
 
 The table is read from your user-global `atelier.toml` only. A project's
 `[manager]` is ignored, trusted or not: it can neither hand your approvals
 to an agent nor take them away. Questions (the `ask` tool) can always be
 answered through the tools. See [Approvals](manager-tools.md#approvals).
+
+The Manager agent reads the table when it starts, and `atelier manager mcp`
+when the server starts: close the Manager agent (**x** on its row in the
+dashboard) and give it an order to apply a change. Your
+[`[permissions]`](permissions.md) rules apply to the Manager agent's use of
+the tools by name: `ask = ["session_stop"]` has it ask you before it stops
+a session.
 
 ## `[[hooks]]`
 

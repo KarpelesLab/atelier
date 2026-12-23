@@ -66,7 +66,12 @@ project layout) — from a deliberately small terminal interface.
   control, or to take it over ([docs/sessions.md](docs/sessions.md#one-session-one-owner)).
 - **[Atelier Manager](docs/manager.md)** shows live sessions across projects.
   Run `atelier manager` to answer questions, review approvals, and open or
-  close background sessions from one dashboard.
+  close background sessions from one dashboard. Its **Manager agent** does
+  that on your orders: press `o` there, or run `atelier manager order "have
+  the API project fix its failing test, then report"`, and an agent of your
+  own directs the sessions — starts them, sends them work, answers what
+  they ask — and tells you how it went. It keeps going when the dashboard
+  is closed.
 - **A parallel reviewer, opt-in.** Turn on the "subconscious" (`/review on`)
   and a second, read-only model pass watches the exchange and edits,
   posting short 💭 notes into the dialog — it can comment but never act.
@@ -137,7 +142,7 @@ first conversation, the REPL/TUI fallback).
 | [As a library](docs/library.md) | atelier is a Rust library its own program consumes: depend on it, implement `Ui`, open a `Session` and run turns in your own process — `examples/embed.rs` |
 | [Embedding protocol](docs/protocol.md) | `atelier serve`: the session as JSON-RPC 2.0 over stdio, for editors and other front ends — start, steer and interrupt turns, answer approvals and questions, run commands; events, error codes, how ACP maps onto it; `--listen`: the same on a Unix socket or on loopback (lines or WebSocket, behind a token), a session per connection |
 | [Editors (ACP)](docs/acp.md) | `atelier acp`: atelier as an [Agent Client Protocol](https://agentclientprotocol.com) agent for Zed and other ACP editors — setup, tool calls and diffs, permission requests, modes, slash commands, files through the editor; what is and isn't supported |
-| [Atelier Manager](docs/manager.md) | Live dashboard, pending questions and approvals, follow-ups, background sessions and JSON snapshots |
+| [Atelier Manager](docs/manager.md) | Live dashboard, pending questions and approvals, follow-ups, background sessions and JSON snapshots; the Manager agent, which directs your sessions on your orders (`o`, `atelier manager order`) |
 | [Manager tools](docs/manager-tools.md) | `atelier manager mcp`: the dashboard's controls as MCP tools, for an agent that runs your sessions — list, start, send, wait, read, answer questions and tool approvals, close or stop; setup for Claude Code, Codex and atelier; `--no-approvals` |
 | [Sessions](docs/sessions.md) | Saved conversations, forks, checkpoint restore, one owner per project: the session in the background, `/stop`, `--foreground`, remote control, take over, `--attach`/`--take-over`/`--cancel`; automatic compaction |
 | [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log, [session budgets](docs/configuration.md#session-spending-limit) and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |

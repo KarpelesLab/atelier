@@ -1420,6 +1420,16 @@ transcript. Other control methods such as `turn/start`, `command/run`
 and `settings/set` return `-32601`. The optional `conversation_id` in
 `owner/status` and `session/status` identifies the saved conversation.
 
+`owner/status` also lists what the session is waiting on, so that a client
+can show a pending request without attaching: `requests` is an array, oldest
+first, of `{"id", "kind", "params"}`, with `kind` `"question"` or
+`"approval"` and `params` those of the `question/request` or
+`approval/request` call a remote would receive. Each string in it is cut at
+2000 characters, a tool call's `arguments` that are longer than that as JSON
+are the start of that JSON in one string, and `"clipped": true` says that
+something was cut. The array is empty when nothing waits. To answer, attach
+and reply to the request by its `id`.
+
 ```json
 {"protocol":1,"atelier":{"version":"0.1.2"},
  "session":{"cwd":"/home/me/project","model":"qwen3-coder","backend":"openai","mode":"auto-edit","tools":["…"]},
