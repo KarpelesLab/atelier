@@ -1,20 +1,66 @@
 //! MCP "Streamable HTTP" transport.
 //!
-//! Each JSON-RPC message is sent as one blocking HTTP POST (via [`rsurl`]) to
-//! the server's endpoint URL, with `Content-Type: application/json` and
-//! `Accept: application/json, text/event-stream`. The server may reply with:
+//! Written against the `2025-03-26` revision of the protocol, the one asked
+//! for in `initialize`, with the later revisions' additions to the transport
+//! where they cost a server of that revision nothing (see below).
 //!
-//! - `Content-Type: application/json` — a single JSON-RPC object.
-//! - `Content-Type: text/event-stream` — an SSE stream of `data: <json>`
-//!   lines; we read the (non-chunked, already-buffered) response body and
-//!   pick out the event whose `id` matches the request, ignoring any
-//!   notifications the server interleaves.
+//! # Sending
 //!
-//! The `initialize` response may carry an `Mcp-Session-Id` response header;
-//! if present, it is echoed back as a request header (`Mcp-Session-Id`) on
-//! every subsequent call, as the spec requires.
+//! Each JSON-RPC message is one HTTP POST (via [`rsurl`]) to the server's
+//! endpoint URL, with `Content-Type: application/json` and
+//! `Accept: application/json, text/event-stream`. A request is answered
+//! with either:
 //!
-//! ## Authorization
+//! - `Content-Type: application/json` — the response, or a batch (an array)
+//!   holding it;
+//! - `Content-Type: text/event-stream` — an SSE stream, read as it arrives
+//!   until the response does. What the server sends before it — a `ping`, a
+//!   notification, alone or in a batch — is dealt with on the way
+//!   ([`jsonrpc::reply_to`]), so a server that waits for the answer to its
+//!   `ping` before it answers ours is not kept waiting.
+//!
+//! atelier never sends a batch (see `jsonrpc.rs`).
+//!
+//! # The session
+//!
+//! The `initialize` response may carry an `Mcp-Session-Id`; it is then sent
+//! with every later request, along with the revision the server answered
+//! `initialize` with as `MCP-Protocol-Version` (which revisions from
+//! `2025-06-18` on require, and an earlier server ignores).
+//!
+//! A `404` to a request carrying the session id means the server ended the
+//! session. [`HttpConn`] then starts another — `initialize` without a
+//! session id, with the parameters of the first, and
+//! `notifications/initialized` — and sends the request again, once. The
+//! tools stay the ones listed when the server was first connected.
+//!
+//! Dropping the connection (the last tool of the server is gone: the
+//! session ended, or `/mcp remove`) ends the session with an HTTP `DELETE`
+//! where the server gave an id, waiting [`GOODBYE_TIMEOUT`] at most for it.
+//!
+//! # Listening
+//!
+//! Once the handshake is done a thread opens the server's stream of its own
+//! messages with a `GET` (`Link::listen`) and handles what arrives on it
+//! like the above. A server that answers `405` — or anything else that is
+//! not a stream nor a passing failure — offers none, and is used without.
+//! When the stream ends it is reopened: after the time the server's last
+//! `retry:` named, one second if it named none, and longer each time in a
+//! row that a stream could not be opened or brought nothing, up to a
+//! minute. The thread ends with the connection; no request waits on it.
+//!
+//! # Resuming
+//!
+//! The `id:` of the last SSE event of each stream is remembered, and sent
+//! as `Last-Event-ID` when that stream is reopened: the `GET` stream above,
+//! and the stream answering a POST when it ends before the response has
+//! arrived. That one is taken up with a `GET` carrying the id, as the
+//! protocol says, again and again (a server may close the connection on
+//! purpose to be polled) until the response arrives or the request's time
+//! is up. A response stream that ends having given no event id cannot be
+//! resumed, and fails the request.
+//!
+//! # Authorization
 //!
 //! A connection given a token store ([`HttpServer::tokens`]) sends the
 //! server's stored OAuth access token as `Authorization: Bearer`, refreshed
@@ -24,43 +70,71 @@
 //! browser. A server whose configured `headers` already carry an
 //! `Authorization` is left to them.
 //!
-//! ## What this v1 does *not* cover
+//! # Timeouts
 //!
-//! - Server-initiated requests/notifications delivered on a long-lived GET
-//!   SSE stream (the "server can push" half of Streamable HTTP). We only
-//!   read the SSE events embedded in the direct response to our own POST.
-//! - Resumable streams (`Last-Event-ID` replay).
-//! - Batched JSON-RPC requests (an array of messages in one POST).
-//! - Cancelling an in-flight request (`notifications/cancelled` is not sent
-//!   automatically).
-//!
-//! These match "the common path" called out for a first version: a client
-//! that sends requests and reads back either a plain JSON or a single-shot
-//! SSE response, which is what most current MCP servers implement.
-//!
-//! ## Timeouts
-//!
-//! Every POST is given the connection's current timeout (the server's
+//! Every request is given the connection's current timeout (the server's
 //! startup timeout during the handshake, its tool timeout afterwards) from
-//! start to end. The exchange runs on a thread of its own and the caller
-//! waits on a channel for that long ([`send_within`]): the bound then holds
-//! whatever the HTTP client is blocked in — connecting, a response that
-//! never starts, one that trickles. The same limits are also set on the
-//! request, so an exchange that was given up on ends by itself rather than
-//! lingering. Nothing needs resetting afterwards: each message is its own
-//! HTTP exchange, so the next call starts clean.
+//! start to end, resumptions included. The exchange runs on a thread of its
+//! own and the caller waits on a channel for that long (`HttpConn::within`):
+//! the bound then holds whatever the HTTP client is blocked in — connecting,
+//! a response that never starts, one that trickles. A request given up on
+//! has its connection shut and, unless it was `initialize`, is followed by
+//! `notifications/cancelled`. Nothing needs resetting afterwards: each
+//! message is its own HTTP exchange, so the next call starts clean.
+//!
+//! # What is not covered
+//!
+//! - Acting on notifications: they are read and dropped (see `jsonrpc.rs`),
+//!   so a `list_changed` does not refresh a server's tools.
+//! - Serving the server's requests other than `ping`: sampling, elicitation
+//!   and roots are refused, and their capabilities not declared.
+//! - Connection reuse: every exchange opens its own connection (HTTP/1.1),
+//!   so that a response can be read as it streams.
 
+use std::io::{BufRead, BufReader, Read};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::jsonrpc::JsonRpc;
+use super::jsonrpc::{self, JsonRpc};
 use super::oauth::{self, LoginRequired, TokenStore};
 use super::{Connection, ServerOptions};
+
+/// The protocol revision asked for in `initialize`: the one that introduced
+/// Streamable HTTP. A server speaking only the older `2024-11-05` still
+/// accepts this value and negotiates down itself per the spec.
+const PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// The longest dropping a connection waits for the server to take the
+/// `DELETE` that ends its session.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a message that is not a request of ours may take to send: the
+/// answer to a server's `ping`, a cancellation.
+const ASIDE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Silence on the `GET` stream after which it is taken for dead and
+/// reopened. A stream may well have nothing to say for longer; a connection
+/// that died without a word would otherwise never be noticed.
+const LISTEN_IDLE: Duration = Duration::from_secs(300);
+
+/// The wait before reopening the `GET` stream when the server named none.
+const DEFAULT_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait between two attempts at a stream that keeps failing.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Failed attempts in a row after which a server that never opened a `GET`
+/// stream is taken to have none. One that did is retried without end: the
+/// network coming back should bring the stream back.
+const LISTEN_ATTEMPTS: u32 = 5;
+
+/// The most bytes of one SSE line or one JSON body that are read.
+const MAX_MESSAGE_BYTES: u64 = 64 << 20;
 
 /// Configuration for one Streamable-HTTP MCP server.
 pub struct HttpServer {
@@ -93,7 +167,9 @@ impl HttpServer {
 /// Performs the `initialize` / `notifications/initialized` handshake against
 /// `server.url`, then calls `tools/list` and wraps each advertised tool as a
 /// [`Tool`]. The connection (and any session id the server assigned) is
-/// shared across every returned tool; calls are serialized through it.
+/// shared across every returned tool; calls are serialized through it. It
+/// lasts as long as any of them does, and with it the thread listening for
+/// the server's own messages (see the module docs).
 pub fn connect_http(server: &HttpServer) -> Result<Connection> {
     let options = &server.options;
     let auth = server.tokens.clone();
@@ -104,10 +180,7 @@ pub fn connect_http(server: &HttpServer) -> Result<Connection> {
         auth.filter(|_| !server.has_own_authorization()),
     );
 
-    // "2025-03-26" is the protocol revision that introduced Streamable HTTP;
-    // servers speaking the older "2024-11-05" revision still accept this
-    // value in `initialize` and negotiate down themselves per the spec.
-    let found = super::discover(&mut conn, &server.name, "2025-03-26")?;
+    let found = super::discover(&mut conn, &server.name, PROTOCOL_VERSION)?;
     conn.timeout = options.tool_timeout;
     Ok(super::assemble(
         Arc::new(Mutex::new(conn)),
@@ -117,18 +190,18 @@ pub fn connect_http(server: &HttpServer) -> Result<Connection> {
     ))
 }
 
-/// A JSON-RPC connection to an MCP server over Streamable HTTP: every message
-/// is one POST to `url`, carrying `headers` plus (once known) the session id
-/// the server assigned during `initialize`.
+/// A JSON-RPC connection to an MCP server over Streamable HTTP (see the
+/// module docs): the caller's side of it, used by one request at a time.
 pub(crate) struct HttpConn {
-    url: String,
-    headers: Vec<(String, String)>,
-    session_id: Option<String>,
+    link: Arc<Link>,
     next_id: u64,
-    /// How long one POST may take, start to end.
+    /// How long one request may take, start to end.
     timeout: Duration,
-    /// Where this server's OAuth token is looked up before each request.
-    auth: Option<TokenStore>,
+    /// The parameters of the `initialize` that opened the session, to open
+    /// another with when the server ends this one.
+    hello: Option<Value>,
+    /// Ends the thread reading the server's `GET` stream.
+    listener: Option<Arc<Stop>>,
 }
 
 impl HttpConn {
@@ -139,104 +212,61 @@ impl HttpConn {
         auth: Option<TokenStore>,
     ) -> Self {
         Self {
-            url,
-            headers,
-            session_id: None,
+            link: Arc::new(Link {
+                url,
+                headers,
+                auth,
+                session: Mutex::default(),
+            }),
             next_id: 0,
             timeout,
-            auth,
+            hello: None,
+            listener: None,
         }
     }
 
-    /// POST `msg`, capture a session id if the server sets one, and return
-    /// the raw response body/content-type for the caller to interpret.
-    fn post(&mut self, msg: &Value) -> Result<PostResponse> {
-        let body = serde_json::to_vec(msg).context("encoding JSON-RPC message")?;
-
-        let token = match &self.auth {
-            Some(store) => oauth::bearer(store, &self.url)?,
-            None => None,
-        };
-        let mut resp = self.send(&body, token.as_deref())?;
-        if resp.status == 401
-            && let Some(store) = &self.auth
-        {
-            // A token the server no longer takes although it has not
-            // expired by our reckoning: one refresh, one more try.
-            if token.is_some()
-                && let Some(fresh) = oauth::refresh(store, &self.url)?
-            {
-                resp = self.send(&body, Some(&fresh))?;
+    /// POST `msg` on a thread of its own and wait for the outcome — for a
+    /// request, the response whose id is `want` — giving up once the
+    /// connection's timeout has passed (see the module docs).
+    fn within(&self, msg: Value, want: Option<Value>) -> Result<Option<Value>> {
+        // What to tell the server if the request is given up on; the one
+        // request that must not be cancelled is `initialize`.
+        let cancel = want.as_ref().filter(|_| msg["method"] != "initialize");
+        let cancel = cancel.map(|id| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": id, "reason": "timed out" },
+            })
+        });
+        let stop = Arc::new(Stop::default());
+        let (tx, rx) = channel();
+        let (link, theirs, patience) = (self.link.clone(), stop.clone(), self.timeout);
+        thread::spawn(move || {
+            // Nobody is listening any more if the caller gave up.
+            let _ = tx.send(link.post(&msg, want.as_ref(), patience, &theirs));
+        });
+        match rx.recv_timeout(self.timeout) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                stop.stop();
+                if let Some(cancel) = cancel {
+                    // Not waited for: the server may be past hearing it.
+                    let link = self.link.clone();
+                    thread::spawn(move || {
+                        link.post(&cancel, None, ASIDE_TIMEOUT, &Stop::default())
+                    });
+                }
+                bail!(
+                    "no answer from the MCP HTTP server within {}s",
+                    self.timeout.as_secs_f32()
+                )
             }
-            if resp.status == 401 {
-                return Err(anyhow!(LoginRequired));
-            }
         }
-        if !(200..300).contains(&resp.status) {
-            bail!(
-                "MCP HTTP server returned HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            );
-        }
-
-        if let Some(session_id) = resp.header("mcp-session-id") {
-            self.session_id = Some(session_id.to_string());
-        }
-
-        let content_type = resp.header("content-type").unwrap_or("").to_string();
-        Ok(PostResponse {
-            content_type,
-            body: resp.body,
-        })
     }
 
-    /// One POST of `body`, with the configured headers, the session id once
-    /// known, and `bearer` as the access token if there is one.
-    fn send(&self, body: &[u8], bearer: Option<&str>) -> Result<rsurl::Response> {
-        let mut req = rsurl::Request::new("POST", &self.url)
-            .context("building HTTP request")?
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .max_time(self.timeout)
-            .read_timeout(Some(self.timeout))
-            .body(body);
-        for (name, value) in &self.headers {
-            req = req.header(name, value);
-        }
-        if let Some(token) = bearer {
-            req = req.header("authorization", &format!("Bearer {token}"));
-        }
-        if let Some(session_id) = &self.session_id {
-            req = req.header("mcp-session-id", session_id);
-        }
-        send_within(req, self.timeout)
-    }
-}
-
-/// Send `req`, giving up once `timeout` has passed (see the module docs).
-fn send_within(req: rsurl::Request, timeout: Duration) -> Result<rsurl::Response> {
-    let (tx, rx) = channel();
-    thread::spawn(move || {
-        // Nobody is listening any more if the caller gave up.
-        let _ = tx.send(req.send());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(resp) => resp.context("sending request to MCP HTTP server"),
-        Err(_) => bail!(
-            "no answer from the MCP HTTP server within {}s",
-            timeout.as_secs_f32()
-        ),
-    }
-}
-
-struct PostResponse {
-    content_type: String,
-    body: Vec<u8>,
-}
-
-impl JsonRpc for HttpConn {
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    /// One request and its answer, in the session as it stands.
+    fn call(&mut self, method: &str, params: &Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -246,13 +276,10 @@ impl JsonRpc for HttpConn {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .post(&msg)
-            .with_context(|| format!("sending `{method}` to MCP HTTP server"))?;
-
-        let want_id = json!(id);
-        let v = parse_response(&resp.content_type, &resp.body, &want_id)
-            .with_context(|| format!("reading response to `{method}` from MCP HTTP server"))?;
+        let v = self
+            .within(msg, Some(json!(id)))
+            .with_context(|| format!("sending `{method}` to MCP HTTP server"))?
+            .unwrap_or(Value::Null);
 
         if let Some(err) = v.get("error") {
             let msg = err
@@ -264,6 +291,63 @@ impl JsonRpc for HttpConn {
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    /// `initialize`, in a session of its own: whatever session there was is
+    /// forgotten first, and the revision the server answers with is kept
+    /// for the requests that follow.
+    fn open_session(&mut self, params: Value) -> Result<Value> {
+        self.forget_session();
+        let result = self.call("initialize", &params)?;
+        let version = result.get("protocolVersion").and_then(Value::as_str);
+        self.link.session().version = version.map(str::to_string);
+        self.hello = Some(params);
+        Ok(result)
+    }
+
+    /// Stop listening to the session and send nothing more in its name.
+    fn forget_session(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
+        }
+        *self.link.session() = Session::default();
+    }
+
+    /// Open the server's stream of its own messages on a thread, in place
+    /// of the one reading it so far.
+    fn listen(&mut self) {
+        let stop = Arc::new(Stop::default());
+        if let Some(old) = self.listener.replace(stop.clone()) {
+            old.stop();
+        }
+        let link = self.link.clone();
+        thread::spawn(move || link.listen(&stop));
+    }
+}
+
+impl JsonRpc for HttpConn {
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        if method == "initialize" {
+            return self.open_session(params);
+        }
+        match self.call(method, &params) {
+            Err(e) if e.downcast_ref::<SessionGone>().is_some() => {
+                // The server ended the session: start another and ask
+                // again, once.
+                let Some(hello) = self.hello.clone() else {
+                    return Err(e);
+                };
+                let reopen = |conn: &mut Self| -> Result<()> {
+                    conn.open_session(hello)?;
+                    conn.notify("notifications/initialized", json!({}))
+                };
+                reopen(self).with_context(|| {
+                    format!("starting a new session after the MCP HTTP server ended the one `{method}` was sent in")
+                })?;
+                self.call(method, &params)
+            }
+            outcome => outcome,
+        }
+    }
+
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         let msg = json!({
             "jsonrpc": "2.0",
@@ -271,428 +355,1184 @@ impl JsonRpc for HttpConn {
             "params": params,
         });
         // Notifications get no matching response; a compliant server answers
-        // with an empty `202 Accepted` body, which we simply discard. A
-        // non-compliant server that echoes something back is fine too — we
-        // don't try to parse it.
-        self.post(&msg)
+        // with an empty `202 Accepted` body. A non-compliant server that
+        // echoes something back is fine too — it is not read.
+        self.within(msg, None)
             .with_context(|| format!("sending `{method}` notification to MCP HTTP server"))?;
+        if method == "notifications/initialized" {
+            // The handshake is done: the server may now speak first.
+            self.listen();
+        }
         Ok(())
     }
 }
 
-/// Parse a Streamable-HTTP response body into the JSON-RPC message matching
-/// `want_id`, handling both a plain `application/json` object and a
-/// `text/event-stream` body carrying one or more `data: <json>` events.
-fn parse_response(content_type: &str, body: &[u8], want_id: &Value) -> Result<Value> {
-    let content_type = content_type.split(';').next().unwrap_or("").trim();
-    if content_type.eq_ignore_ascii_case("text/event-stream") {
-        let text = String::from_utf8_lossy(body);
-        extract_sse_response(&text, want_id)
-    } else {
-        // Treat anything else as a single JSON object — most servers that
-        // don't stream just answer `application/json`, but we don't want to
-        // hard-fail on a missing/odd content-type if the body still parses.
-        serde_json::from_slice(body).context("parsing JSON-RPC response body")
+impl Drop for HttpConn {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
+        }
+        if self.link.session().id.is_none() {
+            return;
+        }
+        // The server gave the session a name: tell it the session is over.
+        // It may refuse (`405`), or be gone; neither matters here.
+        let stop = Arc::new(Stop::default());
+        let (tx, rx) = channel();
+        let (link, theirs) = (self.link.clone(), stop.clone());
+        thread::spawn(move || {
+            let delete = Outgoing {
+                method: "DELETE",
+                body: None,
+                last_event_id: None,
+                patience: GOODBYE_TIMEOUT,
+            };
+            let _ = link.open(&delete, &theirs);
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(GOODBYE_TIMEOUT).is_err() {
+            stop.stop();
+        }
     }
 }
 
-/// Scan an SSE-formatted body for `data: <json>` lines and return the first
-/// JSON-RPC message whose `id` equals `want_id`. Lines that aren't `data:`
-/// events, and `data:` payloads that aren't valid JSON or are notifications
-/// (no `id`) or responses to a different request, are skipped.
-fn extract_sse_response(body: &str, want_id: &Value) -> Result<Value> {
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
+/// What the server knows the connection by, once `initialize` is answered.
+#[derive(Default, Clone)]
+struct Session {
+    /// The `Mcp-Session-Id` it assigned, if it assigned one.
+    id: Option<String>,
+    /// The protocol revision it answered with.
+    version: Option<String>,
+}
+
+/// The server said `404` to a request carrying the session id: the session
+/// is gone, by the server's doing.
+#[derive(Debug)]
+struct SessionGone;
+
+impl std::fmt::Display for SessionGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the MCP HTTP server no longer knows this session (HTTP 404)")
+    }
+}
+
+impl std::error::Error for SessionGone {}
+
+/// How a thread is told that what it is doing is no longer wanted — a
+/// request that timed out, the stream of a connection that was dropped:
+/// the socket it reads is shut, and the wait it is in ends.
+#[derive(Default)]
+struct Stop {
+    stopped: Mutex<bool>,
+    wake: Condvar,
+    cancel: rsurl::CancelToken,
+}
+
+impl Stop {
+    fn stop(&self) {
+        *self.flag() = true;
+        self.wake.notify_all();
+        self.cancel.cancel();
+    }
+
+    fn flag(&self) -> MutexGuard<'_, bool> {
+        self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for `time`; `false` if stopped before or meanwhile.
+    fn pause(&self, time: Duration) -> bool {
+        let wait = self.wake.wait_timeout_while(self.flag(), time, |s| !*s);
+        !*wait.unwrap_or_else(|e| e.into_inner()).0
+    }
+}
+
+/// One HTTP exchange to make.
+struct Outgoing<'a> {
+    /// `POST`, `GET` or `DELETE`.
+    method: &'a str,
+    /// The JSON-RPC message of a `POST`.
+    body: Option<&'a [u8]>,
+    /// Where to take a stream up again.
+    last_event_id: Option<&'a str>,
+    /// How long connecting, and any silence afterwards, may last.
+    patience: Duration,
+}
+
+/// Where a stream stands, for reopening it.
+#[derive(Default)]
+struct Cursor {
+    /// The id of the last event that had one.
+    id: Option<String>,
+    /// The server's last `retry:`.
+    retry: Option<Duration>,
+    /// How many events arrived, on all the stream's connections.
+    events: u64,
+}
+
+/// The wait before reopening a stream: what the server asked for with
+/// `retry:`, else `default`, and at least a time that doubles with each of
+/// the `idle` attempts in a row that brought nothing.
+fn delay(retry: Option<Duration>, default: Duration, idle: u32) -> Duration {
+    let backoff = match idle {
+        0 => Duration::ZERO,
+        n => DEFAULT_RETRY
+            .saturating_mul(1 << (n - 1).min(16))
+            .min(MAX_BACKOFF),
+    };
+    retry.unwrap_or(default).max(backoff)
+}
+
+/// What a connection's threads share: where the server is, how to be let
+/// in, and the session. Every method is one or more whole HTTP exchanges,
+/// and none of them waits on another thread.
+struct Link {
+    url: String,
+    headers: Vec<(String, String)>,
+    /// Where this server's OAuth token is looked up before each request.
+    auth: Option<TokenStore>,
+    session: Mutex<Session>,
+}
+
+impl Link {
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make the exchange `out` up to the response's head, with the access
+    /// token if there is one — refreshed once, and the exchange made again,
+    /// if the server refuses it.
+    fn open(&self, out: &Outgoing<'_>, stop: &Stop) -> Result<rsurl::BodyReader> {
+        let token = match &self.auth {
+            Some(store) => oauth::bearer(store, &self.url)?,
+            None => None,
         };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
+        let mut resp = self.send(out, token.as_deref(), stop)?;
+        if resp.status() == 401
+            && let Some(store) = &self.auth
+        {
+            // A token the server no longer takes although it has not
+            // expired by our reckoning: one refresh, one more try.
+            if token.is_some()
+                && let Some(fresh) = oauth::refresh(store, &self.url)?
+            {
+                resp = self.send(out, Some(&fresh), stop)?;
+            }
+            if resp.status() == 401 {
+                return Err(anyhow!(LoginRequired));
+            }
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
+        Ok(resp)
+    }
+
+    /// One exchange: the configured headers, the session's once there is
+    /// one, and `bearer` as the access token if there is one. The response
+    /// is read by the caller, as it arrives.
+    fn send(
+        &self,
+        out: &Outgoing<'_>,
+        bearer: Option<&str>,
+        stop: &Stop,
+    ) -> Result<rsurl::BodyReader> {
+        let mut req = rsurl::Request::new(out.method, &self.url)
+            .context("building HTTP request")?
+            .connect_timeout(out.patience)
+            .read_timeout(Some(out.patience))
+            .cancel_token(stop.cancel.clone())
+            // The body is read as it comes off the wire, undecoded.
+            .header("accept-encoding", "identity")
+            .header("connection", "close");
+        req = match out.body {
+            Some(body) => req
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(body),
+            None => req.header("accept", "text/event-stream"),
         };
-        if v.get("id") == Some(want_id) {
-            return Ok(v);
+        for (name, value) in &self.headers {
+            req = req.header(name, value);
+        }
+        if let Some(token) = bearer {
+            req = req.header("authorization", &format!("Bearer {token}"));
+        }
+        let session = self.session().clone();
+        if let Some(id) = &session.id {
+            req = req.header("mcp-session-id", id);
+        }
+        if let Some(version) = &session.version {
+            req = req.header("mcp-protocol-version", version);
+        }
+        if let Some(id) = out.last_event_id {
+            req = req.header("last-event-id", id);
+        }
+        req.send_reader()
+            .context("sending request to MCP HTTP server")
+    }
+
+    /// POST `msg`. For a request — `want` is its id — the response to it is
+    /// returned, wherever the server put it: the body, a stream, or a
+    /// stream taken up again after it broke.
+    fn post(
+        &self,
+        msg: &Value,
+        want: Option<&Value>,
+        patience: Duration,
+        stop: &Stop,
+    ) -> Result<Option<Value>> {
+        let body = serde_json::to_vec(msg).context("encoding JSON-RPC message")?;
+        let in_session = self.session().id.is_some();
+        let post = Outgoing {
+            method: "POST",
+            body: Some(&body),
+            last_event_id: None,
+            patience,
+        };
+        let mut resp = self.open(&post, stop)?;
+        let status = resp.status();
+        if status == 404 && in_session {
+            return Err(anyhow!(SessionGone));
+        }
+        if !(200..300).contains(&status) {
+            let said = read_all(&mut resp).unwrap_or_default();
+            bail!(
+                "MCP HTTP server returned HTTP {status}: {}",
+                String::from_utf8_lossy(&said)
+            );
+        }
+        if msg["method"] == "initialize"
+            && let Some(id) = resp.header("mcp-session-id")
+        {
+            self.session().id = Some(id.to_string());
+        }
+        let Some(want) = want else {
+            return Ok(None);
+        };
+
+        if is_event_stream(&resp) {
+            let mut cursor = Cursor::default();
+            return match self.read_stream(resp, Some(want), &mut cursor, stop) {
+                Some(answer) => Ok(Some(answer)),
+                None => self.resume(want, cursor, patience, stop).map(Some),
+            };
+        }
+        // Anything else is taken for JSON — most servers that don't stream
+        // just answer `application/json`, but a missing or odd content type
+        // is no reason to fail if the body still parses.
+        let said = read_all(&mut resp).context("reading the response body")?;
+        let payload: Value =
+            serde_json::from_slice(&said).context("parsing JSON-RPC response body")?;
+        match payload {
+            Value::Array(_) => match self.incoming(&payload, Some(want), stop) {
+                Some(answer) => Ok(Some(answer)),
+                None => bail!("no JSON-RPC response with id {want} in the server's batch"),
+            },
+            single => Ok(Some(single)),
         }
     }
-    bail!("no JSON-RPC response with id {want_id} found in SSE stream")
+
+    /// Read the SSE stream `body` until the response whose id is `want`
+    /// arrives, which is returned, or until the stream ends — by its end, by
+    /// an error, or by `stop` — which is `None`. Everything else that
+    /// arrives is dealt with ([`Self::incoming`]), and `cursor` kept up to
+    /// date for whoever reopens the stream.
+    fn read_stream(
+        &self,
+        body: impl Read,
+        want: Option<&Value>,
+        cursor: &mut Cursor,
+        stop: &Stop,
+    ) -> Option<Value> {
+        let mut lines = BufReader::new(body);
+        let mut parser = SseParser::default();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = lines
+                .by_ref()
+                .take(MAX_MESSAGE_BYTES)
+                .read_until(b'\n', &mut line);
+            // An unfinished line is the end too: of the stream, or of what
+            // we are prepared to read of it.
+            if read.is_err() || line.last() != Some(&b'\n') {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let Some(event) = parser.line(text.trim_end_matches(['\n', '\r'])) else {
+                continue;
+            };
+            cursor.events += 1;
+            if let Some(id) = event.id {
+                // An empty id resets it, as in a browser.
+                cursor.id = Some(id).filter(|id| !id.is_empty());
+            }
+            if event.retry.is_some() {
+                cursor.retry = event.retry;
+            }
+            // No data: an event sent for its id or its `retry:` alone.
+            let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if let Some(answer) = self.incoming(&payload, want, stop) {
+                return Some(answer);
+            }
+        }
+    }
+
+    /// Deal with what one SSE event or one JSON body carried: a message, or
+    /// a batch of them. The response whose id is `want` is returned. What
+    /// the server sent on its own initiative is answered where an answer is
+    /// due (see `jsonrpc.rs`); responses nobody waits for are dropped.
+    fn incoming(&self, payload: &Value, want: Option<&Value>, stop: &Stop) -> Option<Value> {
+        let mut answer = None;
+        for msg in jsonrpc::messages(payload) {
+            if jsonrpc::is_from_server(msg) {
+                if let Some(reply) = jsonrpc::reply_to(msg) {
+                    // Sent before reading on: the server may be waiting.
+                    let _ = self.post(&reply, None, ASIDE_TIMEOUT, stop);
+                }
+            } else if answer.is_none() && want.is_some() && msg.get("id") == want {
+                answer = Some(msg.clone());
+            }
+        }
+        answer
+    }
+
+    /// Take up the stream that was answering a POST and ended before the
+    /// response whose id is `want`: `GET` with the last event id, as often
+    /// as it takes (see the module docs). Ends with the response, with a
+    /// server that will not resume the stream, or with `stop`.
+    fn resume(
+        &self,
+        want: &Value,
+        mut cursor: Cursor,
+        patience: Duration,
+        stop: &Stop,
+    ) -> Result<Value> {
+        let ended = format!("the response stream ended before the response with id {want}");
+        // Attempts in a row that brought no event.
+        let mut idle = 0;
+        loop {
+            let Some(last) = cursor.id.clone() else {
+                bail!("{ended}, and without an event id to resume it from");
+            };
+            if !stop.pause(delay(cursor.retry, Duration::ZERO, idle)) {
+                bail!("{ended}, and resuming it was given up on");
+            }
+            let before = cursor.events;
+            let get = Outgoing {
+                method: "GET",
+                body: None,
+                last_event_id: Some(&last),
+                patience,
+            };
+            match self.open(&get, stop) {
+                Ok(resp) if is_event_stream(&resp) => {
+                    if let Some(answer) = self.read_stream(resp, Some(want), &mut cursor, stop) {
+                        return Ok(answer);
+                    }
+                }
+                Ok(resp) if !is_passing(resp.status()) => bail!(
+                    "{ended}, and the server would not resume it (HTTP {})",
+                    resp.status()
+                ),
+                Err(e) if e.downcast_ref::<LoginRequired>().is_some() => return Err(e),
+                // Not reached, or busy: try again while there is time.
+                Ok(_) | Err(_) => {}
+            }
+            idle = if cursor.events > before { 0 } else { idle + 1 };
+        }
+    }
+
+    /// Read the server's stream of its own messages until `stop`, reopening
+    /// it when it ends (see the module docs). Returns at once for a server
+    /// that offers none.
+    fn listen(&self, stop: &Stop) {
+        let mut cursor = Cursor::default();
+        let mut opened = false;
+        let mut idle = 0;
+        loop {
+            let before = cursor.events;
+            let last = cursor.id.clone();
+            let get = Outgoing {
+                method: "GET",
+                body: None,
+                last_event_id: last.as_deref(),
+                patience: LISTEN_IDLE,
+            };
+            match self.open(&get, stop) {
+                Ok(resp) if is_event_stream(&resp) => {
+                    opened = true;
+                    self.read_stream(resp, None, &mut cursor, stop);
+                }
+                // `405`: the server offers no stream. So does any other
+                // answer that is not one, unless it is a passing failure.
+                Ok(resp) if !is_passing(resp.status()) => return,
+                Err(e) if e.downcast_ref::<LoginRequired>().is_some() => return,
+                Ok(_) | Err(_) => {}
+            }
+            idle = if cursor.events > before { 0 } else { idle + 1 };
+            if !opened && idle >= LISTEN_ATTEMPTS {
+                return;
+            }
+            if !stop.pause(delay(cursor.retry, DEFAULT_RETRY, idle)) {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the server answered with an SSE stream.
+fn is_event_stream(resp: &rsurl::BodyReader) -> bool {
+    let content_type = resp.header("content-type").unwrap_or("");
+    let content_type = content_type.split(';').next().unwrap_or("").trim();
+    (200..300).contains(&resp.status()) && content_type.eq_ignore_ascii_case("text/event-stream")
+}
+
+/// Whether `status` is a failure that may be gone at the next attempt.
+fn is_passing(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+/// The whole of a body, up to [`MAX_MESSAGE_BYTES`].
+fn read_all(body: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    body.take(MAX_MESSAGE_BYTES).read_to_end(&mut all)?;
+    Ok(all)
+}
+
+/// One event of an SSE stream.
+#[derive(Default, Debug, PartialEq)]
+struct SseEvent {
+    /// Its `id:`, if it had one (empty for `id:` alone).
+    id: Option<String>,
+    /// Its `retry:`, if it had one.
+    retry: Option<Duration>,
+    /// Its `data:` lines, joined by newlines; empty if it had none.
+    data: String,
+}
+
+/// Puts the lines of an SSE stream together into events, as the HTML
+/// standard's "event stream interpretation" does. The `event:` field is
+/// not kept: MCP names every event `message`, when it names them at all.
+#[derive(Default)]
+struct SseParser {
+    event: SseEvent,
+    /// A field of `event` was set, or a `data:` line seen.
+    pending: bool,
+    has_data: bool,
+}
+
+impl SseParser {
+    /// Take one line, without its line ending. The blank line that ends an
+    /// event returns it.
+    fn line(&mut self, line: &str) -> Option<SseEvent> {
+        if line.is_empty() {
+            self.has_data = false;
+            return std::mem::take(&mut self.pending).then(|| std::mem::take(&mut self.event));
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                if std::mem::replace(&mut self.has_data, true) {
+                    self.event.data.push('\n');
+                }
+                self.event.data.push_str(value);
+            }
+            "id" if !value.contains('\0') => self.event.id = Some(value.to_string()),
+            "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.event.retry = value.parse().ok().map(Duration::from_millis);
+            }
+            // A comment (the field is empty), `event:`, or nothing we know.
+            _ => return None,
+        }
+        self.pending = true;
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::testutil::{FakeHttp, HttpReply, HttpRequest, Sse, mcp_reply, tools_only};
+    use crate::tools::Tool;
+    use std::net::TcpStream;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::time::Instant;
 
-    #[test]
-    fn extracts_matching_event_from_sse_stream() {
-        let body = "event: message\n\
-                     data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\
-                     \n\
-                     event: message\n\
-                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\
-                     \n";
-        let want_id = json!(2);
-        let v = extract_sse_response(body, &want_id).expect("should find the matching response");
-        assert_eq!(v["result"]["ok"], true);
+    /// The events of an SSE stream given as text.
+    fn events(text: &str) -> Vec<SseEvent> {
+        let mut parser = SseParser::default();
+        text.split('\n')
+            .filter_map(|line| parser.line(line.trim_end_matches('\r')))
+            .collect()
     }
 
     #[test]
-    fn ignores_events_for_other_ids() {
-        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\
-                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n";
-        let v = extract_sse_response(body, &json!(2)).expect("id 2 should be found");
-        assert_eq!(v["result"]["ok"], true);
-    }
-
-    #[test]
-    fn missing_response_is_an_error() {
-        let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
-        let err = extract_sse_response(body, &json!(0)).expect_err("no matching id present");
-        assert!(err.to_string().contains("no JSON-RPC response"));
-    }
-
-    #[test]
-    fn parse_response_handles_plain_json() {
-        let body = br#"{"jsonrpc":"2.0","id":0,"result":{"tools":[]}}"#;
-        let v = parse_response("application/json", body, &json!(0))
-            .expect("plain JSON body should parse");
-        assert_eq!(v["result"]["tools"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn parse_response_handles_json_with_charset() {
-        let body = br#"{"jsonrpc":"2.0","id":5,"result":{}}"#;
-        let v = parse_response("application/json; charset=utf-8", body, &json!(5))
-            .expect("content-type params should be ignored");
-        assert_eq!(v["id"], 5);
-    }
-
-    #[test]
-    fn parse_response_handles_sse() {
-        let body = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"x\":1}}\n\n";
-        let v = parse_response("text/event-stream", body, &json!(7))
-            .expect("SSE body should be scanned for the matching event");
-        assert_eq!(v["result"]["x"], 1);
-    }
-
-    /// Read one buffered HTTP/1.1 request off `stream`: the header block plus
-    /// exactly `Content-Length` body bytes. Returns the lower-cased header map
-    /// and the parsed JSON body (or `Value::Null` for an empty body, as with
-    /// the `202` we send back for notifications).
-    fn read_http_request(
-        stream: &mut std::net::TcpStream,
-    ) -> (std::collections::HashMap<String, String>, Value) {
-        use std::io::{BufRead, BufReader, Read};
-
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        let mut request_line = String::new();
-        reader
-            .read_line(&mut request_line)
-            .expect("read request line");
-
-        let mut headers = std::collections::HashMap::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read header line");
-            let line = line.trim_end();
-            if line.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-
-        let content_length: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; content_length];
-        reader.read_exact(&mut body).expect("read request body");
-        let v = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body).expect("request body should be JSON")
-        };
-        (headers, v)
-    }
-
-    /// Write a minimal HTTP/1.1 response with the given status, body, and any
-    /// extra headers (e.g. `Mcp-Session-Id`).
-    fn write_http_response(
-        stream: &mut std::net::TcpStream,
-        status: u16,
-        extra_headers: &[(&str, &str)],
-        body: &str,
-    ) {
-        use std::io::Write;
-
-        let mut resp = format!(
-            "HTTP/1.1 {status} OK\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n",
-            body.len()
+    fn sse_lines_are_put_together_into_events() {
+        let got = events(
+            ": a comment\n\
+             event: message\n\
+             id: 7\n\
+             data: {\"a\":\n\
+             data:  1}\n\
+             \n\
+             data:no space\r\n\
+             \r\n\
+             \n\
+             unknown: field\n\
+             \n",
         );
-        for (k, v) in extra_headers {
-            resp.push_str(&format!("{k}: {v}\r\n"));
-        }
-        resp.push_str("\r\n");
-        resp.push_str(body);
-        stream.write_all(resp.as_bytes()).expect("write response");
-        stream.flush().expect("flush response");
+        let event = |id: Option<&str>, data: &str| SseEvent {
+            id: id.map(str::to_string),
+            retry: None,
+            data: data.to_string(),
+        };
+        // Two events: blank lines and unknown fields make none.
+        assert_eq!(
+            got,
+            [event(Some("7"), "{\"a\":\n 1}"), event(None, "no space")]
+        );
     }
 
-    /// End-to-end exercise of [`connect_http`] against a hand-rolled HTTP/1.1
-    /// server (no real MCP server needed): runs the full `initialize` →
+    #[test]
+    fn an_event_may_carry_only_an_id_or_a_retry() {
+        // What a server sends first so that the stream can be resumed, and
+        // before it closes the connection to be polled.
+        let got = events("id: prime\ndata:\n\nretry: 1500\n\nretry: soon\n\nid\n\n");
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].id.as_deref(), Some("prime"));
+        assert_eq!(got[0].data, "");
+        assert_eq!(got[1].retry, Some(Duration::from_millis(1500)));
+        assert_eq!(got[1].id, None);
+        // `retry: soon` is not a number of milliseconds: no event at all.
+        // A bare `id` resets the id.
+        assert_eq!(got[2].id.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_stream_is_reopened_when_the_server_says_and_later_when_it_keeps_failing() {
+        let ms = Duration::from_millis;
+        // The server's word, or the default when it gave none.
+        assert_eq!(delay(Some(ms(50)), DEFAULT_RETRY, 0), ms(50));
+        assert_eq!(delay(None, DEFAULT_RETRY, 0), DEFAULT_RETRY);
+        assert_eq!(delay(None, Duration::ZERO, 0), Duration::ZERO);
+        // Attempts that bring nothing wait longer and longer, to a limit...
+        assert_eq!(delay(Some(ms(50)), DEFAULT_RETRY, 1), ms(1_000));
+        assert_eq!(delay(None, Duration::ZERO, 3), ms(4_000));
+        assert_eq!(delay(None, DEFAULT_RETRY, 40), MAX_BACKOFF);
+        // ...but never less than the server asked for.
+        assert_eq!(delay(Some(ms(90_000)), DEFAULT_RETRY, 2), ms(90_000));
+    }
+
+    /// Every request a fake server received, in arrival order.
+    type Log = Arc<Mutex<Vec<HttpRequest>>>;
+
+    /// A fake server that records each request before `handler` answers it.
+    fn recording(
+        handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
+    ) -> (FakeHttp, Log) {
+        let log = Log::default();
+        let seen = log.clone();
+        let fake = FakeHttp::raw(move |request, out| {
+            seen.lock().unwrap().push(request.clone());
+            handler(request, out);
+        });
+        (fake, log)
+    }
+
+    /// What a server with one tool, `echo`, answers to `request` when it
+    /// has nothing special to say: JSON for a request, `202` for anything
+    /// else POSTed, `405` for other methods. `initialize` names the session
+    /// `session` if one is given.
+    fn plainly(request: &HttpRequest, session: Option<&str>) -> HttpReply {
+        let mut reply = mcp_reply(request, &tools_only(json!([{ "name": "echo" }])));
+        if request.message()["method"] == "initialize"
+            && let Some(session) = session
+        {
+            let header = ("Mcp-Session-Id".to_string(), session.to_string());
+            reply.headers.push(header);
+        }
+        reply
+    }
+
+    /// The JSON-RPC response to `request` with `result`.
+    fn result_for(request: &HttpRequest, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": request.message()["id"], "result": result })
+    }
+
+    /// The result of a tool call saying `text`.
+    fn said(text: &str) -> Value {
+        json!({ "content": [{ "type": "text", "text": text }] })
+    }
+
+    /// The JSON-RPC messages POSTed so far that are responses of ours to
+    /// the server's own requests.
+    fn replies(log: &Log) -> Vec<Value> {
+        let log = log.lock().unwrap();
+        let posted = log.iter().filter(|r| r.method == "POST");
+        posted
+            .map(HttpRequest::message)
+            .filter(|msg| msg.get("method").is_none())
+            .collect()
+    }
+
+    /// The requests of HTTP method `method` received so far.
+    fn received(log: &Log, method: &str) -> Vec<HttpRequest> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|r| r.method == method).cloned().collect()
+    }
+
+    /// Wait until `check` holds: what a background thread does has no
+    /// moment a test could wait for otherwise.
+    fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A channel a fake server's handler waits on to keep a stream open:
+    /// it ends when the test drops the sender.
+    fn held_open() -> (Sender<()>, Arc<Mutex<Receiver<()>>>) {
+        let (tx, rx) = channel();
+        (tx, Arc::new(Mutex::new(rx)))
+    }
+
+    fn hold(open: &Arc<Mutex<Receiver<()>>>) {
+        let _ = open.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    }
+
+    fn server_at(fake: &FakeHttp) -> HttpServer {
+        server(fake, 5_000, 5_000)
+    }
+
+    /// Call the connection's tool `name` (as the server names it).
+    fn call_tool(tools: &[Box<dyn Tool>], name: &str, args: Value) -> Result<String> {
+        let mut fstate = crate::tools::FileState::new();
+        let mut ctx = crate::tools::ToolCtx {
+            project_root: std::path::Path::new("/"),
+            fstate: &mut fstate,
+            approved: true,
+        };
+        let name = format!("mcp__fake__{name}");
+        let tool = tools.iter().find(|t| t.name() == name).expect("the tool");
+        tool.call(&mut ctx, args)
+    }
+
+    /// End-to-end exercise of [`connect_http`] against a hand-rolled
+    /// HTTP/1.1 server (no real MCP server needed): the full `initialize` →
     /// `notifications/initialized` → `tools/list` → `resources/list` →
     /// `prompts/list` → `tools/call` → `resources/read` → `prompts/get`
-    /// sequence over real TCP sockets, checks the `Mcp-Session-Id` returned
-    /// on `initialize` is echoed back on every later request, and that a
-    /// plain `application/json` response is parsed correctly end to end —
-    /// including the `read_resource` tool built from `resources/list` and
-    /// the `get_prompt` tool built from `prompts/list`.
+    /// sequence over real TCP sockets, with plain `application/json`
+    /// answers. The `Mcp-Session-Id` and the protocol revision returned by
+    /// `initialize` are sent with every later request, and the session is
+    /// ended with a `DELETE` when the tools are dropped.
     #[test]
     fn connect_http_end_to_end_with_session_id() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let addr = listener.local_addr().expect("local addr");
-
-        let server_thread = thread::spawn(move || {
-            // initialize
-            let (mut stream, _) = listener.accept().expect("accept #1");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "initialize");
-            assert!(!headers.contains_key("mcp-session-id"));
-            let id = req["id"].clone();
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
+        let (fake, log) = recording(|request, out| {
+            if request.method != "POST" {
+                // No stream to listen to, and sessions end when they end.
+                return HttpReply::empty(405).send(out);
+            }
+            let msg = request.message();
+            let result = match msg["method"].as_str().unwrap_or("") {
+                "initialize" => json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "serverInfo": {"name": "fake", "version": "0.0.0"},
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[("Mcp-Session-Id", "sess-123")], &body);
-
-            // notifications/initialized
-            let (mut stream, _) = listener.accept().expect("accept #2");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "notifications/initialized");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            write_http_response(&mut stream, 202, &[], "");
-
-            // tools/list
-            let (mut stream, _) = listener.accept().expect("accept #3");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "tools/list");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "tools": [{
-                        "name": "echo",
-                        "description": "Echoes the input",
-                        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
-                    }],
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
-
-            // resources/list
-            let (mut stream, _) = listener.accept().expect("accept #4");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "resources/list");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "resources": [{
-                        "uri": "file:///hello.txt",
-                        "name": "hello",
-                        "mimeType": "text/plain",
-                    }],
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
-
-            // prompts/list
-            let (mut stream, _) = listener.accept().expect("accept #5");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "prompts/list");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "prompts": [{
-                        "name": "greet",
-                        "description": "Greets someone",
-                        "arguments": [{"name": "who", "description": "Who to greet", "required": true}],
-                    }],
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
-
-            // tools/call
-            let (mut stream, _) = listener.accept().expect("accept #6");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "tools/call");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            assert_eq!(req["params"]["name"], "echo");
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {"content": [{"type": "text", "text": "hello http"}]},
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
-
-            // resources/read
-            let (mut stream, _) = listener.accept().expect("accept #7");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "resources/read");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            assert_eq!(req["params"]["uri"], "file:///hello.txt");
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "contents": [{
+                    "serverInfo": { "name": "fake", "version": "0.0.0" },
+                }),
+                "tools/list" => json!({ "tools": [{
+                    "name": "echo",
+                    "description": "Echoes the input",
+                    "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } },
+                }] }),
+                "resources/list" => json!({ "resources": [{
+                    "uri": "file:///hello.txt",
+                    "name": "hello",
+                    "mimeType": "text/plain",
+                }] }),
+                "prompts/list" => json!({ "prompts": [{
+                    "name": "greet",
+                    "description": "Greets someone",
+                    "arguments": [{ "name": "who", "description": "Who to greet", "required": true }],
+                }] }),
+                "tools/call" => {
+                    assert_eq!(msg["params"]["name"], "echo");
+                    said("hello http")
+                }
+                "resources/read" => {
+                    assert_eq!(msg["params"]["uri"], "file:///hello.txt");
+                    json!({ "contents": [{
                         "uri": "file:///hello.txt",
                         "mimeType": "text/plain",
                         "text": "hello resource",
-                    }],
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
-
-            // prompts/get
-            let (mut stream, _) = listener.accept().expect("accept #8");
-            let (headers, req) = read_http_request(&mut stream);
-            assert_eq!(req["method"], "prompts/get");
-            assert_eq!(
-                headers.get("mcp-session-id").map(String::as_str),
-                Some("sess-123")
-            );
-            assert_eq!(req["params"]["name"], "greet");
-            assert_eq!(req["params"]["arguments"]["who"], "http world");
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "messages": [{
+                    }] })
+                }
+                "prompts/get" => {
+                    assert_eq!(msg["params"]["name"], "greet");
+                    assert_eq!(msg["params"]["arguments"]["who"], "http world");
+                    json!({ "messages": [{
                         "role": "user",
-                        "content": {"type": "text", "text": "Hello, http world!"},
-                    }],
-                },
-            })
-            .to_string();
-            write_http_response(&mut stream, 200, &[], &body);
+                        "content": { "type": "text", "text": "Hello, http world!" },
+                    }] })
+                }
+                _ => return HttpReply::empty(202).send(out),
+            };
+            let mut reply = HttpReply::json(200, &result_for(request, result));
+            if msg["method"] == "initialize" {
+                let session = ("Mcp-Session-Id".to_string(), "sess-123".to_string());
+                reply.headers.push(session);
+            }
+            reply.send(out);
         });
 
-        let server = HttpServer {
-            name: "fake".into(),
-            url: format!("http://{addr}/mcp"),
-            headers: vec![],
-            options: ServerOptions::default(),
-            client_id: None,
-            tokens: None,
-        };
-        let tools = connect_http(&server)
+        let tools = connect_http(&server_at(&fake))
             .expect("connect_http should succeed")
             .tools;
         assert_eq!(tools.len(), 3);
-
-        let echo = tools
-            .iter()
-            .find(|t| t.name() == "mcp__fake__echo")
-            .expect("echo tool should be present");
+        let echo = &tools[0];
+        assert_eq!(echo.name(), "mcp__fake__echo");
         assert_eq!(echo.spec().description, "Echoes the input");
+        assert_eq!(
+            call_tool(&tools, "echo", json!({ "text": "hi" })).unwrap(),
+            "hello http"
+        );
 
-        let root = std::path::Path::new("/");
-        let mut fstate = crate::tools::FileState::new();
-        let mut ctx = crate::tools::ToolCtx {
-            project_root: root,
-            fstate: &mut fstate,
-            approved: false,
-        };
-        let out = echo
-            .call(&mut ctx, json!({"text": "hi"}))
-            .expect("tools/call should succeed");
-        assert_eq!(out, "hello http");
-
-        let read_resource = tools
-            .iter()
-            .find(|t| t.name() == "mcp__fake__read_resource")
-            .expect("read_resource tool should be present when resources/list is non-empty");
+        let read_resource = &tools[1];
+        assert_eq!(read_resource.name(), "mcp__fake__read_resource");
         assert!(
             read_resource
                 .spec()
                 .description
                 .contains("file:///hello.txt")
         );
-        let mut ctx = crate::tools::ToolCtx {
-            project_root: root,
-            fstate: &mut fstate,
-            approved: false,
-        };
-        let out = read_resource
-            .call(&mut ctx, json!({"uri": "file:///hello.txt"}))
-            .expect("resources/read should succeed");
-        assert_eq!(out, "hello resource");
+        let uri = json!({ "uri": "file:///hello.txt" });
+        assert_eq!(
+            call_tool(&tools, "read_resource", uri).unwrap(),
+            "hello resource"
+        );
 
-        let get_prompt = tools
-            .iter()
-            .find(|t| t.name() == "mcp__fake__get_prompt")
-            .expect("get_prompt tool should be present when prompts/list is non-empty");
+        let get_prompt = &tools[2];
+        assert_eq!(get_prompt.name(), "mcp__fake__get_prompt");
         assert!(get_prompt.spec().description.contains("greet"));
-        let mut ctx = crate::tools::ToolCtx {
-            project_root: root,
-            fstate: &mut fstate,
-            approved: false,
-        };
-        let out = get_prompt
-            .call(
-                &mut ctx,
-                json!({"name": "greet", "arguments": {"who": "http world"}}),
-            )
-            .expect("prompts/get should succeed");
-        assert_eq!(out, "user: Hello, http world!");
+        let args = json!({ "name": "greet", "arguments": { "who": "http world" } });
+        assert_eq!(
+            call_tool(&tools, "get_prompt", args).unwrap(),
+            "user: Hello, http world!"
+        );
 
-        server_thread
-            .join()
-            .expect("server thread should not panic");
+        // Dropping the last tool ends the session, and waits for the
+        // server to have heard.
+        drop(tools);
+        let log = log.lock().unwrap();
+        let posted: Vec<String> = log
+            .iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| r.message()["method"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(
+            posted,
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/list",
+                "prompts/list",
+                "tools/call",
+                "resources/read",
+                "prompts/get",
+            ]
+        );
+        for request in log.iter() {
+            let first = request.message()["method"] == "initialize";
+            let what = format!("{} {}", request.method, request.message()["method"]);
+            assert_eq!(
+                request.header("mcp-session-id"),
+                if first { "" } else { "sess-123" },
+                "{what}"
+            );
+            assert_eq!(
+                request.header("mcp-protocol-version"),
+                if first { "" } else { "2025-03-26" },
+                "{what}"
+            );
+        }
+        let methods: Vec<&str> = log.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods.iter().filter(|m| **m == "GET").count(), 1);
+        assert_eq!(methods.last(), Some(&"DELETE"));
     }
 
-    use crate::mcp::testutil::{FakeHttp, tools_only};
+    #[test]
+    fn the_servers_stream_is_read_and_what_it_asks_is_answered() {
+        let (done, open) = held_open();
+        let (fake, log) = recording(move |request, out| {
+            if request.method != "GET" {
+                return plainly(request, Some("s1")).send(out);
+            }
+            let mut stream = Sse::open(out, &[]);
+            stream.raw(": hello\n\n");
+            stream.event(
+                None,
+                &json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "ping" }),
+            );
+            // The rest in one batch, as the 2025-03-26 revision allows.
+            stream.event(
+                None,
+                &json!([
+                    { "jsonrpc": "2.0", "method": "notifications/tools/list_changed" },
+                    { "jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage", "params": {} },
+                    { "jsonrpc": "2.0", "method": "notifications/message", "params": { "level": "info", "data": "x" } },
+                    { "jsonrpc": "2.0", "id": "srv-3", "method": "elicitation/create", "params": {} },
+                ]),
+            );
+            hold(&open);
+        });
+
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        eventually("the server's requests are answered", || {
+            replies(&log).len() == 3
+        });
+        let answers = replies(&log);
+        assert_eq!(
+            answers[0],
+            json!({ "jsonrpc": "2.0", "id": "srv-1", "result": {} })
+        );
+        // Neither sampling nor elicitation is offered: refused, by name.
+        assert_eq!(answers[1]["id"], 2);
+        assert_eq!(answers[1]["error"]["code"], -32601);
+        assert_eq!(answers[2]["id"], "srv-3");
+        assert_eq!(answers[2]["error"]["code"], -32601);
+        // The stream is the session's, and asked for as a stream.
+        let get = &received(&log, "GET")[0];
+        assert_eq!(get.header("mcp-session-id"), "s1");
+        assert_eq!(get.header("accept"), "text/event-stream");
+        assert_eq!(get.header("last-event-id"), "");
+        // A call does not wait for the stream, which is still open.
+        assert_eq!(
+            call_tool(&tools, "echo", json!({})).unwrap(),
+            "called \"echo\""
+        );
+        drop(done);
+    }
+
+    #[test]
+    fn a_server_with_no_stream_to_offer_is_used_without_one() {
+        let (fake, log) = recording(|request, out| plainly(request, None).send(out));
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        assert_eq!(
+            call_tool(&tools, "echo", json!({})).unwrap(),
+            "called \"echo\""
+        );
+        // Asked once, told `405`, and not asked again: longer than the wait
+        // before a stream that ended would be reopened.
+        thread::sleep(DEFAULT_RETRY + Duration::from_millis(500));
+        assert_eq!(received(&log, "GET").len(), 1);
+        // No session id was given, so there is no session to end.
+        drop(tools);
+        assert!(received(&log, "DELETE").is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_drops_is_reopened_from_the_last_event_it_brought() {
+        let (done, open) = held_open();
+        let dropped = Arc::new(Mutex::new(None::<Instant>));
+        let reopened = Arc::new(Mutex::new(None::<Duration>));
+        let (at, after) = (dropped.clone(), reopened.clone());
+        let (fake, log) = recording(move |request, out| {
+            if request.method != "GET" {
+                return plainly(request, Some("s1")).send(out);
+            }
+            let ping = |id: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+            let mut stream = Sse::open(out, &[]);
+            match request.header("last-event-id") {
+                "" => {
+                    stream.raw("retry: 300\n\n");
+                    stream.event(Some("e1"), &ping("first"));
+                    // An event with an id and nothing else moves the cursor.
+                    stream.raw("id: e2\n\n");
+                    *at.lock().unwrap() = Some(Instant::now());
+                    // The connection drops here.
+                }
+                "e2" => {
+                    let since = at.lock().unwrap().expect("the first stream");
+                    *after.lock().unwrap() = Some(since.elapsed());
+                    stream.event(Some("e3"), &ping("second"));
+                    hold(&open);
+                }
+                other => panic!("resumed from {other:?}"),
+            }
+        });
+
+        let _tools = connect_http(&server_at(&fake)).unwrap().tools;
+        eventually("both pings are answered", || replies(&log).len() == 2);
+        let ids: Vec<Value> = replies(&log).iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(ids, ["first", "second"]);
+        // Not before the server's `retry:` had passed.
+        let waited = reopened.lock().unwrap().expect("the stream was reopened");
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        drop(done);
+    }
+
+    #[test]
+    fn a_response_stream_that_breaks_is_taken_up_where_it_stopped() {
+        let call_id = Arc::new(Mutex::new(Value::Null));
+        let (fake, log) = recording(move |request, out| {
+            let msg = request.message();
+            if request.method == "POST" && msg["method"] == "tools/call" {
+                *call_id.lock().unwrap() = msg["id"].clone();
+                // The way a server makes itself polled: an event to resume
+                // from, how long to wait, and the connection is closed.
+                let mut stream = Sse::open(out, &[]);
+                stream.raw("id: r1\ndata:\n\n");
+                stream.raw("retry: 20\n\n");
+                return;
+            }
+            if request.method != "GET" {
+                return plainly(request, Some("s1")).send(out);
+            }
+            let answer = json!({
+                "jsonrpc": "2.0",
+                "id": *call_id.lock().unwrap(),
+                "result": said("resumed"),
+            });
+            match request.header("last-event-id") {
+                // The stream of the server's own messages: there is none.
+                "" => HttpReply::empty(405).send(out),
+                // Not ready yet: a notification, and closed again.
+                "r1" => {
+                    let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress" });
+                    Sse::open(out, &[]).event(Some("r2"), &progress);
+                }
+                "r2" => Sse::open(out, &[]).event(Some("r3"), &answer),
+                other => panic!("resumed from {other:?}"),
+            }
+        });
+
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        assert_eq!(call_tool(&tools, "echo", json!({})).unwrap(), "resumed");
+        let resumed: Vec<String> = received(&log, "GET")
+            .iter()
+            .map(|r| r.header("last-event-id").to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        assert_eq!(resumed, ["r1", "r2"]);
+        // The session's, like every other request.
+        assert!(
+            received(&log, "GET")
+                .iter()
+                .all(|r| r.header("mcp-session-id") == "s1")
+        );
+    }
+
+    #[test]
+    fn a_response_stream_that_ends_with_nothing_to_resume_from_fails_the_call() {
+        let (fake, log) = recording(|request, out| {
+            let msg = request.message();
+            if msg["method"] == "tools/call" && msg["params"]["name"] == "cut" {
+                let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress" });
+                return Sse::open(out, &[]).event(None, &progress);
+            }
+            mcp_reply(
+                request,
+                &tools_only(json!([{ "name": "cut" }, { "name": "echo" }])),
+            )
+            .send(out)
+        });
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        let err = format!("{:#}", call_tool(&tools, "cut", json!({})).unwrap_err());
+        assert!(err.contains("the response stream ended before"), "{err}");
+        assert!(err.contains("without an event id"), "{err}");
+        // No attempt at resuming, and the connection is as usable as before.
+        assert_eq!(received(&log, "GET").len(), 1);
+        assert_eq!(
+            call_tool(&tools, "echo", json!({})).unwrap(),
+            "called \"echo\""
+        );
+    }
+
+    #[test]
+    fn what_the_server_asks_inside_a_response_stream_is_answered_before_the_response() {
+        let (ponged, pong) = channel::<Value>();
+        let (ponged, pong) = (Mutex::new(ponged), Mutex::new(pong));
+        let (fake, _log) = recording(move |request, out| {
+            let msg = request.message();
+            if request.method == "POST" && msg.get("method").is_none() {
+                // Our answer to the server's ping.
+                let _ = ponged.lock().unwrap().send(msg);
+                return HttpReply::empty(202).send(out);
+            }
+            if msg["method"] != "tools/call" {
+                return plainly(request, None).send(out);
+            }
+            let mut stream = Sse::open(out, &[]);
+            stream.event(
+                None,
+                &json!({ "jsonrpc": "2.0", "id": "mid", "method": "ping" }),
+            );
+            // The server holds its answer back until ours has arrived.
+            let waited = pong.lock().unwrap().recv_timeout(Duration::from_secs(4));
+            let text = match waited {
+                Ok(pong) if pong["id"] == "mid" && pong["result"].is_object() => "after the pong",
+                _ => "no pong",
+            };
+            stream.event(None, &result_for(request, said(text)));
+        });
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        assert_eq!(
+            call_tool(&tools, "echo", json!({})).unwrap(),
+            "after the pong"
+        );
+    }
+
+    #[test]
+    fn a_batch_from_the_server_is_accepted_in_a_body_and_in_a_stream() {
+        let (fake, log) = recording(|request, out| {
+            let msg = request.message();
+            if msg["method"] != "tools/call" {
+                return plainly(request, None).send(out);
+            }
+            let batch = json!([
+                { "jsonrpc": "2.0", "method": "notifications/progress" },
+                { "jsonrpc": "2.0", "id": "b1", "method": "ping" },
+                // Somebody else's answer, then ours.
+                { "jsonrpc": "2.0", "id": "other", "result": said("not this one") },
+                result_for(request, said("from a batch")),
+            ]);
+            if msg["params"]["arguments"]["how"] == "stream" {
+                Sse::open(out, &[]).event(None, &batch);
+            } else {
+                HttpReply::json(200, &batch).send(out);
+            }
+        });
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        for how in ["body", "stream"] {
+            let said = call_tool(&tools, "echo", json!({ "how": how })).unwrap();
+            assert_eq!(said, "from a batch", "{how}");
+        }
+        // The ping of each batch was answered.
+        let ids: Vec<Value> = replies(&log).iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(ids, ["b1", "b1"]);
+        // Nothing atelier sent was a batch.
+        assert!(
+            received(&log, "POST")
+                .iter()
+                .all(|r| r.message().is_object())
+        );
+    }
+
+    #[test]
+    fn a_session_the_server_ended_is_replaced_and_the_call_sent_again() {
+        // The server names its sessions s1, s2, …, and once `ended` is set
+        // no longer knows s1.
+        let ended = Arc::new(Mutex::new(false));
+        let sessions = Arc::new(Mutex::new(0));
+        let over = ended.clone();
+        let (fake, log) = recording(move |request, out| {
+            if request.header("mcp-session-id") == "s1" && *over.lock().unwrap() {
+                return HttpReply::empty(404).send(out);
+            }
+            if request.message()["method"] != "initialize" {
+                return plainly(request, None).send(out);
+            }
+            let mut sessions = sessions.lock().unwrap();
+            *sessions += 1;
+            plainly(request, Some(&format!("s{sessions}"))).send(out)
+        });
+
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        assert_eq!(
+            call_tool(&tools, "echo", json!({})).unwrap(),
+            "called \"echo\""
+        );
+        let before = received(&log, "POST").len();
+        *ended.lock().unwrap() = true;
+
+        assert_eq!(
+            call_tool(&tools, "echo", json!({ "n": 2 })).unwrap(),
+            "called \"echo\""
+        );
+        let since: Vec<(String, String)> = received(&log, "POST")[before..]
+            .iter()
+            .map(|r| {
+                let method = r.message()["method"].as_str().unwrap_or("").to_string();
+                (method, r.header("mcp-session-id").to_string())
+            })
+            .collect();
+        let step = |method: &str, session: &str| (method.to_string(), session.to_string());
+        assert_eq!(
+            since,
+            [
+                step("tools/call", "s1"),
+                step("initialize", ""),
+                step("notifications/initialized", "s2"),
+                step("tools/call", "s2"),
+            ]
+        );
+        // The new session is listened to like the first, and is the one
+        // that is ended when the tools go.
+        eventually("the new session's stream is asked for", || {
+            let gets = received(&log, "GET");
+            gets.iter().any(|r| r.header("mcp-session-id") == "s2")
+        });
+        drop(tools);
+        let delete = &received(&log, "DELETE")[0];
+        assert_eq!(delete.header("mcp-session-id"), "s2");
+    }
+
+    #[test]
+    fn a_404_outside_a_session_is_an_ordinary_error() {
+        let (fake, log) = recording(|request, out| {
+            if request.message()["method"] == "tools/call" {
+                return HttpReply::json(404, &json!({ "error": "no such thing" })).send(out);
+            }
+            plainly(request, None).send(out)
+        });
+        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        let err = format!("{:#}", call_tool(&tools, "echo", json!({})).unwrap_err());
+        assert!(err.contains("HTTP 404"), "{err}");
+        assert!(err.contains("no such thing"), "{err}");
+        let initialized = received(&log, "POST")
+            .iter()
+            .filter(|r| r.message()["method"] == "initialize")
+            .count();
+        assert_eq!(initialized, 1);
+    }
+
+    #[test]
+    fn a_call_that_is_given_up_on_is_cancelled() {
+        let (fake, log) = recording(|request, out| {
+            let msg = request.message();
+            if msg["method"] == "tools/call" && msg["params"]["name"] == "slow" {
+                thread::sleep(Duration::from_secs(2));
+            }
+            mcp_reply(
+                request,
+                &tools_only(json!([{ "name": "slow" }, { "name": "fast" }])),
+            )
+            .send(out)
+        });
+        let tools = connect_http(&server(&fake, 5_000, 300)).unwrap().tools;
+        assert!(call_tool(&tools, "slow", json!({})).is_err());
+        let cancelled = || {
+            let posted = received(&log, "POST");
+            let mut messages = posted.iter().map(HttpRequest::message);
+            messages.find(|msg| msg["method"] == "notifications/cancelled")
+        };
+        eventually("the server is told", || cancelled().is_some());
+        let slow = received(&log, "POST")
+            .iter()
+            .map(HttpRequest::message)
+            .find(|msg| msg["params"]["name"] == "slow")
+            .unwrap();
+        assert_eq!(cancelled().unwrap()["params"]["requestId"], slow["id"]);
+        assert_eq!(
+            call_tool(&tools, "fast", json!({})).unwrap(),
+            "called \"fast\""
+        );
+    }
 
     fn server(fake: &FakeHttp, startup_ms: u64, tool_ms: u64) -> HttpServer {
         HttpServer {

@@ -69,8 +69,9 @@ pub(crate) fn tools_only(tools: Value) -> impl Fn(&str, &Value) -> Option<Value>
 }
 
 /// One HTTP request as a fake server sees it.
+#[derive(Clone)]
 pub(crate) struct HttpRequest {
-    /// `GET`, `POST`.
+    /// `GET`, `POST`, `DELETE`.
     pub(crate) method: String,
     /// Path and query.
     pub(crate) target: String,
@@ -94,6 +95,67 @@ impl HttpReply {
             body: body.to_string(),
         }
     }
+
+    /// A status and nothing else: `202` for a notification, `405` for a
+    /// method the server does not offer.
+    pub(crate) fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: String::new(),
+        }
+    }
+
+    /// Write the reply to `out`, which then has nothing more to say.
+    pub(crate) fn send(&self, out: &mut TcpStream) {
+        write_reply(out, self);
+    }
+}
+
+impl HttpRequest {
+    /// The body as a JSON-RPC message; `Null` when it is not one (a `GET`).
+    pub(crate) fn message(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    /// The header `name` (lower-case), or `""`.
+    pub(crate) fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", String::as_str)
+    }
+}
+
+/// An SSE response a fake server writes event by event. It has no length:
+/// it ends when the handler returns and the connection closes, which is
+/// also what a stream that breaks looks like to the client.
+pub(crate) struct Sse<'a>(&'a mut TcpStream);
+
+impl<'a> Sse<'a> {
+    /// Start the stream: the head, with `headers` after the content type.
+    pub(crate) fn open(out: &'a mut TcpStream, headers: &[(&str, &str)]) -> Self {
+        let mut head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
+                .to_string();
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let mut sse = Sse(out);
+        sse.raw(&format!("{head}\r\n"));
+        sse
+    }
+
+    /// One event carrying `message`, with an event id if `id` is given.
+    pub(crate) fn event(&mut self, id: Option<&str>, message: &Value) {
+        let id = id.map(|id| format!("id: {id}\n")).unwrap_or_default();
+        self.raw(&format!("event: message\n{id}data: {message}\n\n"));
+    }
+
+    /// Anything else, as written: a `retry:` line, a comment, an event
+    /// without data.
+    pub(crate) fn raw(&mut self, text: &str) {
+        // The client may have gone (a timeout test): nothing to do then.
+        let _ = self.0.write_all(text.as_bytes());
+        let _ = self.0.flush();
+    }
 }
 
 /// An HTTP/1.1 server on a loopback port, answering every request through
@@ -107,6 +169,16 @@ pub(crate) struct FakeHttp {
 impl FakeHttp {
     pub(crate) fn serve(
         handler: impl Fn(&HttpRequest) -> HttpReply + Send + Sync + 'static,
+    ) -> Self {
+        Self::raw(move |request, out| handler(request).send(out))
+    }
+
+    /// A server whose handler writes the response itself, so it can stream
+    /// one ([`Sse`]), keep the connection open while something else
+    /// happens, or drop it half-way. The connection closes when the handler
+    /// returns.
+    pub(crate) fn raw(
+        handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
         let addr = listener.local_addr().expect("local addr");
@@ -122,7 +194,7 @@ impl FakeHttp {
                 let handler = handler.clone();
                 thread::spawn(move || {
                     if let Some(request) = read_request(&mut stream) {
-                        write_reply(&mut stream, &handler(&request));
+                        handler(&request, &mut stream);
                     }
                 });
             }
@@ -131,7 +203,8 @@ impl FakeHttp {
     }
 
     /// An MCP server over Streamable HTTP: JSON-RPC requests go to
-    /// `handler`, notifications get the `202` the spec asks for.
+    /// `handler`, notifications get the `202` the spec asks for, and there
+    /// is no stream to `GET` nor session to `DELETE` (`405`).
     pub(crate) fn mcp(
         handler: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
     ) -> Self {
@@ -151,15 +224,16 @@ impl Drop for FakeHttp {
     }
 }
 
-/// Answer one POSTed JSON-RPC message the way an MCP server would.
+/// Answer one request the way an MCP server would that answers each POSTed
+/// JSON-RPC message with JSON and offers nothing else.
 pub(crate) fn mcp_reply(request: &HttpRequest, handler: &Handler) -> HttpReply {
-    let msg: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-    let Some(id) = msg.get("id") else {
-        return HttpReply {
-            status: 202,
-            headers: Vec::new(),
-            body: String::new(),
-        };
+    if request.method != "POST" {
+        return HttpReply::empty(405);
+    }
+    let msg = request.message();
+    // A notification, or the client's answer to a request of the server's.
+    let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) else {
+        return HttpReply::empty(202);
     };
     let method = msg["method"].as_str().unwrap_or("");
     let body = match handler(method, &msg["params"]) {
