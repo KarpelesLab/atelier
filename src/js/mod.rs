@@ -701,9 +701,8 @@ mod tests {
     }
 
     /// An infinite loop is aborted at the wall-clock deadline and returns the
-    /// timeout notice promptly. NOTE: because kataan v0.0.8 has no JS interrupt,
-    /// the worker thread is abandoned and keeps spinning until the process exits
-    /// — acceptable in a test, but it does leak one thread.
+    /// timeout notice promptly; the interrupt stops the worker, which is
+    /// reaped and not left spinning.
     #[test]
     fn timeout_aborts_infinite_loop() {
         let root = tmpdir();
