@@ -771,6 +771,47 @@ fn approvals_are_asked_of_the_client_and_obeyed() {
     assert_eq!(refused["params"]["turn"], 2);
 }
 
+/// A search that a deny rule reaches into is not refused: it runs without
+/// the paths the rule names. When an ask rule asks about it, the request
+/// names that rule — the call is asked about, not refused — and a yes runs
+/// the search with those paths left out.
+#[test]
+fn a_search_with_paths_left_out_is_asked_about_by_the_rule_that_asks() {
+    let mock = Mock::scripted(|n, _| match n {
+        0 => tool_call("call_1", "glob", json!({"pattern": "*"})),
+        _ => answer("done"),
+    });
+    let dir = unique_dir("approval-search");
+    std::fs::write(
+        dir.join("atelier.toml"),
+        "[permissions]\ndeny = [\"glob(*.pem)\"]\nask = [\"glob\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+    std::fs::write(dir.join("server.pem"), "a key").unwrap();
+    let mut client = Client::ready(&mock, &dir, &[]);
+
+    let turn = client.start_turn("look around");
+    let asked = client.asked("approval/request");
+    assert_eq!(asked["params"]["tool"], "glob", "{asked}");
+    assert_eq!(asked["params"]["rule"], "glob", "{asked}");
+    client.reply(&asked, json!({"decision": "once"}));
+    assert_eq!(client.turn_ended(&turn)["status"], "completed");
+    let listed = client
+        .log
+        .iter()
+        .rfind(|m| m["method"] == "event/tool_end")
+        .unwrap();
+    assert_eq!(listed["params"]["ok"], true, "{listed}");
+    let output = listed["params"]["output"].as_str().unwrap_or_default();
+    assert!(output.contains("notes.txt"), "{output}");
+    assert!(!output.contains("server.pem"), "{output}");
+    assert!(
+        output.contains("left out by the permission rule `glob(*.pem)`"),
+        "{output}"
+    );
+}
+
 /// An approval nobody answers is a denial once `--approval-timeout` runs
 /// out, and the client is told the request is no longer open.
 #[test]

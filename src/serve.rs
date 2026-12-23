@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{self, Approval, Dispatch, Session, StepLimit, Ui};
 use crate::events;
-use crate::permissions::{Decision, Policy};
+use crate::permissions::{Decision, Policy, Runs};
 use crate::rpc::{self, Failure, Id, Reply, Scope as Asked, Why, Wire, lock};
 use crate::settings::Permissions;
 use crate::tools::ask::{Answer, Question};
@@ -1145,7 +1145,11 @@ pub(crate) fn asking_rule(
     arguments: &str,
 ) -> Option<String> {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-    let verdict = Policy::load(permissions).decide(tool, &args, cwd);
+    // A prompt is for a call of the session's own that the rules did not
+    // refuse: a search a deny rule reaches into runs without the paths the
+    // rule names, and is asked about by the ask rule that matches it — not
+    // refused whole, as one that somebody else runs would be.
+    let verdict = Policy::load(permissions).decide_as(tool, &args, cwd, Runs::Here);
     match verdict.decision {
         Decision::Ask => verdict.by.map(|by| by.rule),
         _ => None,
