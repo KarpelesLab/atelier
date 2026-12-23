@@ -367,6 +367,11 @@ hop at a time, and each address is decided — before anything is sent there,
 and while the fetch waits — as the `web_fetch` call it amounts to: the same
 rules, the same mode, the same people asked.
 
+[`pre_tool` hooks](hooks.md) come first, as for a call: they are run for
+the address, may block it (the fetch ends with the hook's reason), send the
+fetch to another address, or approve it in your place — which spares the
+prompt, and never overrides a deny rule. Then:
+
 | The rules say, of the address | The fetch |
 |-------------------------------|-----------|
 | **deny** | ends with an error naming both addresses, the rule and the file it is in. Nothing is sent to the address |
@@ -440,7 +445,7 @@ What is judged is where the redirect leads, not what the server wrote:
 - `301` and `302` turn a `POST` into a `GET`, `303` turns every method but
   `HEAD` into a `GET`, `307` and `308` keep the method.
 
-Three cases end a fetch at a redirect without a decision on it. The fetch
+Two cases end a fetch at a redirect without a decision on it. The fetch
 then succeeds with the redirect itself as its result, and the model may ask
 for the address in a call of its own, which goes through everything a call
 goes through:
@@ -451,9 +456,6 @@ HTTP 302 Found [redirect not followed]
 http://example.com/docs redirects to https://example.com/docs, which was not fetched: a redirect needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
 ```
 
-- Where [hooks](hooks.md) are configured — any hook: atelier does not tell
-  which ones would look at a fetch — because a `pre_tool` hook sees an
-  address only as a call.
 - Where the rules and the HTTP client do not read the same host out of the
   address (the result says that it "cannot be read with certainty"): a
   decision on it would be a decision on another address.

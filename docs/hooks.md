@@ -176,6 +176,16 @@ Notes on the details:
   it rewrites the arguments, the rewritten ones are what you are asked to
   approve and what runs. `allow` skips the whole approval step for that one
   call.
+- **A `web_fetch` redirect fires `pre_tool` too**, for each address the
+  fetch is sent on to, before it goes there: as `web_fetch`, with the
+  arguments of the fetch, `url` the address the redirect names, and
+  `redirected_from` the address that answered. A hook that guards fetches
+  by address therefore sees every address a fetch reaches, not only the
+  first. `deny` ends the fetch with the reason; `allow` spares the prompt
+  the redirect would have brought; rewritten `arguments` send it to another
+  `url` (`redirected_from` stays what it was). `permission_request` fires
+  for a redirect that asks. `post_tool` fires once, for the fetch. See
+  [redirects](permissions.md#redirects).
 - **`permission_request` only fires when atelier would have asked.** With
   approvals off (`ATELIER_APPROVE=all`, which `--print` implies) or for a
   tool you always allow, there is no request and no hook.

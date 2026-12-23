@@ -742,6 +742,8 @@ followed one at a time, up to ten, and each hop is decided as a fetch of its
 own, under the [permission rules](permissions.md#redirects), before anything
 is sent there:
 
+- [`pre_tool` hooks](hooks.md) are run for the hop as for a call, and may
+  block it.
 - A hop an allow rule covers (in `yolo`: any hop no deny rule matches) is
   followed. The status line then says where the body came from:
   `HTTP 200 OK [redirected to https://example.com/docs/]`.
@@ -757,10 +759,9 @@ is sent there:
   error: the redirect from http://example.com/docs to https://example.com/docs was not followed: the user refused it. Do not fetch that address in a call of its own either: go on without it, or ask the user.
   ```
 
-- Where nothing can decide the hop — hooks are configured, the address
-  cannot be read with certainty, or the tool runs outside a session's loop
-  — it is not followed, and the call succeeds with the redirect as its
-  result:
+- Where nothing can decide the hop — the address cannot be read with
+  certainty, or the tool runs outside a session's loop — it is not followed,
+  and the call succeeds with the redirect as its result:
 
   ```text
   HTTP 302 Found [redirect not followed]

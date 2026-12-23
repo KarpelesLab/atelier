@@ -3569,15 +3569,18 @@ impl Decider<'_, '_> {
     /// a call of the model's is — here, or by the parent of a subagent —
     /// and never run as one: the call that asked goes on by itself.
     fn onward(&mut self, name: &str, arguments: &str, ui: &mut dyn Ui) -> crate::tools::Decided {
-        // A `pre_tool` hook may have a say on a call, and sees one only
-        // as it is made: where hooks are configured, the step is not taken
-        // here.
-        if self.hooks.counts() != (0, 0) {
-            return None;
+        // Hooks first, as for a call: `pre_tool` may refuse the step,
+        // rewrite its arguments, or approve it in the user's place (never
+        // past a deny rule). What it is a step *of* is not theirs to
+        // change.
+        let pre = self.hooks.pre_tool(name, arguments, &mut |m| ui.notice(m));
+        if let Some(refusal) = pre.deny {
+            return Some(Err(refusal));
         }
-        let decided = self.approve_as(name, arguments, false, Runs::Here, ui);
+        let arguments = crate::permissions::redirect::remark(pre.arguments, arguments);
+        let decided = self.approve_as(name, &arguments, pre.allow, Runs::Here, ui);
         Some(match decided {
-            Ok(()) => Ok(arguments.to_string()),
+            Ok(()) => Ok(arguments),
             // The prompt's no where there is no prompt: nobody said it.
             Err(no) if no == crate::permissions::DENIED && ui.unattended() => {
                 Err(NOBODY_FOR_A_STEP.to_string())
@@ -4707,6 +4710,114 @@ mod tests {
             );
         }
         assert_eq!(asked.lock().unwrap()[before..], ["/start", "/start"]);
+        assert!(ui.prompts.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The session's hooks, as a trusted project's `[[hooks]]` would be.
+    #[cfg(unixlike)]
+    fn set_hooks(session: &mut Session, root: &std::path::Path, hooks: &[(&str, &str)]) {
+        let hooks: Vec<crate::settings::HookConfig> = hooks
+            .iter()
+            .map(|(event, command)| crate::settings::HookConfig {
+                event: event.to_string(),
+                matcher: None,
+                command: command.to_string(),
+                timeout_secs: None,
+            })
+            .collect();
+        session.hooks = Hooks::load(root, &hooks, None, trust::State::Trusted);
+    }
+
+    /// `pre_tool` hooks see a redirect as they see a call — a `web_fetch`
+    /// of the address it names — and may block it, send it elsewhere or
+    /// approve it. A project with hooks that have nothing to say about a
+    /// fetch keeps its redirects.
+    #[cfg(unixlike)]
+    #[test]
+    fn hooks_are_run_for_a_redirect_as_for_a_call() {
+        let (base, asked) = redirecting("/next");
+        let (start, next) = (format!("{base}/start"), format!("{base}/next"));
+        let landed = format!("HTTP 200 OK [redirected to {next}]\n\nlanded on /next");
+        let (mut session, root) = scratch_session("hop-hooks");
+        session.set_mode(Mode::AutoEdit);
+        session.settings.permissions.allow = vec!["web_fetch(domain:127.0.0.1)".to_string()];
+        let mut ui = Prompted::default();
+
+        // Hooks that are about something else: the redirect is followed
+        // under the rules, as without them.
+        set_hooks(
+            &mut session,
+            &root,
+            &[("post_tool", "true"), ("pre_tool", "cat >> seen.jsonl")],
+        );
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        // (`fetch` leaves the call's own `pre_tool` to the loop.) What the
+        // hook was shown of the redirect: the call it amounts to.
+        let seen = std::fs::read_to_string(root.join("seen.jsonl")).unwrap();
+        let seen: Vec<Value> = seen
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["event"], "pre_tool");
+        assert_eq!(seen[0]["tool"], "web_fetch");
+        assert_eq!(
+            seen[0]["arguments"],
+            json!({ "url": next, "redirected_from": start })
+        );
+
+        // A hook that blocks the address: the fetch ends there, and the
+        // address is not asked.
+        let before = asked.lock().unwrap().len();
+        let blocking = "grep -q /next && { echo 'not that way' >&2; exit 2; }; exit 0";
+        set_hooks(&mut session, &root, &[("pre_tool", blocking)]);
+        assert_eq!(
+            fetch(&mut session, &start, &mut ui),
+            format!(
+                "error: the redirect from {start} to {next} was not followed: blocked by a \
+                 pre_tool hook: not that way"
+            )
+        );
+        assert_eq!(asked.lock().unwrap()[before..], ["/start"]);
+
+        // A hook that sends the redirect elsewhere: what the rules then
+        // judge, and what is fetched, is where it sent it — and it is
+        // still a redirect from the address that answered.
+        let mirror = format!("{base}/mirror");
+        let rewriting = format!(
+            "grep -q redirected_from && echo '{{\"arguments\":{{\"url\":\"{mirror}\"}}}}'; exit 0"
+        );
+        set_hooks(&mut session, &root, &[("pre_tool", &rewriting)]);
+        session.settings.permissions.allow = vec!["web_fetch(*/start)".to_string()];
+        let mut ui = Prompted::answering("y");
+        assert_eq!(
+            fetch(&mut session, &start, &mut ui),
+            format!("HTTP 200 OK [redirected to {mirror}]\n\nlanded on /mirror")
+        );
+        assert_eq!(
+            ui.prompts,
+            [(
+                "web_fetch".to_string(),
+                json!({ "url": mirror, "redirected_from": start })
+            )]
+        );
+
+        // A hook that approves: it answers the prompt the redirect would
+        // have been — and never a deny rule.
+        set_hooks(
+            &mut session,
+            &root,
+            &[("pre_tool", r#"echo '{"decision":"allow"}'"#)],
+        );
+        let mut ui = Prompted::default();
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        session.settings.permissions.deny = vec!["web_fetch(*/next)".to_string()];
+        let out = fetch(&mut session, &start, &mut ui);
+        assert!(
+            out.contains("was not followed: refused by the permission rule `web_fetch(*/next)`"),
+            "{out}"
+        );
         assert!(ui.prompts.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

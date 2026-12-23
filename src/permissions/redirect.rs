@@ -9,6 +9,9 @@
 //! whoever decides the calls of the session it runs in
 //! ([`Escort::onward`](crate::tools::Escort::onward)):
 //!
+//! - a `pre_tool` hook blocks it: the fetch ends with an error giving the
+//!   hook's reason. (Hooks see the hop as they see a call, and may rewrite
+//!   it or approve it in the user's place, never past a deny rule.)
 //! - an **allow** rule covers it (or the mode is `yolo`): it is followed;
 //! - a **deny** rule matches: the fetch ends with an error naming the two
 //!   addresses and the rule;
@@ -73,6 +76,24 @@ pub fn hop(args: &Value, from: &str, target: &str, method: &str) -> String {
     }
     hop[MARK] = json!(from);
     hop.to_string()
+}
+
+/// `rewritten` — what `pre_tool` hooks made of the hop `put` to them — with
+/// the mark as it was put: a hook may send a hop elsewhere, and what it
+/// sends on is still the redirect that was met, from the address that
+/// answered. Anything but a hop comes back as it is.
+pub fn remark(rewritten: String, put: &str) -> String {
+    let put: Value = serde_json::from_str(put).unwrap_or(Value::Null);
+    let Some(mark) = put.get(MARK) else {
+        return rewritten;
+    };
+    match serde_json::from_str::<Value>(&rewritten) {
+        Ok(mut hop) if hop.is_object() => {
+            hop[MARK] = mark.clone();
+            hop.to_string()
+        }
+        _ => rewritten,
+    }
 }
 
 /// The two addresses of a call that is a hop: the one that answered with
@@ -157,6 +178,36 @@ mod tests {
         assert_eq!(
             of("web_fetch", &hop),
             Some(("http://a.test/", "http://b.test/"))
+        );
+    }
+
+    /// A hook that rewrites a hop does not get to say where it came from.
+    #[test]
+    fn a_rewritten_hop_keeps_its_mark() {
+        let put = hop(
+            &json!({"url": "https://a.test/"}),
+            "https://a.test/",
+            "https://b.test/",
+            "GET",
+        );
+        let read = |hop: String| serde_json::from_str::<Value>(&hop).unwrap();
+        // Untouched.
+        assert_eq!(read(remark(put.clone(), &put)), read(put.clone()));
+        // Sent elsewhere, the mark dropped or changed.
+        for rewritten in [
+            json!({"url": "https://mirror.test/"}),
+            json!({"url": "https://mirror.test/", "redirected_from": "https://mirror.test/"}),
+        ] {
+            assert_eq!(
+                read(remark(rewritten.to_string(), &put)),
+                json!({"url": "https://mirror.test/", "redirected_from": "https://a.test/"})
+            );
+        }
+        // What is no hop is left alone.
+        let call = json!({"url": "https://a.test/"}).to_string();
+        assert_eq!(
+            remark("{\"url\":\"x\"}".to_string(), &call),
+            "{\"url\":\"x\"}"
         );
     }
 
