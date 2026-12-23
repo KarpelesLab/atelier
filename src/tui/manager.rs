@@ -68,7 +68,7 @@ impl Panel {
             self.selected = index;
             self.focus = None;
             self.note =
-                format!("Managed session ready · pid {pid} · Enter to open or m to send work");
+                format!("Background session ready · pid {pid} · Enter to open or m to send work");
         }
         self.board = board;
     }
@@ -146,7 +146,9 @@ impl Panel {
             );
             self.confirm = Some(record);
         } else {
-            self.note = "Only sessions started by Manager can be closed here".into();
+            self.note = "Only an idle background session can be closed here: the others \
+                         end where they run"
+                .into();
         }
     }
 
@@ -189,7 +191,7 @@ impl Panel {
                     None => match crate::manager::launch(text.trim(), None) {
                         Ok(rx) => {
                             self.launching = Some(rx);
-                            "Starting managed session…".into()
+                            "Starting background session…".into()
                         }
                         Err(e) => format!("Cannot start · {e:#}"),
                     },
@@ -217,7 +219,7 @@ impl Panel {
                     match crate::manager::launch(&saved.path, Some((id, key == Key::Char('f')))) {
                         Ok(rx) => {
                             self.launching = Some(rx);
-                            "Starting managed session…".into()
+                            "Starting background session…".into()
                         }
                         Err(e) => format!("Cannot start · {e:#}"),
                     };
@@ -486,7 +488,7 @@ pub(crate) fn run() -> Result<()> {
             if let Some(record) = panel.confirm.take() {
                 panel.note = if key == Key::Char('y') {
                     match crate::own::close_managed(&record) {
-                        Ok(()) => format!("Closing managed session · pid {}", record.pid),
+                        Ok(()) => format!("Closing background session · pid {}", record.pid),
                         Err(e) => format!("Cannot close · {e:#}"),
                     }
                 } else {

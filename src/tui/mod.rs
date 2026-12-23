@@ -102,8 +102,44 @@ pub(crate) mod manager;
 mod term;
 mod workers;
 
-/// The interface as a remote of a session another atelier owns.
-pub use client::run as remote;
+/// The interface as a remote of the session `live`, which another process
+/// owns, for a terminal that was started for it: to its end, or until the
+/// user leaves — and then the last line says that the session goes on, how
+/// to come back to it and how to end it.
+pub fn remote(live: &crate::own::Live) -> Result<u8> {
+    if client::attend(live)? {
+        eprintln!("{}", left_line(live));
+    }
+    Ok(0)
+}
+
+/// What a terminal that left a session is told of it.
+fn left_line(live: &crate::own::Live) -> String {
+    use crate::own::Kind;
+    let record = &live.record;
+    let pid = record.pid;
+    match record.kind {
+        Kind::Managed => format!(
+            "atelier: left. The session keeps running in the background (pid {pid}): \
+             `atelier` in this directory comes back to it, and `/stop` there ends it \
+             (or x in `atelier manager`, once it is idle)."
+        ),
+        Kind::Terminal | Kind::Repl => {
+            let at = match &record.tty {
+                Some(tty) => format!("pid {pid} on {tty}"),
+                None => format!("pid {pid}"),
+            };
+            format!(
+                "atelier: left. The session goes on where it runs ({at}): `atelier --attach` \
+                 in this directory comes back to it, and quitting there ends it."
+            )
+        }
+        Kind::Print | Kind::Serve | Kind::Acp => format!(
+            "atelier: left. The session goes on, run by its program (pid {pid}): \
+             `atelier --attach` in this directory comes back to its questions."
+        ),
+    }
+}
 /// The terminal window's size, for `atelier doctor`.
 pub use term::size as window_size;
 
@@ -170,10 +206,27 @@ enum Front {
 
 /// Drive a session with a terminal, or a plain line REPL on pipes.
 pub fn run(session: Session) -> Result<()> {
-    run_session(session, false)
+    run_session(session, None)
 }
 
-pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
+/// How a session is run in a process that has no terminal and no input of
+/// its own (see `manager::host`): its front ends are the remotes that
+/// attach.
+pub(crate) struct Hosted<'a> {
+    /// Called once the session takes remotes, to tell whoever started the
+    /// process; an error from it ends the session there.
+    pub up: &'a mut dyn FnMut() -> Result<()>,
+    /// What the start had to say that nobody was there to read — the
+    /// starter shows no terminal — for the first front end that does:
+    /// `None` when the starter reads this process's stderr, and is told
+    /// there.
+    pub notes: Option<Vec<String>>,
+}
+
+/// [`run`] — or, with `hosted`, the session of a process without a
+/// terminal ([`Hosted`]).
+pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> Result<()> {
+    let managed = hosted.is_some();
     let front = if managed {
         Front::Managed
     } else if io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -197,16 +250,31 @@ pub(crate) fn run_session(mut session: Session, managed: bool) -> Result<()> {
     r.front = front;
     let mut turn: u32 = 0;
     r.status = build_status(&session, turn);
+    // With no screen of its own, what the servers say as they connect is
+    // for whoever started the process — which shows its stderr until the
+    // session is up, so they connect first — or else for the first front
+    // end.
+    let mut hosted = hosted;
+    if let Some(hosted) = &mut hosted {
+        for line in session.connect_configured_mcp() {
+            match &mut hosted.notes {
+                Some(notes) => notes.push(line),
+                None => eprintln!("{line}"),
+            }
+        }
+    }
     // A session this process owns is shared with the remotes that attach
     // to it (see `host`), from before the first line is on the screen: what
     // one asks while the servers connect waits for the loop below.
     host::publish(&session);
     remote::serve();
-    if managed {
-        let _ = writeln!(io::stdout(), "{}", serde_json::json!({"ready":true}));
-        let _ = io::stdout().flush();
+    if let Some(hosted) = hosted {
+        (hosted.up)()?;
+        r.greeting = hosted.notes.unwrap_or_default();
     }
-    if front == Front::Repl {
+    if managed {
+        // Nothing to draw, and the servers are connected.
+    } else if front == Front::Repl {
         agent::start_repl(&mut session);
     } else {
         r.push_line("atelier — /help for commands, /quit to exit".into(), true);
@@ -549,10 +617,23 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
                 r.status = build_status(session, turn);
                 r.refresh()?;
             }
-            if let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice) {
+            // (With no screen of its own a notice waits for a front end
+            // to be told to, and so does what the start had to say.)
+            let heard = r.front != Front::Managed || remote::viewers() > 0;
+            if heard && !r.greeting.is_empty() {
+                for line in std::mem::take(&mut r.greeting) {
+                    remote::event("info", || events::text(&line));
+                }
+            }
+            if heard
+                && let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice)
+            {
                 if r.front == Front::Repl {
                     eprintln!("{notice}");
                 } else {
+                    if r.front == Front::Managed {
+                        remote::event("notice", || events::text(&notice));
+                    }
                     r.push_line(format!("! {notice}"), true);
                     r.refresh()?;
                 }
@@ -812,15 +893,17 @@ fn pump(
             }
             None => {}
         }
-        // The session is being taken over (see `own`): the turn stops as
-        // on Ctrl-C, and the loop that started it leaves once it has.
+        // The session is being taken over, or was asked to end (see
+        // `own`): the turn stops as on Ctrl-C, and the loop that started it
+        // leaves once it has.
         if crate::own::yielding().is_some() {
             if !r.stop.swap(true, Ordering::Relaxed) {
                 r.commit_pending_if_any();
-                r.push_line(
-                    "! stopping: another atelier is taking this session over".into(),
-                    true,
-                );
+                let why = match crate::own::stopped() {
+                    true => "! stopping: the session was asked to end (/stop)",
+                    false => "! stopping: another atelier is taking this session over",
+                };
+                r.push_line(why.into(), true);
             }
             // Nobody is left to answer what the turn waits on.
             if std::mem::take(&mut r.approval_pending) {
@@ -1240,6 +1323,9 @@ struct Renderer {
     /// How the turn that just ended failed, if it did: for what the
     /// remotes are told of its end.
     turn_error: Option<String>,
+    /// What a session without a terminal had to say as it started, kept
+    /// for the first front end that shows it (see [`Hosted`]).
+    greeting: Vec<String>,
 }
 
 impl Renderer {
@@ -1263,6 +1349,7 @@ impl Renderer {
             keys: Arc::new(Mutex::new(Vec::new())),
             inbox: VecDeque::new(),
             turn_error: None,
+            greeting: Vec::new(),
         }
     }
 

@@ -50,6 +50,11 @@ pub fn attached() -> usize {
     hub().map_or(0, |hub| hub.remotes())
 }
 
+/// How many of them show the session as a terminal does, to somebody.
+pub fn viewers() -> usize {
+    hub().map_or(0, |hub| hub.viewers())
+}
+
 /// Leave the session as it is now, for what remotes are answered without
 /// it (`session/status`, `session/history`, `initialize`).
 pub fn publish(snapshot: impl FnOnce() -> Snapshot) {

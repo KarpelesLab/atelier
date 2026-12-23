@@ -24,6 +24,9 @@
 //!   the owner's terminal (`command/input`).
 //! - **Ctrl-D**, `/quit`, `/detach` or closing the terminal leave. The
 //!   session is not this terminal's: it and everything in it go on.
+//! - **`/stop`** ends the session for everybody (`session/stop`): what
+//!   quitting at the owner's own terminal does, in the middle of a turn
+//!   too.
 //! - **When the owner ends**, this says how and exits. The saved session is
 //!   there for `atelier --continue`.
 
@@ -64,6 +67,8 @@ enum Sent {
     Interrupt,
     /// `session/status`, asked to redraw the strip.
     Status,
+    /// `session/stop`: the owner's answer is the session closing.
+    Stop,
 }
 
 /// The connection to the owner, and what this remote knows of the session.
@@ -268,6 +273,13 @@ pub(super) fn message(live: &Live, turn: Option<u64>, text: &str) -> Result<()> 
 /// leaves or the owner ends. The exit status: 0, the session's fate being
 /// the owner's.
 pub fn run(live: &Live) -> Result<u8> {
+    attend(live).map(|_| 0)
+}
+
+/// [`run`], telling how it ended: whether the user left a session that
+/// goes on (`false`: the session ended, or left this remote, and the last
+/// line said how).
+pub(super) fn attend(live: &Live) -> Result<bool> {
     let mut link = open(live, true)?;
     let history = link.call("session/history", json!({ "limit": HISTORY }))?;
 
@@ -286,7 +298,7 @@ pub fn run(live: &Live) -> Result<u8> {
             true,
         );
         r.push_line(
-            "/help for commands · Ctrl-D leaves this remote, and the session goes on".into(),
+            "/help for commands · Ctrl-D leaves, and the session goes on · /stop ends it".into(),
             true,
         );
     }
@@ -298,10 +310,10 @@ pub fn run(live: &Live) -> Result<u8> {
     r.commit_pending_if_any();
     r.refresh()?;
     drop(guard);
-    if let Some(line) = left {
+    if let Some(line) = &left {
         eprintln!("{line}");
     }
-    Ok(0)
+    Ok(left.is_none())
 }
 
 /// The conversation so far, as the transcript would have it.
@@ -500,6 +512,15 @@ fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
         r.push_line(format!("{PROMPT}{line}"), false);
         return Next::Leave(None);
     }
+    // Ending the session is asked of its owner, at once: a turn that is
+    // running is stopped with it. The owner's answer is the session
+    // closing on every front end (`session/closed`), this one included.
+    if command == Some("/stop") {
+        r.push_line(format!("{PROMPT}{line}"), false);
+        r.push_line("! stopping the session…".into(), true);
+        link.request("session/stop", json!({}), Sent::Stop);
+        return Next::Stay;
+    }
     // A command needs the session, which is the turn's: it waits for the
     // turn's end, and so does what is typed behind it. So does anything
     // typed before the owner has said what the last line was.
@@ -657,6 +678,18 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                     "another atelier ({}) took the session over: this remote has ended.",
                     params["by"].as_str().unwrap_or("?")
                 ),
+                // `/stop`, here or at another front end.
+                Some("stopped") => {
+                    let by = params["by"].as_str().unwrap_or_default();
+                    let at = match by == link.me {
+                        true => String::new(),
+                        false => format!(" at {}", whose(by)),
+                    };
+                    format!(
+                        "the session was stopped{at}: it has ended, with what it was running. \
+                         `atelier --continue` picks the saved session up here."
+                    )
+                }
                 _ if link.request_only => format!("The session of {} ended.", link.owner),
                 _ => format!(
                     "the atelier that owned the session ({}) has quit: this remote has ended. \

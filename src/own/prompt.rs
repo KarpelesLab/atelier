@@ -73,7 +73,7 @@ pub(super) fn describe(live: &Live) -> Vec<String> {
     let client = live.status.as_ref().and_then(|s| s["client"].as_str());
     let what = match record.kind {
         Kind::Terminal => "the terminal interface".to_string(),
-        Kind::Managed => "Atelier Manager".to_string(),
+        Kind::Managed => "a background session".to_string(),
         Kind::Repl => "the line REPL".to_string(),
         Kind::Print if live.requests_only() => "a --print --manager-requests run".to_string(),
         Kind::Print => "a --print --continue run".to_string(),
@@ -128,12 +128,18 @@ pub(super) enum Asked {
     Gone,
 }
 
-/// Ask the user what to do about `live`. `gone` is asked now and then
-/// whether there is still anything to ask about.
-pub(super) fn ask(live: &Live, gone: &mut dyn FnMut() -> bool) -> Result<Asked> {
+/// Ask the user what to do about `live`. `note`: a line more to read
+/// before choosing. `gone` is asked now and then whether there is still
+/// anything to ask about.
+pub(super) fn ask(
+    live: &Live,
+    note: Option<&str>,
+    gone: &mut dyn FnMut() -> bool,
+) -> Result<Asked> {
     let choices = choices(live);
     let mut intro = vec!["A session is already running in this directory:".to_string()];
     intro.extend(describe(live).into_iter().map(|l| format!("  {l}")));
+    intro.extend(note.map(|note| format!("  {note}")));
     if !choices.contains(&Choice::Attach) {
         let why = match live.record.kind {
             Kind::Terminal | Kind::Repl | Kind::Managed if cfg!(tui) => {
@@ -142,7 +148,7 @@ pub(super) fn ask(live: &Live, gone: &mut dyn FnMut() -> bool) -> Result<Asked> 
             Kind::Terminal | Kind::Repl | Kind::Managed => {
                 "this build has no terminal interface to be a remote with"
             }
-            _ => "only terminal, REPL and managed sessions take remotes",
+            _ => "only terminal, REPL and background sessions take remotes",
         };
         intro.push(format!("  (remote control is not offered: {why})"));
     }

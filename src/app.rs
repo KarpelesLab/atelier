@@ -43,15 +43,15 @@ const HELPERS: [&str; 4] = [
 /// call this first thing in `main` with the arguments (less the program's
 /// name). When they are one of atelier's own helper invocations — atelier
 /// starts copies of the running program for the coordinator, the local
-/// model's server, the Claude relay, the sandbox and subagents that run as
-/// processes — it runs it and gives
+/// model's server, the Claude relay, the sandbox, subagents that run as
+/// processes and the session a terminal shows (`manager --host`) — it runs
+/// it and gives
 /// the exit status to leave with; otherwise `None`, and the program goes
 /// on. The alternative is [`set_helper_exe`].
 pub fn helper(args: &[String]) -> Option<ExitCode> {
     let first = args.first()?;
-    HELPERS
-        .contains(&first.as_str())
-        .then(|| exit_code(run(args)))
+    let host = first == "manager" && args.get(1).is_some_and(|a| a == "--host");
+    (host || HELPERS.contains(&first.as_str())).then(|| exit_code(run(args)))
 }
 
 static HELPER_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -211,8 +211,26 @@ pub fn run(args: &[String]) -> Result<u8> {
     if let Some(mode) = cli.mode {
         settings_api::mode_from_flag(mode);
     }
-    // Daily check for a newer release, in the background (official builds).
-    update::spawn_background_check();
+    // Daily check for a newer release, in the background (official builds)
+    // — but not from a terminal that only shows a session: the process
+    // the session runs in checks, and has front ends to tell.
+    let at_terminal = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
+    #[cfg(all(unixlike, tui))]
+    let front_end = at_terminal
+        && sub.is_none()
+        && cli.print.is_none()
+        && cli.serve.is_none()
+        && cli.acp.is_none()
+        && cli.listen.is_none()
+        && !(cli.foreground || foreground_from_env());
+    #[cfg(not(all(unixlike, tui)))]
+    let front_end = false;
+    if !front_end {
+        update::spawn_background_check();
+    }
     // `atelier serve --listen …`: sessions for whoever connects, each an
     // `atelier serve` of its own (see `listen`). No session is opened here.
     if let Some(opts) = cli.listen {
@@ -268,10 +286,6 @@ pub fn run(args: &[String]) -> Result<u8> {
     // `--continue`: a listener gives every connection a session, several
     // at once).
     let root = std::env::current_dir()?;
-    let at_terminal = {
-        use std::io::IsTerminal;
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-    };
     let owning = match (&sub, &cli.print, &cli.serve) {
         (Some(_), ..) => None,
         (None, Some(_), _) => (cli.resume || cli.manager_requests).then_some(own::Kind::Print),
@@ -280,6 +294,16 @@ pub fn run(args: &[String]) -> Result<u8> {
         (None, None, None) if cfg!(tui) && at_terminal => Some(own::Kind::Terminal),
         (None, None, None) => Some(own::Kind::Repl),
     };
+    // At a terminal the session runs in a process of its own, and this one
+    // is a front end of it (see `background`) — unless it is to run here.
+    #[cfg(all(unixlike, tui))]
+    if front_end {
+        if let Some(code) = background(&root, &cli)? {
+            return Ok(code);
+        }
+        // The session is this process's after all.
+        update::spawn_background_check();
+    }
     let mut resume = cli.resume;
     if let Some(kind) = owning {
         let interactive = at_terminal && matches!(kind, own::Kind::Terminal | own::Kind::Repl);
@@ -357,17 +381,110 @@ pub fn run(args: &[String]) -> Result<u8> {
     finish(result).map(|()| 0)
 }
 
+/// `ATELIER_FOREGROUND` set to a yes: every interactive session of this
+/// environment runs in its terminal's own process, as `--foreground` has
+/// one run.
+#[cfg(all(unixlike, tui))]
+fn foreground_from_env() -> bool {
+    std::env::var(ENV_FOREGROUND).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// The environment's `--foreground`.
+#[cfg(all(unixlike, tui))]
+const ENV_FOREGROUND: &str = "ATELIER_FOREGROUND";
+
+/// The interactive interface at a terminal, when the session is not this
+/// process's to run: the directory's session lives in a background process
+/// of its own (see `manager::host`), which outlives this terminal, and
+/// this is one of its front ends. One that is running is joined; with none
+/// the host is started — with the flags that shape a session — and then
+/// joined. Returns the exit status, or `None` when no background session
+/// can be had here and the session is to run in this process after all.
+#[cfg(all(unixlike, tui))]
+fn background(root: &std::path::Path, cli: &cli::Cli) -> Result<Option<u8>> {
+    let flags = cli.session_args();
+    loop {
+        match own::front(root, cli.live, cli.saved.is_some())? {
+            own::Front::Foreground => return Ok(None),
+            own::Front::Exit(code) => return Ok(Some(code)),
+            own::Front::Attach(live) => {
+                // A session that is running is what it is: said, so that
+                // `--mode plan` is not believed to be in force.
+                let shaping: Vec<&str> = flags
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|flag| *flag != "--continue")
+                    .collect();
+                if !shaping.is_empty() {
+                    eprintln!(
+                        "atelier: joining the session already running here (pid {}): `{}` \
+                         applies to a session that starts, not to this one. /mode, /model and \
+                         /resume change it from inside; /stop ends it.",
+                        live.record.pid,
+                        shaping.join(" ")
+                    );
+                }
+                return attach(&live).map(Some);
+            }
+            own::Front::Host { take_over } => {
+                let mut args = flags.clone();
+                if take_over {
+                    args.push("--take-over".to_string());
+                    // "Continue its session here", even if the owner ends
+                    // by itself before it is stopped.
+                    if cli.saved.is_none() && !cli.resume {
+                        args.push("--continue".to_string());
+                    }
+                }
+                match manager::start(root, &args)? {
+                    manager::Started::Ready(pid) => match own::find(root)? {
+                        Some(live) if live.record.pid == pid => {
+                            return attach(&live).map(Some);
+                        }
+                        // It ended, or was taken, in the moment between:
+                        // looked at again.
+                        _ => {}
+                    },
+                    manager::Started::InUse => {}
+                    manager::Started::Exit(code) => return Ok(Some(code)),
+                    manager::Started::Unavailable(why) => {
+                        eprintln!(
+                            "atelier: no background session can be started here ({why}): the \
+                             session runs in this terminal, and ends with it."
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Start a local model if requested by a flag or the resolved backend.
 /// An unattended download needs prior consent.
-pub fn with_local(mut session: agent::Session, flag: bool) -> Result<agent::Session> {
+pub fn with_local(session: agent::Session, flag: bool) -> Result<agent::Session> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        // Someone is there to say yes to a download.
+        with_local_asking(session, flag, &mut agent::StdoutUi::new())
+    } else {
+        with_local_asking(session, flag, &mut Quiet)
+    }
+}
+
+/// [`with_local`], with what it has to say and ask put to `ui`.
+pub(crate) fn with_local_asking(
+    mut session: agent::Session,
+    flag: bool,
+    ui: &mut dyn agent::Ui,
+) -> Result<agent::Session> {
     if flag || session.config().start_local {
-        use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            // Someone is there to say yes to a download.
-            session.use_local(&mut agent::StdoutUi::new())?;
-        } else {
-            session.use_local(&mut Quiet)?;
-        }
+        session.use_local(ui)?;
     }
     Ok(session)
 }
@@ -400,6 +517,26 @@ pub(crate) fn open_selected(
     local: bool,
     saved: Option<&str>,
 ) -> Result<agent::Session> {
+    let backend = selected_backend(backend, saved)?;
+    with_local(open(backend, mode, None, false)?, local)
+}
+
+/// [`open_selected`], with what starting the local model has to say and
+/// ask put to `ui`: for a session whose terminal is another process's.
+#[cfg(all(unixlike, tui))]
+pub(crate) fn open_selected_asking(
+    backend: Option<&str>,
+    mode: Option<permissions::Mode>,
+    local: bool,
+    saved: Option<&str>,
+    ui: &mut dyn agent::Ui,
+) -> Result<agent::Session> {
+    let backend = selected_backend(backend, saved)?;
+    with_local_asking(open(backend, mode, None, false)?, local, ui)
+}
+
+/// The backend asked for, else the one of the saved conversation `saved`.
+fn selected_backend(backend: Option<&str>, saved: Option<&str>) -> Result<Option<&'static str>> {
     let saved_backend = saved
         .map(|id| {
             session::archive::Archive::at(&std::env::current_dir()?)?
@@ -407,13 +544,15 @@ pub(crate) fn open_selected(
                 .map(|book| book.info.backend)
         })
         .transpose()?;
-    let backend = backend.or_else(|| {
-        saved_backend.as_deref().map(|name| match name {
-            "codex" | "claude" | "local" => name,
-            _ => "openai",
-        })
-    });
-    with_local(open(backend, mode, None, false)?, local)
+    let named = |name: &str| match name {
+        "codex" => "codex",
+        "claude" => "claude",
+        "local" => "local",
+        _ => "openai",
+    };
+    Ok(backend
+        .map(named)
+        .or_else(|| saved_backend.as_deref().map(named)))
 }
 
 /// Open a session with automatic backend selection unless Claude is requested.

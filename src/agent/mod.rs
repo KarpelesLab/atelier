@@ -439,7 +439,14 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/unsubscribe <topic>", "stop receiving a topic"),
     ("/clear", "(no-op: scrollback is append-only)"),
-    ("/quit", "exit (also Ctrl-D on an empty input)"),
+    (
+        "/quit",
+        "leave (also Ctrl-D on an empty input): a session in the\nbackground keeps running, one in this terminal ends",
+    ),
+    (
+        "/stop",
+        "end the session, with its turn, jobs and agents; it is saved",
+    ),
 ];
 
 /// Interpret one line of input: run it if it is a slash command (rendering
@@ -530,7 +537,10 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
     };
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
     match cmd {
-        "/quit" | "/exit" => {
+        // (From a terminal attached to a session in the background, `/quit`
+        // leaves and `/stop` ends the session: neither gets here. Where
+        // the session is the terminal's own, ending it is quitting.)
+        "/quit" | "/exit" | "/stop" => {
             if session.confirm_quit(ui) {
                 return Dispatch::Quit;
             }

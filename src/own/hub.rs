@@ -309,8 +309,11 @@ enum Sharing {
 struct State {
     /// A turn is in progress (as the session itself says, whoever drives).
     turn: bool,
-    /// Who took the session over.
+    /// Who took the session over — or, with `stopped`, asked it to end.
     yielding: Option<String>,
+    /// The session was asked to end (`session/stop`), not taken over: it
+    /// lets go the same way, and nobody is waiting for it.
+    stopped: bool,
     agents: Option<Box<dyn Fn() -> usize + Send + Sync>>,
     client: Option<String>,
     on_yield: Vec<Arc<Hook>>,
@@ -535,7 +538,7 @@ impl Hub {
             "owner/status" => return Ok(Accepted::Reply(self.status())),
             "managed/close" => {
                 if self.record.kind != super::Kind::Managed || json!(self.record) != *params {
-                    return Err(Failure::params("the selected managed session is gone"));
+                    return Err(Failure::params("the selected background session is gone"));
                 }
                 let status = self.status();
                 let mut state = lock(&self.state);
@@ -562,9 +565,24 @@ impl Hub {
             }
             "session/yield" => {
                 let by = params["by"].as_str().unwrap_or("another process");
-                self.yield_to(by);
+                self.yield_to(by, false);
                 let grace = super::YIELD_GRACE.as_millis() as u64;
                 return Ok(Accepted::Reply(json!({ "grace_ms": grace })));
+            }
+            // A front end ends the session it is attached to: what quitting
+            // at the owner's own terminal does, from any of them, and in
+            // the middle of a turn too. Not for one that may only answer
+            // requests (refused above), nor for a connection that has not
+            // attached: that one takes the session over, or leaves it.
+            "session/stop" => {
+                if *attached != Sharing::Full {
+                    return Err(Failure::new(code::NOT_INITIALIZED, "initialize first"));
+                }
+                // Answered before the session closes on everybody.
+                let grace = super::YIELD_GRACE.as_millis() as u64;
+                remote.respond(id, json!({ "grace_ms": grace }));
+                self.yield_to(&origin(Some(remote.id())), true);
+                return Ok(Accepted::Later);
             }
             "initialize" => return self.attach(remote, attached, id, params),
             _ => {}
@@ -746,7 +764,10 @@ impl Hub {
             ));
         }
         if state.yielding.is_some() {
-            let why = "the session is being taken over";
+            let why = match state.stopped {
+                true => "the session is stopping",
+                false => "the session is being taken over",
+            };
             return Err(Failure::new(code::NO_REMOTE, why));
         }
         let full = state.sharing == Sharing::Full;
@@ -893,18 +914,21 @@ impl Hub {
         })
     }
 
-    /// The session was asked for by `by`: note it, wake the interface, and
-    /// see to it that the process ends even if the interface never lets go.
-    fn yield_to(self: &Arc<Self>, by: &str) {
+    /// The session was asked for by `by` — or, with `stopped`, asked by it
+    /// to end: note it, wake the interface, and see to it that the process
+    /// ends even if the interface never lets go.
+    fn yield_to(self: &Arc<Self>, by: &str, stopped: bool) {
         let hooks = {
             let mut state = lock(&self.state);
             if state.yielding.is_some() {
                 return;
             }
             state.yielding = Some(by.to_string());
+            state.stopped = stopped;
             state.on_yield.clone()
         };
-        self.close_remotes("taken_over", Some(by));
+        let reason = if stopped { "stopped" } else { "taken_over" };
+        self.close_remotes(reason, Some(by));
         for hook in hooks {
             hook();
         }
@@ -950,6 +974,12 @@ impl Hub {
         lock(&self.state).yielding.clone()
     }
 
+    /// Whether what [`yielding`](Self::yielding) reports is a request to
+    /// end the session rather than to hand it over.
+    pub(super) fn stopped(&self) -> bool {
+        lock(&self.state).stopped
+    }
+
     pub(super) fn on_yield(&self, hook: Hook) {
         lock(&self.state).on_yield.push(Arc::new(hook));
     }
@@ -984,7 +1014,7 @@ impl Hub {
 fn describe_kind(kind: super::Kind) -> &'static str {
     match kind {
         super::Kind::Terminal => "a terminal interface that is not up yet",
-        super::Kind::Managed => "a managed session that is starting or closing",
+        super::Kind::Managed => "a background session that is starting or closing",
         super::Kind::Repl => "the line REPL",
         super::Kind::Print => "a --print run",
         super::Kind::Serve => "atelier serve",
@@ -1028,6 +1058,12 @@ impl Hub {
     /// How many remotes are attached.
     pub(super) fn remotes(&self) -> usize {
         lock(&self.state).remotes.len()
+    }
+
+    /// How many of them show the session as a terminal does: somebody is
+    /// reading, where one that only sends a message and goes is not.
+    pub(super) fn viewers(&self) -> usize {
+        lock(&self.state).targets(true).len()
     }
 
     /// Leave the session as it is now, for what is answered without it.

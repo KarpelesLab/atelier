@@ -253,6 +253,9 @@ impl std::ops::Deref for Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        // A session in the background outlives the terminal that started
+        // it, by design: none outlives its test, passed or not.
+        end_ateliers_in(&self.0);
         // The test's coordinator goes with it, passed or not.
         stop_coordinator(&self.0);
         if thread::panicking() {
@@ -340,6 +343,7 @@ fn atelier(base_url: &str, cwd: &Path, args: &[&str]) -> Command {
         .env("HOME", cwd.with_extension("home"))
         .env("TERM", "xterm")
         .env_remove("ATELIER_NO_COORDINATOR")
+        .env_remove("ATELIER_FOREGROUND")
         .env_remove("ATELIER_COORDINATOR_WAKE")
         .env_remove("ATELIER_TRUST_HOOKS")
         .env_remove("ATELIER_TRUST_PROJECT")
@@ -414,6 +418,25 @@ fn ateliers_in(dir: &Path) -> Vec<u32> {
         }
     }
     found
+}
+
+/// Kill every atelier still running in `dir`, and what each started: a
+/// session's background process is the leader of a process group of its
+/// own.
+fn end_ateliers_in(dir: &Path) {
+    let left = ateliers_in(dir);
+    for pid in &left {
+        for target in [format!("-{pid}"), pid.to_string()] {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while left.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // ------------------------------------------------- a process on pipes
@@ -628,9 +651,12 @@ impl Term {
         Term::spawn(atelier(&mock.base_url(), dir, args))
     }
 
-    /// The terminal interface in `dir`, up and the session its.
+    /// The terminal interface in `dir`, up and the session its: run in
+    /// the terminal's own process (`--foreground`), not in the background.
     fn owner(mock: &Mock, dir: &Path, args: &[&str]) -> Term {
-        let term = Term::start(mock, dir, args);
+        let mut all = vec!["--foreground"];
+        all.extend_from_slice(args);
+        let term = Term::start(mock, dir, &all);
         wait_owner(dir, term.pid());
         term.wait_for("/help for commands");
         term
@@ -953,7 +979,7 @@ fn starting_and_quitting_leaves_the_directory_as_it_was() {
     let dir = project("clean");
     let mut repl = Piped::repl(&mock, &dir, &[]);
     assert_eq!(repl.finish(), 0, "{}", repl.stderr());
-    let mut term = Term::start(&mock, &dir, &[]);
+    let mut term = Term::start(&mock, &dir, &["--foreground"]);
     term.wait_for("/help for commands");
     wait_owner(&dir, term.pid());
     term.line("/quit");
@@ -1945,7 +1971,7 @@ fn take_over_from_the_question_leaves_the_old_terminal_a_line() {
         state_dir(&dir).join("session.json").exists()
     });
 
-    let mut next = Term::start(&mock, &dir, &[]);
+    let mut next = Term::start(&mock, &dir, &["--foreground"]);
     next.wait_for("(answer with a number)");
     next.line("take over");
     assert_eq!(owner.exit(), 0);
@@ -1966,7 +1992,8 @@ fn take_over_from_the_question_leaves_the_old_terminal_a_line() {
 }
 
 /// The owner ends while the question is on the screen: there is nothing
-/// left to ask about, and the newcomer starts as on any other day.
+/// left to ask about, and the newcomer starts as on any other day — its
+/// session in the background, and this terminal on it.
 #[test]
 fn the_owner_ending_while_the_question_is_up_starts_normally() {
     let mock = echo();
@@ -1980,11 +2007,13 @@ fn the_owner_ending_while_the_question_is_up_starts_normally() {
         owner.pid()
     ));
     next.wait_for("/help for commands");
-    wait_owner(&dir, next.pid());
+    let host = background(&dir);
+    assert_ne!(host, next.pid());
     next.line("say hi");
     next.wait_for("re: hi");
-    next.line("/quit");
+    next.line("/stop");
     assert_eq!(next.exit(), 0);
+    wait_until("the session to have ended", || !alive(host));
 }
 
 /// A terminal interface in the middle of a turn that will not stop — the
@@ -2373,7 +2402,7 @@ fn an_approval_is_put_to_all_and_answered_by_the_first() {
         true => answer("done"),
     });
     let dir = project("approve");
-    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    let mut cmd = atelier(&mock.base_url(), &dir, &["--foreground"]);
     cmd.env_remove("ATELIER_APPROVE");
     let mut owner = Term::spawn(cmd);
     wait_owner(&dir, owner.pid());
@@ -2728,7 +2757,7 @@ fn remote_control_makes_a_second_terminal_of_the_same_session() {
         let status = coordinator(&coord, "status");
         status.lines().skip(1).filter(|l| l.contains(" — ")).count()
     };
-    let mut owner = Term::spawn(joined(&[]));
+    let mut owner = Term::spawn(joined(&["--foreground"]));
     wait_owner(&dir, owner.pid());
     owner.wait_for("/help for commands");
     owner.line("say one");
@@ -2833,7 +2862,7 @@ fn a_remote_terminal_answers_steers_and_stops() {
         ))
     });
     let dir = project("answers");
-    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    let mut cmd = atelier(&mock.base_url(), &dir, &["--foreground"]);
     cmd.env_remove("ATELIER_APPROVE");
     let mut owner = Term::spawn(cmd);
     wait_owner(&dir, owner.pid());
@@ -3020,7 +3049,7 @@ fn attach_needs_an_owner_that_takes_remotes() {
     let mut remote = Term::start(&mock, &dir, &["--attach"]);
     assert_eq!(remote.exit(), EXIT_IN_USE);
     // The PTY reader may still be draining the child's last output.
-    remote.wait_for("it takes no remote. Attach to a terminal, REPL or managed session");
+    remote.wait_for("it takes no remote. Attach to a terminal, REPL or background session");
     let said = remote.text();
     assert!(
         said.contains(&format!("pid {}", owner.piped.pid())),
@@ -3037,7 +3066,7 @@ fn attach_needs_an_owner_that_takes_remotes() {
     );
     assert!(
         asked.contains(
-            "(remote control is not offered: only terminal, REPL and managed sessions take remotes)"
+            "(remote control is not offered: only terminal, REPL and background sessions take remotes)"
         ),
         "{asked}"
     );
@@ -3053,7 +3082,7 @@ fn attach_needs_an_owner_that_takes_remotes() {
     owner.result("shutdown", json!({}));
     assert_eq!(owner.piped.exit(), 0);
 
-    let mut alone = Term::start(&mock, &dir, &["--attach"]);
+    let mut alone = Term::start(&mock, &dir, &["--attach", "--foreground"]);
     alone.wait_for("/help for commands");
     wait_owner(&dir, alone.pid());
     alone.line("/quit");
@@ -3376,7 +3405,7 @@ fn manager_opens_a_waiting_approval_and_leaves_the_decision_to_the_user() {
         true => answer("done"),
     });
     let dir = project("decision");
-    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    let mut cmd = atelier(&mock.base_url(), &dir, &["--foreground"]);
     cmd.env_remove("ATELIER_APPROVE");
     let mut owner = Term::spawn(cmd);
     owner.wait_for("/help for commands");
@@ -3425,7 +3454,7 @@ fn manager_launches_a_session_that_survives_the_dashboard_and_closes_only_when_i
     let mut first = Term::start(&mock, &dir, &["manager"]);
     first.wait_for("Atelier Manager");
     first.keys(b"n\r");
-    first.wait_for("Managed session ready");
+    first.wait_for("Background session ready");
     let owner = record(&dir).unwrap();
     assert_eq!(owner["kind"], "managed");
     first.keys(b"n\r");
@@ -3456,7 +3485,7 @@ fn manager_launches_a_session_that_survives_the_dashboard_and_closes_only_when_i
     second.keys(b"x");
     second.wait_for("y confirm");
     second.keys(b"y");
-    second.wait_for("Closing managed session");
+    second.wait_for("Closing background session");
     wait_until("managed project released", || record(&dir).is_none());
     second.keys(b"q");
     assert_eq!(second.exit(), 0);
@@ -3479,7 +3508,7 @@ fn manager_can_leave_a_question_pending_and_answer_it_on_return() {
     let mut first = Term::start(&mock, &dir, &["manager"]);
     first.wait_for("Atelier Manager");
     first.keys(b"n\r");
-    first.wait_for("Managed session ready");
+    first.wait_for("Background session ready");
     first.line("mprojects");
     first.wait_for("Select a project");
     first.keys(b"xy");
@@ -3496,7 +3525,7 @@ fn manager_can_leave_a_question_pending_and_answer_it_on_return() {
     next.keys(b"\x04");
     next.wait_for("Last reply   selected project ready");
     next.keys(b"xy");
-    next.wait_for("Closing managed session");
+    next.wait_for("Closing background session");
     wait_until("managed session gone", || record(&dir).is_none());
     next.keys(b"q");
     assert_eq!(next.exit(), 0);
@@ -3536,7 +3565,7 @@ read -r line
     let mut term = Term::spawn(cmd);
     term.wait_for("Atelier Manager");
     term.line(&format!("n{}", dir.display()));
-    term.wait_for("Managed session ready");
+    term.wait_for("Background session ready");
     term.line("minspect");
     term.wait_for("Last reply   detached reply");
     let view = board(&mock, &dir);
@@ -3554,7 +3583,7 @@ read -r line
     term.keys(b"\x04");
     term.wait_for("Back in Manager");
     term.keys(b"xy");
-    term.wait_for("Closing managed session");
+    term.wait_for("Closing background session");
     wait_until("Codex project released", || record(&dir).is_none());
     term.keys(b"q");
     assert_eq!(term.exit(), 0);
@@ -3589,7 +3618,7 @@ fn manager_cli_round_trip(
     let mut first = Term::spawn(cmd);
     first.wait_for("Atelier Manager");
     first.keys(b"n\r");
-    first.wait_for("Managed session ready");
+    first.wait_for("Background session ready");
     let owner = record(dir).expect("managed owner");
     assert_eq!(owner["kind"], "managed");
     first.line("mDo not use tools. Reply with just the word ORCHID.");
@@ -3629,7 +3658,7 @@ fn manager_cli_round_trip(
     next.keys(b"\x04");
     next.wait_for("Back in Manager");
     next.keys(b"xy");
-    next.wait_for("Closing managed session");
+    next.wait_for("Closing background session");
     wait_until("managed CLI project released", || record(dir).is_none());
     next.keys(b"q");
     assert_eq!(next.exit(), 0);
@@ -3776,7 +3805,7 @@ fn manager_history_picker_can_fork_a_saved_session_without_changing_the_source()
     term.wait_for("Saved conversations");
     term.wait_for("savedviolet");
     term.keys(b"f");
-    term.wait_for("Managed session ready");
+    term.wait_for("Background session ready");
     let id = board(&mock, &dir)["sessions"][0]["conversation_id"].clone();
     assert!(id.is_string() && id != original);
     term.line("mbranchviolet");
@@ -3789,7 +3818,7 @@ fn manager_history_picker_can_fork_a_saved_session_without_changing_the_source()
     );
     assert!(all.iter().any(|s| s["id"] == original && s["turns"] == 1));
     term.keys(b"xy");
-    term.wait_for("Closing managed session");
+    term.wait_for("Closing background session");
     wait_until("managed project released", || record(&dir).is_none());
     term.keys(b"q");
     assert_eq!(term.exit(), 0);
@@ -3930,4 +3959,442 @@ fn manager_timeout_refuses_an_unanswered_headless_approval() {
     assert_eq!(run.exit(), 0);
     assert!(mock.body(1).contains("denied"), "{}", mock.body(1));
     assert!(!dir.join("result").exists());
+}
+
+// ============================================ a session in the background
+
+/// The process hosting the background session of `dir`, once the session
+/// is its: its pid.
+fn background(dir: &Path) -> u32 {
+    let mut host = 0;
+    wait_until("a background session to own the directory", || {
+        record(dir).is_some_and(|owner| {
+            host = owner["pid"].as_u64().unwrap_or(0) as u32;
+            owner["kind"] == "managed"
+        })
+    });
+    host
+}
+
+/// The process group of `pid`.
+fn group_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command's name: its state, its parent, its group.
+    let rest = stat.rsplit(')').next()?;
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// What a session's process wrote while starting, and nobody took away.
+fn startup_logs(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(coord_dir(dir)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("host-"))
+        .collect()
+}
+
+/// Plain `atelier` at a terminal: the session starts in a process of its
+/// own, in the background, and the terminal is a front end of it. Leaving
+/// — Ctrl-D, `/quit`, or the terminal closing — ends nothing, and says so;
+/// `atelier` again is back in the same session, with what was said, and
+/// asks nothing; `/stop` ends it.
+#[test]
+fn plain_atelier_runs_the_session_in_the_background_and_comes_back_to_it() {
+    let mock = echo();
+    let dir = project("bg");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    let owner = record(&dir).unwrap();
+    assert_ne!(host, term.pid());
+    assert!(owner["tty"].is_null(), "{owner}");
+    // In a process group of its own: the terminal's signals are not its.
+    assert_eq!(group_of(host), Some(host));
+    assert_ne!(group_of(term.pid()), Some(host));
+    term.wait_for(&format!("remote control of the session of pid {host}"));
+    term.wait_for("Ctrl-D leaves, and the session goes on · /stop ends it");
+    assert!(startup_logs(&dir).is_empty(), "{:?}", startup_logs(&dir));
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+
+    // Ctrl-D leaves, and the last line says what became of the session.
+    term.keys(b"\x04");
+    assert_eq!(term.exit(), 0);
+    term.wait_for("`/stop` there ends it");
+    let left = term.text();
+    assert!(
+        left.contains(&format!(
+            "The session keeps running in the background (pid {host})"
+        )),
+        "{left}"
+    );
+    assert!(
+        left.contains("`atelier` in this directory comes back to it"),
+        "{left}"
+    );
+    assert!(alive(host));
+    assert_eq!(record(&dir).unwrap(), owner);
+
+    // Back, with no question asked, in the conversation as it was left.
+    let mut back = Term::start(&mock, &dir, &[]);
+    back.wait_for("── the conversation so far ──");
+    back.wait_for("› say one");
+    back.wait_for("re: one");
+    back.wait_for("── now ──");
+    assert!(!back.text().contains("What do you want to do?"));
+    back.line("say two");
+    back.wait_for("re: two");
+    assert!(mock.body(1).contains("re: one"), "{}", mock.body(1));
+    wait_idle(&dir);
+    // The terminal closing — its process killed — is no more than that.
+    drop(back);
+    assert!(alive(host));
+    assert_eq!(record(&dir).unwrap(), owner);
+
+    // `/quit` leaves too.
+    let mut again = Term::start(&mock, &dir, &[]);
+    again.wait_for("re: two");
+    again.wait_for("── now ──");
+    again.line("/quit");
+    assert_eq!(again.exit(), 0);
+    again.wait_for("keeps running in the background");
+    assert!(alive(host));
+
+    // `/stop` ends it: the process, its claim, and the terminal with it.
+    let mut last = Term::start(&mock, &dir, &[]);
+    last.wait_for("── now ──");
+    last.line("/stop");
+    assert_eq!(last.exit(), 0);
+    last.wait_for("the session was stopped: it has ended");
+    assert!(!last.text().contains("keeps running"), "{}", last.text());
+    wait_until("the session's process to be gone", || !alive(host));
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+    assert!(ateliers_in(&dir).is_empty());
+    assert_eq!(mock.requests(), 2);
+}
+
+/// `/stop` in the middle of a turn: the turn, the command it runs and the
+/// background job it started end with the session; every front end is
+/// told, and by whom; and the conversation is there for `--continue`,
+/// which says so at the terminal that asked.
+#[test]
+fn stop_ends_a_background_session_mid_turn_for_every_front_end() {
+    let mock = Mock::scripted(|_, body| {
+        let said = last_user(body);
+        if !said.contains("work") {
+            let word = said.split_whitespace().last().unwrap_or("");
+            return answer(&format!("re: {word}"));
+        }
+        match after_tool(body) {
+            false => tool_calls(&[(
+                "call_bg",
+                "bash",
+                json!({"command": "echo $$ > bg.pid; exec sleep 600", "background": true}),
+            )]),
+            true => tool_calls(&[(
+                "call_fg",
+                "bash",
+                json!({"command": "sleep 600 & echo $! > child.pid; echo $$ > fg.pid; wait"}),
+            )]),
+        }
+    });
+    let dir = project("bg-stop");
+    let mut first = Term::start(&mock, &dir, &[]);
+    first.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    first.line("say one");
+    first.wait_for("re: one");
+    wait_idle(&dir);
+    let mut second = Term::start(&mock, &dir, &[]);
+    second.wait_for("re: one");
+    second.wait_for("── now ──");
+
+    first.line("work");
+    let (bg, fg, child) = (
+        pid_in(&dir.join("bg.pid")),
+        pid_in(&dir.join("fg.pid")),
+        pid_in(&dir.join("child.pid")),
+    );
+    assert!(alive(bg) && alive(fg) && alive(child));
+
+    second.line("/stop");
+    assert_eq!(second.exit(), 0);
+    assert_eq!(first.exit(), 0);
+    second.wait_for("the session was stopped: it has ended");
+    first.wait_for("the session was stopped at remote 2: it has ended");
+    wait_until("the session's process to be gone", || !alive(host));
+    wait_until("what the session ran to be gone", || {
+        !alive(bg) && !alive(fg) && !alive(child)
+    });
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+    assert!(ateliers_in(&dir).is_empty());
+
+    // What the new session's process says while it starts is said here.
+    let mut next = Term::start(&mock, &dir, &["--continue"]);
+    next.wait_for("resumed session (");
+    next.wait_for("── the conversation so far ──");
+    next.wait_for("re: one");
+    next.wait_for("── now ──");
+    let host = background(&dir);
+    next.line("/stop");
+    assert_eq!(next.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
+
+/// `--foreground`, or `ATELIER_FOREGROUND=1`: the session is the
+/// terminal's own process's, as it was before sessions ran in the
+/// background, and ends with it.
+#[test]
+fn foreground_keeps_the_session_in_the_terminals_own_process() {
+    let mock = echo();
+    let dir = project("fg");
+    for by_flag in [true, false] {
+        let mut cmd = match by_flag {
+            true => atelier(&mock.base_url(), &dir, &["--foreground"]),
+            false => atelier(&mock.base_url(), &dir, &[]),
+        };
+        if !by_flag {
+            cmd.env("ATELIER_FOREGROUND", "1");
+        }
+        let mut term = Term::spawn(cmd);
+        term.wait_for("atelier — /help for commands, /quit to exit");
+        let owner = wait_owner(&dir, term.pid());
+        assert_eq!(owner["kind"], "terminal");
+        assert_eq!(ateliers_in(&dir), vec![term.pid()]);
+        term.line("say hi");
+        term.wait_for("re: hi");
+        term.line("/quit");
+        assert_eq!(term.exit(), 0);
+        assert!(!term.text().contains("keeps running"), "{}", term.text());
+        wait_until("the session to be nobody's", || record(&dir).is_none());
+        assert!(ateliers_in(&dir).is_empty());
+    }
+    // The flag is the interactive interface's.
+    let (code, _, err) = run(&mock, &dir, &["-p", "--foreground", "hi"], "");
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--foreground only applies to the interactive interface"),
+        "{err}"
+    );
+}
+
+/// With the coordinator switched off there is nobody to say whose a
+/// session is, and nowhere to find one in the background: the session
+/// runs in the terminal's process as it always did, no other process is
+/// started, and `/stop` there is `/quit`.
+#[test]
+fn without_a_coordinator_the_session_runs_in_the_terminal() {
+    let mock = echo();
+    let dir = project("bg-alone");
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env("ATELIER_NO_COORDINATOR", "1");
+    let mut term = Term::spawn(cmd);
+    term.wait_for("atelier — /help for commands, /quit to exit");
+    assert_eq!(ateliers_in(&dir), vec![term.pid()]);
+    term.line("say hi");
+    term.wait_for("re: hi");
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    assert!(!term.text().contains("keeps running"), "{}", term.text());
+    assert_eq!(coordinator_pid(&dir), None);
+    assert!(ateliers_in(&dir).is_empty());
+}
+
+/// What shapes a session reaches the process it runs in — the mode, the
+/// conversation to continue or to open — and what that process says while
+/// it starts is said at the terminal; a terminal that joins a session
+/// already running is told that its flags are not that session's.
+#[test]
+fn the_flags_that_shape_a_session_reach_its_background_process() {
+    let mock = echo();
+    let dir = project("bg-flags");
+    let mode = || board(&mock, &dir)["sessions"][0]["mode"].clone();
+    let stop = |term: &mut Term, host: u32| {
+        term.line("/stop");
+        assert_eq!(term.exit(), 0);
+        wait_until("the session's process to be gone", || !alive(host));
+        wait_until("the session to be nobody's", || record(&dir).is_none());
+    };
+
+    let mut term = Term::start(&mock, &dir, &["--mode", "plan"]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    assert_eq!(mode(), "plan");
+    assert!(!term.text().contains("joining the session"));
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+    let id = board(&mock, &dir)["sessions"][0]["conversation_id"]
+        .as_str()
+        .expect("a conversation")
+        .to_string();
+    term.keys(b"\x04");
+    assert_eq!(term.exit(), 0);
+
+    // Joining changes nothing of the session, and says so.
+    let mut joined = Term::start(&mock, &dir, &["--mode", "yolo", "--continue"]);
+    joined.wait_for("joining the session already running here");
+    joined.wait_for("`--mode yolo` applies to a session that starts, not to this one");
+    joined.wait_for("re: one");
+    joined.wait_for("── now ──");
+    assert_eq!(mode(), "plan");
+    stop(&mut joined, host);
+
+    // Plain `atelier` starts afresh, in the mode of the day.
+    let mut fresh = Term::start(&mock, &dir, &[]);
+    fresh.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    assert_ne!(mode(), "plan");
+    let shown = fresh.text();
+    assert!(
+        !shown.contains("resumed session") && !shown.contains("the conversation so far"),
+        "{shown}"
+    );
+    stop(&mut fresh, host);
+
+    // `--continue` carries on, and `--resume ID` opens the one named.
+    for args in [&["--continue"][..], &["--resume", &id]] {
+        let mut next = Term::start(&mock, &dir, args);
+        next.wait_for("resumed session (2 message(s))");
+        next.wait_for("── the conversation so far ──");
+        next.wait_for("re: one");
+        next.wait_for("── now ──");
+        let host = background(&dir);
+        stop(&mut next, host);
+    }
+    assert!(ateliers_in(&dir).is_empty());
+    assert_eq!(mock.requests(), 1);
+}
+
+/// A session that cannot start says why at the terminal that asked for
+/// it, in the words of the process that could not, and leaves nothing
+/// behind: no process, no owner, no file.
+#[test]
+fn a_background_session_that_cannot_start_says_why_at_the_terminal() {
+    let mock = echo();
+    let dir = project("bg-error");
+    let mut term = Term::start(&mock, &dir, &["--resume", "no-such-conversation"]);
+    assert_eq!(term.exit(), 1, "{}", term.text());
+    term.wait_for("Error: use a session ID from /sessions");
+    let said = term.text();
+    assert!(!said.contains("remote control of the session"), "{said}");
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+    wait_until("its process to be gone", || ateliers_in(&dir).is_empty());
+    assert!(startup_logs(&dir).is_empty(), "{:?}", startup_logs(&dir));
+}
+
+/// "Take over", answered at the question, with sessions in the
+/// background: the old terminal is left with its line, the session
+/// continues in a process of its own, and this terminal is on it.
+#[test]
+fn take_over_from_the_question_continues_the_session_in_the_background() {
+    let mock = echo();
+    let dir = project("bg-take");
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    owner.line("say one");
+    owner.wait_for("re: one");
+    wait_until("the session to be saved", || {
+        state_dir(&dir).join("session.json").exists()
+    });
+
+    let mut next = Term::start(&mock, &dir, &[]);
+    next.wait_for("(answer with a number)");
+    next.line("take over");
+    assert_eq!(owner.exit(), 0);
+    owner.wait_for("took this session over");
+    next.wait_for("took over the session of pid");
+    next.wait_for("resumed session (2 message(s))");
+    next.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    assert_ne!(host, next.pid());
+    next.wait_for("re: one");
+    next.wait_for("── now ──");
+    next.line("say two");
+    next.wait_for("re: two");
+    assert!(mock.body(1).contains("re: one"));
+    wait_idle(&dir);
+    next.line("/stop");
+    assert_eq!(next.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
+
+/// Two terminals started in a directory at the same moment: one session,
+/// in one process, and both of them on it.
+#[test]
+fn two_terminals_started_together_share_one_background_session() {
+    let mock = echo();
+    let dir = project("bg-race");
+    let mut a = Term::start(&mock, &dir, &[]);
+    let mut b = Term::start(&mock, &dir, &[]);
+    let host = background(&dir);
+    for term in [&a, &b] {
+        term.wait_for(&format!("remote control of the session of pid {host}"));
+        assert!(!term.text().contains("What do you want to do?"));
+    }
+    wait_until("the processes that lost the race to be gone", || {
+        let mut left = ateliers_in(&dir);
+        left.sort_unstable();
+        let mut expected = vec![host, a.pid(), b.pid()];
+        expected.sort_unstable();
+        left == expected
+    });
+    a.line("say one");
+    a.wait_for("re: one");
+    b.wait_for("› say one  ← remote");
+    b.wait_for("re: one");
+    wait_idle(&dir);
+    b.keys(b"\x04");
+    assert_eq!(b.exit(), 0);
+    a.line("/stop");
+    assert_eq!(a.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+    assert!(startup_logs(&dir).is_empty(), "{:?}", startup_logs(&dir));
+}
+
+/// Manager closes a session a terminal started, as one of its own — once
+/// it is idle and nobody is on it; and a session Manager started is one a
+/// terminal comes back to without a question.
+#[test]
+fn manager_and_terminals_share_background_sessions() {
+    let mock = echo();
+    let dir = project("bg-manager");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Atelier Manager");
+    manager.wait_for(&host.to_string());
+    // Not while a terminal is on it.
+    manager.keys(b"xy");
+    manager.wait_for("Cannot close · session is busy or has attached clients");
+    assert!(alive(host));
+    term.keys(b"\x04");
+    assert_eq!(term.exit(), 0);
+    wait_until("the terminal to have left", || {
+        board(&mock, &dir)["sessions"][0]["state"] == "idle"
+            && Remote::connect(&dir).result("owner/status", json!({}))["remotes"] == 0
+    });
+    manager.keys(b"xy");
+    manager.wait_for("Closing background session");
+    wait_until("the session's process to be gone", || !alive(host));
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+
+    // The other way round.
+    manager.keys(b"n\r");
+    manager.wait_for("Background session ready");
+    let host = background(&dir);
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for(&format!("remote control of the session of pid {host}"));
+    assert!(!term.text().contains("What do you want to do?"));
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+    assert!(ateliers_in(&dir).is_empty());
 }

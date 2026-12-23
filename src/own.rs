@@ -58,6 +58,16 @@
 //! what it had started is stopped with it. The claim passes from the one to
 //! the other with nobody in between.
 //!
+//! # A session in the background
+//!
+//! At a terminal the session is not the terminal's process's: plain
+//! `atelier` starts it in a process of its own ([`Kind::Managed`], see
+//! `manager::host`) and attaches as a remote, so that it outlives the
+//! terminal and every terminal is one of its front ends. [`front`] is what
+//! such a terminal asks first: whether there is a session to join, one to
+//! start, or one of another kind to ask about. The process that hosts the
+//! session claims it as any owner does ([`start`]).
+//!
 //! Unix only (`cfg(unixlike)`), like the sockets and the coordinator it is
 //! made of: elsewhere [`start`] always says go, and nothing is recorded.
 
@@ -96,7 +106,10 @@ pub const YIELD_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub enum Kind {
     /// The terminal interface.
     Terminal,
-    /// A session hosted by Atelier Manager, controlled through remotes.
+    /// A session in a background process of its own, with no terminal:
+    /// the ones that attach to it are its front ends. What plain `atelier`
+    /// starts at a terminal, and Atelier Manager for a directory. (`managed`
+    /// on the wire, from when only Manager started them.)
     Managed,
     /// The line REPL: input that is not a terminal, or a build without the
     /// interface.
@@ -211,6 +224,35 @@ pub enum Picked {
     Gone,
 }
 
+/// What a terminal does about the session of its directory, when sessions
+/// run in the background (see [`front`]).
+pub enum Front {
+    /// Start the session's host: nobody owns the session, or — with
+    /// `take_over` — its owner is to be stopped first.
+    Host { take_over: bool },
+    /// Be a remote of this live session.
+    Attach(Live),
+    /// Leave, with this exit status. What there was to say has been said.
+    Exit(u8),
+    /// No background session can be had here (there is no coordinator to
+    /// claim one with): the session runs in this process, as [`start`] has
+    /// it.
+    Foreground,
+}
+
+/// Why a background session cannot be had here, from the process that
+/// would have hosted it: whoever started it runs the session itself.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no background session can be started here: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 /// How a start that would own the session may go on.
 pub enum Start {
     /// This process owns the session. `took_over` when it was taken from
@@ -227,8 +269,15 @@ pub enum Start {
     InUse(Live),
 }
 
-/// The line an owner leaves behind when its session is taken.
+/// The line an owner leaves behind when its session is taken — or, when
+/// it was asked to end instead (`/stop` at one of its front ends), when it
+/// has.
 pub fn taken_over_line(by: &str) -> String {
+    if stopped() {
+        // Remotes are named `remote-2` on the wire.
+        let by = by.replace("remote-", "remote ");
+        return format!("this session was stopped (/stop at {by}); it has ended.");
+    }
     format!("another atelier ({by}) took this session over; this one has stopped.")
 }
 
@@ -274,6 +323,182 @@ mod imp {
         live.status.as_ref().is_some_and(|s| s["remote"] == true)
     }
 
+    /// The session live in `root`, as a running coordinator has it: who
+    /// owns it and what the owner says it is doing. Asked without claiming
+    /// anything, and without starting a coordinator to ask: `None` when
+    /// nobody owns the session, or nobody can say.
+    pub fn find(root: &Path) -> Result<Option<Live>> {
+        // An owner that has just died is still the owner until the
+        // coordinator has seen its connection close: asked again.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let Some(owner) = claims::owner_of(root) else {
+                return Ok(None);
+            };
+            let record: Record = serde_json::from_value(owner).map_err(|e| {
+                anyhow::anyhow!(
+                    "a session is already running in this directory, and what the \
+                     coordinator says of its owner cannot be read ({e}). Nothing was changed"
+                )
+            })?;
+            if genuine(&record) || Instant::now() >= deadline {
+                let status = hub::ask(&record, "owner/status", Value::Null).ok();
+                return Ok(Some(Live { record, status }));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// How long a background session that is starting, or stopping, is
+    /// waited for before its terminal is asked what to do about it.
+    const SETTLE: Duration = Duration::from_secs(30);
+
+    /// What became of a background session that was not taking remotes.
+    enum Settled {
+        /// It takes them now.
+        Ready(Live),
+        /// It has ended.
+        Gone,
+        /// It is still there and still does not, or the session is now
+        /// another kind of run's: to ask about.
+        Stuck(Live),
+    }
+
+    /// Wait for the background session `live` to take remotes: one that is
+    /// starting does in a moment, one that is stopping is gone in a moment.
+    fn settled(root: &Path, mut live: Live) -> Result<Settled> {
+        let since = Instant::now();
+        let mut said = false;
+        loop {
+            if live.record.kind != Kind::Managed {
+                return Ok(Settled::Stuck(live));
+            }
+            if takes_remotes(&live) {
+                return Ok(Settled::Ready(live));
+            }
+            if since.elapsed() >= SETTLE {
+                return Ok(Settled::Stuck(live));
+            }
+            if !said && since.elapsed() >= Duration::from_secs(1) {
+                said = true;
+                eprintln!(
+                    "atelier: waiting for the session in this directory (pid {}), which is \
+                     starting or stopping…",
+                    live.record.pid
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            match find(root)? {
+                Some(now) => live = now,
+                None => return Ok(Settled::Gone),
+            }
+        }
+    }
+
+    /// What a terminal that would show the session of `root` is to do: the
+    /// session runs in a background process, and the terminal is a front
+    /// end of it. With nobody owning it, a host is to be started; a
+    /// background session that is live is joined, without a question; and
+    /// about a session some other kind of run owns the terminal is asked,
+    /// as [`start`] asks — unless `choice` answered beforehand. `selected`:
+    /// the terminal asked for a particular saved conversation, which a
+    /// session that is live does not have open: it is asked then too.
+    ///
+    /// Nothing is claimed here. The host claims the session when it starts,
+    /// and if another got there first says so: the terminal looks again.
+    pub fn front(root: &Path, choice: Option<Choice>, selected: bool) -> Result<Front> {
+        if crate::coord::disabled() || crate::coord::runtime_dir().is_none() {
+            return Ok(Front::Foreground);
+        }
+        loop {
+            let Some(live) = find(root)? else {
+                return Ok(Front::Host { take_over: false });
+            };
+            // A background session is what this terminal would have
+            // started: it is its front end like any other.
+            let joins = matches!(choice, None | Some(Choice::Attach)) && !selected;
+            let live = if live.record.kind == Kind::Managed && joins {
+                match settled(root, live)? {
+                    Settled::Ready(live) => return Ok(Front::Attach(live)),
+                    Settled::Gone => continue,
+                    Settled::Stuck(live) => live,
+                }
+            } else {
+                live
+            };
+            let choice = match choice {
+                Some(choice) => choice,
+                None => {
+                    let note = (selected && takes_remotes(&live)).then_some(
+                        "(--resume and --fork open a conversation in a new session: joining \
+                         this one leaves it on its own; /resume and /fork switch it from inside)",
+                    );
+                    let same = |owner: Value| {
+                        owner["pid"] == live.record.pid && owner["started"] == live.record.started
+                    };
+                    let mut gone = || !claims::owner_of(root).is_some_and(same);
+                    match prompt::ask(&live, note, &mut gone)? {
+                        prompt::Asked::Choice(choice) => choice,
+                        prompt::Asked::Gone => {
+                            eprintln!(
+                                "the other atelier (pid {}) has ended: starting normally.",
+                                live.record.pid
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+            return Ok(match choice {
+                Choice::Attach if takes_remotes(&live) => {
+                    // It may have ended since it was described.
+                    let still = |now: Live| {
+                        now.record.pid == live.record.pid
+                            && now.record.started == live.record.started
+                    };
+                    if !find(root)?.is_some_and(still) {
+                        eprintln!(
+                            "the other atelier (pid {}) has ended: starting normally.",
+                            live.record.pid
+                        );
+                        continue;
+                    }
+                    Front::Attach(live)
+                }
+                Choice::Attach => {
+                    eprintln!("atelier: {}", no_remote(&live, NO_REMOTE));
+                    Front::Exit(EXIT_IN_USE)
+                }
+                Choice::Cancel => Front::Exit(EXIT_CANCELLED),
+                Choice::TakeOver => Front::Host { take_over: true },
+            });
+        }
+    }
+
+    /// Why an owner cannot be attached to, for [`no_remote`].
+    const NO_REMOTE: &str = "it takes no remote. Attach to a terminal, REPL or background session";
+
+    /// What `--attach` says about a session it cannot join, and `why`.
+    fn no_remote(live: &Live, why: &str) -> String {
+        format!(
+            "a session is already running in this directory:\n  {}\n{why}. \
+             Nothing was changed (--take-over takes it, --cancel leaves it).",
+            describe(live).join("\n  ")
+        )
+    }
+
+    /// Whether the process `pid` is running.
+    #[cfg_attr(not(tui), allow(dead_code))]
+    pub(crate) fn alive(pid: u32) -> bool {
+        proc::start_token(pid).is_some()
+    }
+
+    /// Whether this process's session was asked to end (`/stop`), rather
+    /// than taken over: [`yielding`] says by whom either way.
+    pub(crate) fn stopped() -> bool {
+        owner().is_some_and(|hub| hub.stopped())
+    }
+
     /// A lightweight probe without attaching or receiving history.
     pub(crate) fn inspect(record: &Record) -> Option<Value> {
         let path = socket_of(record)?;
@@ -289,7 +514,7 @@ mod imp {
         // The owner also checks the complete record and refuses a busy session.
         anyhow::ensure!(
             record.kind == Kind::Managed,
-            "only managed sessions can be closed"
+            "only background sessions can be closed"
         );
         hub::ask(record, "managed/close", serde_json::to_value(record)?)?;
         Ok(())
@@ -684,18 +909,23 @@ mod imp {
     ) -> Result<Start> {
         // Without a coordinator nobody says whose the session is: the run
         // starts as if it were alone.
+        // A background session is nothing without one: its front ends
+        // find it there, and reach it on the socket it claims with.
+        let unavailable = |why: String| anyhow::Error::new(Unavailable(why));
         let Some(link) = claims::Link::open(root) else {
-            anyhow::ensure!(
-                kind != Kind::Managed,
-                "a managed session requires the coordinator"
-            );
+            if kind == Kind::Managed {
+                return Err(unavailable(
+                    "there is no coordinator to claim the session with".into(),
+                ));
+            }
             return Ok(Start::Go { took_over: false });
         };
         let mut seat = Seat::new(link, kind);
-        anyhow::ensure!(
-            kind != Kind::Managed || seat.record.socket.is_some(),
-            "could not create the managed session's socket"
-        );
+        if kind == Kind::Managed && seat.record.socket.is_none() {
+            return Err(unavailable(
+                "the session's control socket could not be created".into(),
+            ));
+        }
         let mut took_over = false;
         loop {
             let live = match seat.claim()? {
@@ -704,7 +934,11 @@ mod imp {
                     return Ok(Start::Go { took_over });
                 }
                 Claimed::Unknown(why) => {
-                    anyhow::ensure!(kind != Kind::Managed, "cannot claim this project: {why}");
+                    if kind == Kind::Managed {
+                        return Err(unavailable(format!(
+                            "the coordinator cannot be reached ({why})"
+                        )));
+                    }
                     eprintln!(
                         "atelier: the coordinator cannot be reached ({why}): whether another \
                          atelier is running in this directory is not known. Starting."
@@ -720,7 +954,7 @@ mod imp {
                     // While the question is up, the owner may end: then
                     // there is nothing to ask about.
                     let mut gone = || seat.try_claim();
-                    match prompt::ask(&live, &mut gone)? {
+                    match prompt::ask(&live, None, &mut gone)? {
                         prompt::Asked::Choice(choice) => choice,
                         prompt::Asked::Gone => {
                             eprintln!(
@@ -741,7 +975,7 @@ mod imp {
                     let unable = if !matches!(kind, Kind::Terminal | Kind::Serve) {
                         Some("--attach needs a terminal (or serve, for a program) to attach from")
                     } else if !takes_remotes(&live) {
-                        Some("it takes no remote. Attach to a terminal, REPL or managed session")
+                        Some(NO_REMOTE)
                     } else {
                         None
                     };
@@ -757,11 +991,7 @@ mod imp {
                         }
                         return Ok(Start::Attach(live));
                     };
-                    eprintln!(
-                        "atelier: a session is already running in this directory:\n  {}\n{why}. \
-                         Nothing was changed (--take-over takes it, --cancel leaves it).",
-                        describe(&live).join("\n  ")
-                    );
+                    eprintln!("atelier: {}", no_remote(&live, why));
                     return Ok(Start::Exit(EXIT_IN_USE));
                 }
                 Choice::Cancel => {
@@ -862,6 +1092,9 @@ mod imp {
         String::new()
     }
     pub fn takes_remotes(_: &Live) -> bool {
+        false
+    }
+    pub(crate) fn stopped() -> bool {
         false
     }
     pub fn relay(_: &Live) -> Result<u8> {
