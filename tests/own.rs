@@ -2575,6 +2575,128 @@ fn a_remote_steers_and_interrupts_the_turn() {
     assert_eq!(owner.exit(), 0);
 }
 
+/// What a program steers into a turn is a message for the model, whatever
+/// it looks like: `/quit` and `/stop` sent that way end nothing, and no
+/// other slash command runs — neither when the turn takes the message at
+/// its next step, nor when the turn ends first and the message is the next
+/// prompt. In the terminal's own process and in a background one.
+#[test]
+fn a_steered_message_is_never_run_as_a_command() {
+    for background in [false, true] {
+        let dir = project(if background { "steer-bg" } else { "steer-cmd" });
+        let say = dir.join("say");
+        let mock = Mock::start(Arc::new(move |n, body, stream| {
+            let said = last_user(body);
+            if said.contains("hold") && !after_tool(body) {
+                let _ = stream.write_all(&gated_bash(&format!("call_{n}")));
+                return;
+            }
+            // The answer that ends the turn comes when the test says.
+            if said.contains("think") {
+                while !say.exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let word = said.split_whitespace().last().unwrap_or("");
+            let _ = stream.write_all(&answer(&format!("heard: {word}")));
+        }));
+        let mut owner = match background {
+            false => Term::owner(&mock, &dir, &[]),
+            true => Term::start(&mock, &dir, &[]),
+        };
+        let host = match background {
+            false => owner.pid(),
+            true => {
+                owner.wait_for("remote control of the session of pid");
+                self::background(&dir)
+            }
+        };
+        let mut remote = Remote::attach(&dir, false);
+        let me = format!("remote-{}", remote.number);
+        let mode = remote.result("session/status", json!({}))["mode"].clone();
+        assert_ne!(mode, "plan");
+
+        // Taken by the turn: text, as the model gets it.
+        let started = remote.result("turn/start", json!({"text": "hold"}));
+        wait_until("the command to start", || dir.join("started").exists());
+        for (queued, text) in [(1, "/quit"), (2, "/mode plan")] {
+            let steered = remote.result("turn/steer", json!({ "text": text }));
+            assert_eq!(steered, json!({"turn": started["turn"], "queued": queued}));
+        }
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert_eq!(remote.notification("event/delivered")["text"], "/quit");
+        assert_eq!(remote.notification("event/delivered")["text"], "/mode plan");
+        let (text, ended) = remote.turn();
+        assert_eq!(
+            (text.as_str(), &ended["status"]),
+            ("heard: plan", &json!("completed"))
+        );
+        let sent = mock.body(mock.requests() - 1);
+        assert!(
+            sent.contains("/quit") && sent.contains("/mode plan"),
+            "{sent}"
+        );
+
+        // Left by a turn that ended first: the next prompt, as it is — and
+        // what waits behind it is that turn's.
+        remote.result("turn/start", json!({"text": "think"}));
+        wait_until("the request to reach the model", || mock.requests() == 3);
+        for text in ["/stop", "/quit", "/new"] {
+            remote.result("turn/steer", json!({ "text": text }));
+        }
+        std::fs::write(dir.join("say"), "").unwrap();
+        let (text, _) = remote.turn();
+        assert_eq!(text, "heard: think");
+        let next = remote.notification("turn/started");
+        assert_eq!(
+            (&next["text"], &next["from"]),
+            (&json!("/stop"), &json!(me))
+        );
+        assert_eq!(remote.notification("event/delivered")["text"], "/quit");
+        assert_eq!(remote.notification("event/delivered")["text"], "/new");
+        let (text, ended) = remote.turn();
+        assert_eq!(
+            (text.as_str(), &ended["status"]),
+            ("heard: /new", &json!("completed"))
+        );
+        if !background {
+            owner.wait_for(&format!("› /stop  ← remote {}", remote.number));
+        }
+
+        // Nothing ended, nothing was switched, and the conversation is the
+        // one it was.
+        let status = remote.result("session/status", json!({}));
+        assert_eq!(
+            (&status["mode"], &status["busy"]),
+            (&mode, &json!(false)),
+            "{status}"
+        );
+        assert!(alive(host));
+        assert_eq!(record(&dir).unwrap()["pid"], host);
+        let history = remote.result("session/history", json!({}));
+        let texts: Vec<&str> = history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert!(texts.contains(&"heard: plan"), "{texts:?}");
+        assert!(!owner.text().contains("mode: plan"), "{}", owner.text());
+
+        // The same line as a command is a command; `/quit` there is the
+        // front end's own to act on, and the session stays.
+        assert_eq!(
+            remote.result("command/run", json!({"line": "/quit"}))["kind"],
+            "quit"
+        );
+        assert!(alive(host));
+        drop(remote);
+        owner.line(if background { "/stop" } else { "/quit" });
+        assert_eq!(owner.exit(), 0);
+        wait_until("the session's process to be gone", || !alive(host));
+    }
+}
+
 /// A remote that goes away in the middle of the turn it started takes
 /// nothing with it: the turn runs to its end, and is saved.
 #[test]
@@ -3343,21 +3465,26 @@ fn a_remote_terminal_is_typed_at_and_interrupts_like_the_owners() {
     assert_eq!(owner.exit(), 0);
 }
 
-/// A session with no terminal of its own has no screen to draw the
-/// settings on: `/config` reaching it as a line of its own — steered into a
-/// turn, served when the turn is over — prints them, and the session goes
-/// on. (A remote terminal's `/config` is its own screen, above.) Nor has it
-/// a screen to leave a line on while nobody is attached: the next terminal
-/// that attaches is shown it.
+/// A session with no terminal of its own has no screen to leave a line on
+/// while nobody is looking: what it says between turns then — here, that a
+/// background job ended — is kept for the next terminal that attaches, and
+/// shown there with when it was. A program that was attached meanwhile was
+/// sent the line as it came, and takes it from nobody.
 #[test]
-fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
+fn a_session_with_no_terminal_keeps_what_it_said_for_the_next_terminal() {
     let mock = Mock::scripted(|n, body| {
-        if after_tool(body) {
-            return answer("finished");
-        }
-        match last_user(body).contains("hold") {
-            true => gated_bash(&format!("call_{n}")),
-            false => answer("re"),
+        let said = last_user(body);
+        match said.split_whitespace().last() {
+            _ if after_tool(body) => answer("started"),
+            Some(gate) if gate.starts_with("go-") => tool_calls(&[(
+                &format!("call_{n}"),
+                "bash",
+                json!({
+                    "command": format!("while [ ! -e {gate} ]; do sleep 0.02; done"),
+                    "background": true,
+                }),
+            )]),
+            _ => answer("re"),
         }
     });
     let dir = project("bare");
@@ -3370,45 +3497,42 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     assert_eq!(owner["kind"], "managed");
 
     let mut raw = Remote::attach(&dir, false);
-    raw.result("turn/start", json!({ "text": "hold" }));
-    wait_until("the command to start", || dir.join("started").exists());
-    raw.result("turn/steer", json!({ "text": "/config" }));
-    std::fs::write(dir.join("go"), "").unwrap();
-    let (_, ended) = raw.turn();
-    assert!(ended["error"].is_null(), "{ended}");
-    let said = raw.next("the settings, printed", |m| {
+    for gate in ["go-one", "go-two"] {
+        raw.result("turn/start", json!({ "text": format!("work {gate}") }));
+        let (_, ended) = raw.turn();
+        assert!(ended["error"].is_null(), "{ended}");
+    }
+    let ended = |m: &Value, job: &str| {
         m["method"] == "event/idle"
             && m["params"]["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("context limit:"))
-    });
+                .is_some_and(|text| text.contains(job))
+    };
+    // A program is told as it happens, and no terminal was attached: the
+    // line is kept. Then nobody is attached at all.
+    std::fs::write(dir.join("go-one"), "").unwrap();
+    let said = raw.next("the first job's end", |m| ended(m, "job 1 finished"));
     assert_eq!(said["params"]["kind"], "info", "{said}");
-    // And it is still there to be asked.
-    wait_idle(&dir);
-    assert_eq!(raw.result("owner/status", json!({}))["pid"], owner["pid"]);
-
-    // What it says with nobody looking — a program was told, and no
-    // terminal was attached; then nobody was attached at all — it has no
-    // screen to leave on: that is kept for the next terminal that
-    // attaches, with when it was.
-    std::fs::remove_file(dir.join("started")).unwrap();
-    std::fs::remove_file(dir.join("go")).unwrap();
-    raw.result("turn/start", json!({ "text": "hold" }));
-    wait_until("the command to start", || dir.join("started").exists());
-    raw.result("turn/steer", json!({ "text": "/config" }));
+    assert!(said["params"].get("ago_ms").is_none(), "{said}");
     drop(raw);
     let mut asking = Remote::connect(&dir);
     wait_until("the remote to be gone", || {
         asking.result("owner/status", json!({}))["remotes"] == 0
     });
-    std::fs::write(dir.join("go"), "").unwrap();
-    wait_until("the turn to end", || {
-        asking.result("owner/status", json!({}))["busy"] == false
+    std::fs::write(dir.join("go-two"), "").unwrap();
+    wait_until("the second job to end", || {
+        asking.result("owner/status", json!({}))["jobs"] == 0
     });
-    thread::sleep(Duration::from_millis(300));
+
     let mut remote = Term::start(&mock, &dir, &["--attach"]);
     remote.wait_for("s ago, with no terminal attached ──");
-    remote.wait_times("context limit:", 2);
+    remote.wait_for("job 1 finished");
+    remote.wait_for("job 2 finished");
+    let shown = remote.text();
+    assert!(
+        shown.find("with no terminal attached") < shown.find("job 1 finished"),
+        "{shown}"
+    );
     remote.keys(b"\x04");
     assert_eq!(remote.exit(), 0);
     // It was said once: the next terminal has the conversation to read.
@@ -3418,7 +3542,7 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     remote.wait_for("· turn 3");
     wait_idle(&dir);
     assert_eq!(drawn(&remote, "with no terminal attached"), 0);
-    assert_eq!(drawn(&remote, "context limit:"), 0);
+    assert_eq!(drawn(&remote, "finished (exit"), 0);
     remote.keys(b"\x04");
     assert_eq!(remote.exit(), 0);
 

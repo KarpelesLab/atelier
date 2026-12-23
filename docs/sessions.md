@@ -325,7 +325,10 @@ Fixed the off-by-one in `parser::nested`.
   `› run the tests  ← the owner's terminal` at the remote.
 - **During a turn** a line typed at the remote joins it, as at the owner's
   (`(queued)`, then delivered at the turn's next step); a slash command
-  waits for the turn's end, with what is typed behind it. Ctrl-C on an
+  waits for the turn's end, with what is typed behind it. (A program that
+  sends a message to the turn sends text: one that begins with a slash is
+  given to the model like any other and runs no command, so `/quit` or
+  `/stop` sent that way ends nothing.) Ctrl-C on an
   empty line drops what is waiting — what the other terminal sent to the
   turn included, which that terminal says — or else stops the turn, from
   either terminal; between turns it ends the [`/loop`s](loops.md), from

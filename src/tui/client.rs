@@ -177,6 +177,9 @@ struct Link {
     /// The messages this terminal sent to the running turn that the turn
     /// has not taken yet.
     steered: Vec<String>,
+    /// Those of them a turn ended without taking: each is the owner's next
+    /// prompt, a turn of this terminal's that it has not shown as one yet.
+    left: Vec<String>,
     /// The turn was asked to stop, and has not ended yet.
     stopping: bool,
     /// When the session last said something nobody was attached to hear,
@@ -554,6 +557,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         stale: false,
         looked: Instant::now(),
         steered: Vec::new(),
+        left: Vec::new(),
         stopping: false,
         missed: None,
         typing: false,
@@ -833,7 +837,7 @@ fn serve(r: &mut Renderer, link: &mut Link) -> bool {
 fn pop_message(r: &mut Renderer) -> Option<String> {
     let mut queue = super::lock(&r.queue);
     match queue.front() {
-        Some(line) if !line.starts_with('/') => queue.pop_front(),
+        Some(line) if !line.command() => queue.pop_front().map(|line| line.text),
         _ => None,
     }
 }
@@ -1175,16 +1179,22 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             link.stopping = false;
             r.working = Some(Instant::now());
             r.commit_pending_if_any();
-            // What this terminal sent is on its screen already.
+            // What this terminal sent is on its screen already — but for
+            // a message the last turn did not take, shown as queued so far:
+            // it is this turn's prompt.
             let from = params["from"].as_str().unwrap_or("terminal");
             if from != link.me {
                 r.push_line(format!("{PROMPT}{text}  ← {}", link.whose(from)), false);
+            } else if let Some(at) = link.left.iter().position(|line| line == text) {
+                link.left.remove(at);
+                r.push_line(format!("{PROMPT}{text}"), false);
             }
         }
         "turn/ended" => {
             link.busy = false;
-            // What the turn did not take is the owner's to serve now.
-            link.steered.clear();
+            // What the turn did not take is the owner's to serve now: the
+            // next prompts, in their order.
+            link.left.append(&mut link.steered);
             link.stopping = false;
             r.working = None;
             r.progress = None;
@@ -1319,6 +1329,7 @@ fn event(r: &mut Renderer, link: &mut Link, kind: &str, params: &Value, text: &s
         // with it. Asked for here, it is said with the answer.
         "dropped" => {
             link.steered.clear();
+            link.left.clear();
             let by = params["by"].as_str().unwrap_or("terminal");
             if by != link.me {
                 let count = params["count"].as_u64().unwrap_or(0);

@@ -186,7 +186,27 @@ const PROMPT_COLS: usize = 2;
 /// Messages typed while a turn was running, waiting to be delivered — shared
 /// between the renderer (which enqueues on Enter and serves leftovers after the
 /// turn) and the worker's [`ChanUi`] (which drains it between steps).
-type Queue = Arc<Mutex<VecDeque<String>>>;
+type Queue = Arc<Mutex<VecDeque<Queued>>>;
+
+/// One line that waits for the turn, and where it came from. The two are
+/// not the same thing: a line typed at this terminal is a line — a command
+/// when it starts with a slash, which then waits for the turn's end — and
+/// what a remote sent with `turn/steer` is a message for the model, whatever
+/// it looks like. It is never run as a command: `/quit` steered into a turn
+/// by a program is text, and ends nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Queued {
+    text: String,
+    /// The remote that steered it; `None` for a line typed here.
+    steered: Option<u64>,
+}
+
+impl Queued {
+    /// Whether it is a command, which the running turn does not take.
+    fn command(&self) -> bool {
+        self.steered.is_none() && self.text.trim_start().starts_with('/')
+    }
+}
 
 /// What the user did to the running command — took the keyboard, typed,
 /// gave it back — until the worker's [`ChanUi`] passes it on.
@@ -317,10 +337,22 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
         // sent as it is rather than interpreted as a line the user typed;
         // a line a remote sent is served as one typed here, and its
         // request answered once it is known what it was.
-        let (input, from) = match r.pop_queued() {
-            Some(line) => {
-                r.push_line(format!("{PROMPT}{line}"), false);
-                (line, From::Typed)
+        let (input, from) = match r.pop_next() {
+            Some(Queued {
+                text,
+                steered: None,
+            }) => {
+                r.push_line(format!("{PROMPT}{text}"), false);
+                (text, From::Typed)
+            }
+            // What a remote sent to a turn that ended before taking it: the
+            // next prompt, as it is — never a command (see [`Queued`]).
+            Some(Queued {
+                text,
+                steered: Some(remote),
+            }) => {
+                host::echo(&mut r, &text, remote);
+                (text, From::Steered(remote))
             }
             None => match read_line(&mut r, &mut session, turn)? {
                 Idle::Line(line) => (line, From::Typed),
@@ -351,7 +383,8 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
 
         // A script feeding the owner cannot know that a remote submitted
         // work. Its next prompt must never double as approval for that work.
-        r.reserve_lines = front == Front::Repl && matches!(from, From::Remote(_));
+        r.reserve_lines =
+            front == Front::Repl && matches!(from, From::Remote(_) | From::Steered(_));
         let trimmed = input.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -359,10 +392,10 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
 
         // A command line is shown to the other front ends as it was typed
         // (a prompt is, by the turn it starts).
-        if trimmed.starts_with('/') && !matches!(from, From::Session) {
+        if trimmed.starts_with('/') && !matches!(from, From::Session | From::Steered(_)) {
             let by = match &from {
                 From::Remote(asked) => Some(asked.remote),
-                From::Typed | From::Session => None,
+                From::Typed | From::Session | From::Steered(_) => None,
             };
             remote::event(
                 "input",
@@ -371,7 +404,7 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
         }
         // A remote's `turn/start` is a prompt whatever it looks like, and
         // may come with images.
-        let mut as_is = matches!(from, From::Session);
+        let mut as_is = matches!(from, From::Session | From::Steered(_));
         if let From::Remote(asked) = &from
             && let host::How::Prompt(images) = &asked.how
         {
@@ -402,9 +435,15 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
             let mut ui = TuiUi { r: &mut r };
             agent::dispatch(&mut session, &trimmed, &mut ui)
         };
+        // A message a remote steered starts a turn of that remote's, with
+        // no request of its to answer.
+        let steered = match &from {
+            From::Steered(remote) => Some(*remote),
+            _ => None,
+        };
         let asked = match from {
             From::Remote(asked) => Some(asked),
-            From::Typed | From::Session => None,
+            From::Typed | From::Session | From::Steered(_) => None,
         };
         // What a remote's line was, when it was not a turn: the session is
         // free again, and then its answer — in that order, so that whoever
@@ -486,6 +525,8 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
                     };
                     (asked.remote, asked.id, answer)
                 });
+                let started =
+                    started.or_else(|| steered.map(|remote| (remote, None, serde_json::json!({}))));
                 let result = run_turn(&mut session, &mut r, prompt, started);
                 session.leave_turn_model(entered);
                 result?;
@@ -568,6 +609,9 @@ enum From {
     Session,
     /// A remote attached to the session (see [`host`]).
     Remote(host::FromRemote),
+    /// A message this remote sent to a turn (`turn/steer`), which the turn
+    /// did not take: a prompt whatever it looks like (see [`Queued`]).
+    Steered(u64),
 }
 
 /// How a wait at the idle prompt ended.
@@ -1309,18 +1353,20 @@ impl Ui for ChanUi {
 }
 
 /// Pop queued lines from the front up to (not including) the first slash
-/// command. Prompts are delivered to the running turn; commands, and anything
-/// queued behind them, wait for the turn to end so they run in order.
-fn take_leading_prompts(q: &mut VecDeque<String>) -> Vec<String> {
+/// command typed here. Prompts are delivered to the running turn; commands,
+/// and anything queued behind them, wait for the turn to end so they run in
+/// order. What a remote steered is a message whatever it looks like (see
+/// [`Queued`]).
+fn take_leading_prompts(q: &mut VecDeque<Queued>) -> Vec<String> {
     let mut out = Vec::new();
-    while q.front().is_some_and(|l| !l.trim_start().starts_with('/')) {
-        out.extend(q.pop_front());
+    while q.front().is_some_and(|l| !l.command()) {
+        out.extend(q.pop_front().map(|l| l.text));
     }
     out
 }
 
 /// Lock the queue, tolerating a poisoned mutex (the data is plain strings).
-fn lock(q: &Queue) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+fn lock(q: &Queue) -> std::sync::MutexGuard<'_, VecDeque<Queued>> {
     q.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -1633,13 +1679,20 @@ impl Renderer {
     /// actually delivered.
     fn enqueue(&mut self, line: String) {
         self.push_line(format!("{PROMPT}{line}  (queued)"), true);
-        lock(&self.queue).push_back(line);
+        lock(&self.queue).push_back(Queued {
+            text: line,
+            steered: None,
+        });
     }
 
-    /// [`enqueue`](Self::enqueue), for a line a remote typed.
+    /// [`enqueue`](Self::enqueue), for a message a remote sent to the turn
+    /// (`turn/steer`): text for the model, never a command.
     fn enqueue_from(&mut self, line: String, remote: u64) {
         self.push_line(format!("{PROMPT}{line}  (queued · remote {remote})"), true);
-        lock(&self.queue).push_back(line);
+        lock(&self.queue).push_back(Queued {
+            text: line,
+            steered: Some(remote),
+        });
     }
 
     /// Preserve the line REPL's single-line prompt for pipe clients.
@@ -1698,6 +1751,11 @@ impl Renderer {
 
     /// The next queued line, if any, in submission order.
     fn pop_queued(&mut self) -> Option<String> {
+        self.pop_next().map(|line| line.text)
+    }
+
+    /// The same, with where it came from.
+    fn pop_next(&mut self) -> Option<Queued> {
         lock(&self.queue).pop_front()
     }
 
@@ -2323,17 +2381,49 @@ mod tests {
         assert!(!r.pending_dim);
     }
 
+    fn typed_line(text: &str) -> Queued {
+        Queued {
+            text: text.to_string(),
+            steered: None,
+        }
+    }
+
     #[test]
     fn take_leading_prompts_stops_at_commands() {
-        let mut q: VecDeque<String> = ["a", "b", "/help", "c"]
+        let mut q: VecDeque<Queued> = ["a", "b", "/help", "c"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| typed_line(s))
             .collect();
         assert_eq!(take_leading_prompts(&mut q), vec!["a", "b"]);
         // The command and everything behind it wait for the turn to end.
-        assert_eq!(q, ["/help", "c"]);
+        assert_eq!(q, [typed_line("/help"), typed_line("c")]);
         assert!(take_leading_prompts(&mut q).is_empty());
         assert_eq!(q.len(), 2);
+    }
+
+    /// What a remote steered into the turn is a message for the model,
+    /// whatever it looks like: the turn takes `/quit` as text, where the
+    /// same line typed here is a command that waits for the turn's end.
+    #[test]
+    fn a_steered_message_is_text_even_when_it_looks_like_a_command() {
+        let mut r = Renderer::new();
+        r.enqueue_from("/quit".into(), 2);
+        r.enqueue_from("  /stop".into(), 2);
+        r.enqueue("then this".into());
+        r.enqueue("/mode plan".into());
+        r.enqueue_from("/new".into(), 3);
+        assert_eq!(
+            take_leading_prompts(&mut lock(&r.queue)),
+            vec!["/quit", "  /stop", "then this"]
+        );
+        // Behind a command typed here, it waits with it — and is still
+        // the remote's message when its turn comes.
+        assert_eq!(r.queued_len(), 2);
+        assert_eq!(r.pop_next(), Some(typed_line("/mode plan")));
+        let left = r.pop_next().unwrap();
+        assert_eq!((left.text.as_str(), left.steered), ("/new", Some(3)));
+        assert!(!left.command());
+        assert!(typed_line(" /new").command() && !typed_line("new /x").command());
     }
 
     #[test]
