@@ -95,7 +95,11 @@
 //! drains ([`Ui::command_input`]) and is kept nowhere.
 
 mod client;
+#[allow(dead_code)]
+mod complete;
 mod config;
+#[allow(dead_code)]
+mod history;
 mod host;
 mod input;
 pub(crate) mod manager;
