@@ -152,9 +152,10 @@ process is killed. Without this a server that hung at startup held the session
 forever (stdio) or for as long as the HTTP client's own read timeout (HTTP).
 The limit is per request, so a server that answers each step slowly can take
 a few times as long in total. A tool call that runs past `tool_timeout_secs`
-returns an error to the model and the connection stays usable: over stdio the
-server is sent `notifications/cancelled` and whatever it still answers for
-that call is discarded; over HTTP each call is its own exchange.
+returns an error to the model and the connection stays usable: the server
+is sent `notifications/cancelled`, and whatever it still answers for that
+call is discarded (stdio) or never read (HTTP, where each call is its own
+exchange).
 
 With the [Claude backend](claude.md) the servers are handed to `claude`, which
 connects them itself: `enabled = false` is honoured (the server is left out),
@@ -396,27 +397,99 @@ handles their instructions its own way.
 
 ## The Streamable HTTP transport in detail
 
-`src/mcp/http.rs` (`connect_http`, `HttpServer`) POSTs each JSON-RPC message
-to the server's URL with `Accept: application/json, text/event-stream`, and
-accepts either response shape:
+`src/mcp/http.rs` (`connect_http`, `HttpServer`) is written against the
+`2025-03-26` revision of the protocol, the one it asks for in `initialize`,
+and works with whichever revision the server answers. It shares all its
+handshake and tool-wrapping logic with the stdio transport via the `JsonRpc`
+trait, and is covered by its own tests against a hand-rolled HTTP server.
 
-- `Content-Type: application/json` — a single JSON-RPC object.
-- `Content-Type: text/event-stream` — the (fully-buffered) SSE body is
-  scanned for `data: <json>` lines and the one whose `id` matches the
-  request is picked out; other events (notifications, unrelated ids) are
-  ignored.
+**Sending.** Each JSON-RPC message is one POST to the server's URL with
+`Accept: application/json, text/event-stream`. A request is answered in
+either shape:
 
-If the server returns an `Mcp-Session-Id` header on `initialize`, it's
-captured and echoed back as a request header on every subsequent call, as
-the spec requires. It shares all its handshake and tool-wrapping logic with
-the stdio transport via the `JsonRpc` trait, and is covered by its own
-end-to-end test against a hand-rolled HTTP server.
+- `Content-Type: application/json` — the response;
+- `Content-Type: text/event-stream` — an SSE stream, read as it arrives
+  until the response does.
 
-**Known gaps:** no server-initiated requests/notifications delivered over a
-long-lived GET SSE stream (only the SSE embedded in the direct response to
-our own POST is read), no resumable-stream replay (`Last-Event-ID`), and no
-batched JSON-RPC requests (an array of messages in one POST). These cover
-the common path most current MCP servers implement.
+**The session.** If the server returns an `Mcp-Session-Id` header on
+`initialize`, it is sent with every later request. So is the revision the
+server answered `initialize` with, as `MCP-Protocol-Version` (required from
+`2025-06-18` on; an earlier server ignores it).
+
+- A `404` to a request carrying the session id means the server ended the
+  session. atelier starts another — `initialize` without a session id, then
+  `notifications/initialized` — and sends the request again, once. The
+  server's tools stay the ones it listed when it was first connected.
+- When a server is dropped (the session ends, `/mcp remove`), atelier ends
+  the session with an HTTP `DELETE` where the server gave an id, waiting two
+  seconds at most for it. A server may refuse (`405`); nothing depends on
+  the answer.
+
+**What the server sends on its own.** Once the handshake is done atelier
+opens the server's stream with a `GET` and reads it for as long as the
+server is connected, on a thread of its own: no tool call waits on it. A
+server that answers `405` — or anything else that is neither a stream nor a
+passing failure (`408`, `429`, `5xx`) — offers no stream and is used
+without one. A server may also send messages of its own inside the stream
+that answers a POST, before the response. Either way, and over stdio too:
+
+| The server sends | atelier |
+|------------------|---------|
+| `ping` | answers with an empty result |
+| `sampling/createMessage`, `elicitation/create`, `roots/list`, any other request | answers with the JSON-RPC error `-32601`. atelier declares none of these client capabilities, so a server that follows the protocol does not ask |
+| `notifications/tools/list_changed`, `…/resources/list_changed`, `…/prompts/list_changed` | reads and drops it: the tools, resources and prompts stay those listed at connection. `/mcp remove` and `/mcp add` (or a restart) list them again |
+| `notifications/progress`, `notifications/message` (logging), any other notification | reads and drops it |
+
+Over HTTP the answer to a server's request is a POST of its own, sent before
+anything more is read. Over stdio the server's messages are read while a
+request of atelier's waits for its answer, so a `ping` sent between two
+tool calls is answered at the next one.
+
+**Reconnecting and resuming.** When the `GET` stream ends it is reopened:
+after the time the server's last `retry:` named, one second if it named
+none, and longer each time in a row that the stream could not be opened or
+brought nothing (doubling, up to a minute). A server that has never opened
+a stream is given up on after five failed attempts; one that has is retried
+without end. A stream silent for five minutes is taken for dead and
+reopened.
+
+atelier remembers the `id:` of the last SSE event of each stream and sends
+it as `Last-Event-ID` when it reopens that stream. This applies to the
+`GET` stream and to the stream answering a POST: if that one ends before
+the response has arrived, atelier takes it up with a `GET` carrying the last
+event id — as often as needed, waiting as the server's `retry:` says, so a
+server that closes the connection to be polled (as the `2025-11-25`
+revision describes) is polled — until the response arrives or the call's
+timeout passes. A response stream that ends without having given an event
+id cannot be resumed: the call fails.
+
+**Batches.** The `2025-03-26` revision lets a server put several messages
+in one JSON array — in a JSON body, in one SSE event — and requires a
+client to accept that; `2025-06-18` removed batching. atelier accepts a
+batch from a server of any revision, on both transports, and never sends
+one: it has one request in flight per connection, so there is nothing to
+put in one.
+
+**Timeouts.** A call that runs past `tool_timeout_secs` has its connection
+closed and is followed by `notifications/cancelled` (not waited for).
+
+**Still not supported:**
+
+- Acting on notifications. A `list_changed` does not refresh a connected
+  server's tools, resources or prompts; progress and log messages are not
+  shown.
+- Serving the server's requests other than `ping`: sampling, elicitation
+  and roots.
+- Sending batches (see above), and cancelling a call other than by its
+  timeout.
+- Reusing connections: each POST and each `GET` opens a connection of its
+  own (HTTP/1.1), so that a response can be read as it streams. A remote
+  server costs one TLS handshake per call.
+- The older HTTP+SSE transport of the `2024-11-05` revision (a `GET` that
+  names a separate endpoint to POST to).
+
+None of this has been run against a remote MCP server yet: the tests play
+the server's part on a loopback port.
 
 ## Resources
 
