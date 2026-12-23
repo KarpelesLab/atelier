@@ -299,6 +299,16 @@ fn edit(state: &mut State, behind: &mut dyn FnMut() -> Behind) -> Result<()> {
                 }
             }
             Some(Event::Resize) => draw(state)?,
+            // What is pasted is text for the field being edited, and none
+            // of the screen's keys.
+            Some(Event::Paste(text)) => {
+                if state.editing.is_some() {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        handle_key(state, Key::Char(c));
+                    }
+                    draw(state)?;
+                }
+            }
             Some(Event::Key(k)) => {
                 if handle_key(state, k) {
                     return Ok(());

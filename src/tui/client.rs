@@ -56,7 +56,7 @@ use super::term::{self, Event, Key};
 use super::workers::{Review, Step};
 use super::{
     CommandNews, KEY_POLL, KeyAction, PROMPT, RawGuard, Renderer, SPINNER_TICK, TYPING_POLL,
-    approval_key, edit_key, question_key, truncate_tail_head,
+    approval_key, complete, line, question_key, truncate_tail_head,
 };
 use crate::agent::Approval;
 use crate::own::Live;
@@ -118,6 +118,8 @@ enum Sent {
     Stop,
     /// `owner/status`, for what the strip says of the owner's jobs.
     Owner,
+    /// `commands/list`, for the names Tab completes.
+    Commands,
 }
 
 /// A screen to put up, on what the owner answered.
@@ -713,6 +715,10 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
         } else {
             match term::poll(KEY_POLL)? {
                 Some(Event::Resize) => dirty = true,
+                Some(Event::Paste(text)) => {
+                    dirty = true;
+                    pasted(r, link, &text);
+                }
                 Some(Event::Key(k)) => {
                     dirty = true;
                     if let Next::Leave(line) = key(r, link, k)? {
@@ -956,14 +962,74 @@ fn key(r: &mut Renderer, link: &mut Link, k: Key) -> Result<Next> {
     if link.request_only {
         return Ok(Next::Stay);
     }
-    if k == Key::Ctrl('c') && r.editor.is_empty() {
+    if k == Key::Ctrl('c') && r.at_rest() {
         ctrl_c(r, link);
         return Ok(Next::Stay);
     }
-    match edit_key(r, k) {
+    // The history is the session's project's, and a path in a prompt is
+    // completed from where the session is, as far as that is here too.
+    if let Some(there) = link.session["cwd"].as_str() {
+        r.aids.project(Path::new(there));
+    }
+    if k == Key::Tab && !tab(r, link) {
+        return Ok(Next::Stay);
+    }
+    match line::key(r, k) {
         KeyAction::Exit => Ok(Next::Leave(None)),
         KeyAction::Submit(line) => Ok(submit(r, link, line.trim())),
         KeyAction::Edited => Ok(Next::Stay),
+    }
+}
+
+/// Tab is about to complete something. A command's name is completed
+/// from the names the owner lists (`commands/list`): asked for now, and
+/// again at each such Tab, for what the session has by then. Returns
+/// whether the key can go on to the input line — not yet, when it is the
+/// answer that will have the names: Tab is pressed again by its arrival
+/// ([`listed`]), unless another key came first.
+fn tab(r: &mut Renderer, link: &mut Link) -> bool {
+    if r.aids.busy() || !line::at_command_name(r) {
+        return true;
+    }
+    let known = !r.aids.commands.is_empty();
+    let asked = link
+        .waiting
+        .values()
+        .any(|sent| matches!(sent, Sent::Commands));
+    // The session answers between turns; during one, the names are those
+    // it gave before.
+    if !link.busy && !asked {
+        link.request("commands/list", json!({}), Sent::Commands);
+    }
+    match (known, link.busy) {
+        (true, _) => {}
+        (false, false) => r.aids.tab_waits = true,
+        (false, true) => r
+            .aids
+            .say("the commands can be listed once this turn is over"),
+    }
+    known
+}
+
+/// The owner listed the commands.
+fn listed(r: &mut Renderer, result: &Value) {
+    r.aids.commands = complete::commands(result);
+    if std::mem::take(&mut r.aids.tab_waits) && line::at_command_name(r) {
+        line::key(r, Key::Tab);
+    }
+}
+
+/// Text was pasted, with the keyboard this terminal's own: into the line
+/// being written — the answer to a question, or the draft. It answers no
+/// approval, whatever letters it holds.
+fn pasted(r: &mut Renderer, link: &mut Link, text: &str) {
+    if r.approval_pending {
+        return;
+    }
+    if r.question.is_some() {
+        r.editor.paste(text);
+    } else if !link.request_only {
+        line::paste(r, text);
     }
 }
 
@@ -1298,6 +1364,10 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
             link.branch = link.session["cwd"].as_str().and_then(git_branch);
         }
         (Sent::Owner, None) => link.workers = result["workers"].as_u64().unwrap_or(0),
+        (Sent::Commands, None) => listed(r, result),
+        // A turn started first, or the owner is from before it could be
+        // asked: the names stay as they were, and Tab is not waited for.
+        (Sent::Commands, Some(_)) => r.aids.tab_waits = false,
         // The turn ended first: the message is a prompt of its own.
         (Sent::Steer(line), Some(NO_TURN)) => {
             link.busy = false;

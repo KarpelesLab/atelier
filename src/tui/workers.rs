@@ -208,7 +208,8 @@ impl Panel {
             }
             let k = match term::poll(BEHIND_POLL)? {
                 Some(Event::Key(k)) => k,
-                Some(Event::Resize) => continue,
+                // (What is pasted is none of the screen's keys.)
+                Some(Event::Resize | Event::Paste(_)) => continue,
                 None => {
                     let now = behind();
                     // Nothing is left to browse: closed, as by its key.

@@ -95,13 +95,12 @@
 //! drains ([`Ui::command_input`]) and is kept nowhere.
 
 mod client;
-#[allow(dead_code)]
 mod complete;
 mod config;
-#[allow(dead_code)]
 mod history;
 mod host;
 mod input;
+mod line;
 pub(crate) mod manager;
 mod term;
 mod workers;
@@ -524,6 +523,7 @@ pub fn choose(
         match term::poll(IDLE_POLL)? {
             None if gone() => break Picked::Gone,
             None | Some(Event::Resize) => {}
+            Some(Event::Paste(text)) => r.editor.paste(&text),
             Some(Event::Key(Key::Ctrl('d'))) if r.editor.is_empty() => break Picked::Dismissed,
             Some(Event::Key(k)) => match question_key(&mut r, k) {
                 Some(Answer::Labels(labels)) => {
@@ -581,6 +581,15 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
     if r.front == Front::Repl {
         print!("{PROMPT}");
         io::stdout().flush()?;
+    }
+    if r.front == Front::Terminal {
+        // The history is the project's (kept with its state), and so are
+        // the commands whose names complete: listed now for the keys of
+        // the turn that may follow, when the session is the turn's.
+        r.aids.project(&std::env::current_dir().unwrap_or_default());
+        if r.aids.commands.is_empty() {
+            r.aids.commands = complete::commands(&session.commands_data());
+        }
     }
     loop {
         if r.front == Front::Managed && remote::closing() {
@@ -661,21 +670,33 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
         match event {
             // A resize just needs a repaint; `refresh` re-reads the width.
             Event::Resize => r.refresh()?,
+            // What is pasted is text for the draft, whatever is in it.
+            Event::Paste(text) => {
+                line::paste(r, &text);
+                r.refresh()?;
+            }
             // Ctrl-C with nothing typed: there is no line to cancel, so it
             // is the standing work that is cancelled — the `/loop`s.
-            Event::Key(Key::Ctrl('c')) if r.editor.is_empty() => {
+            Event::Key(Key::Ctrl('c')) if r.at_rest() => {
                 if session.stop_loops(&mut TuiUi { r: &mut *r }) {
                     r.refresh()?;
                 }
             }
-            Event::Key(k) => match edit_key(r, k) {
-                KeyAction::Exit => return Ok(Idle::Exit),
-                KeyAction::Submit(line) => {
-                    r.push_line(format!("{PROMPT}{line}"), false);
-                    return Ok(Idle::Line(line));
+            Event::Key(k) => {
+                // The names Tab completes are the session's as it is now.
+                if k == Key::Tab && !r.aids.busy() {
+                    r.aids.commands = complete::commands(&session.commands_data());
                 }
-                KeyAction::Edited => r.refresh()?,
-            },
+                match line::key(r, k) {
+                    KeyAction::Exit => return Ok(Idle::Exit),
+                    KeyAction::Submit(line) => {
+                        r.aids.commands = complete::commands(&session.commands_data());
+                        r.push_line(format!("{PROMPT}{line}"), false);
+                        return Ok(Idle::Line(line));
+                    }
+                    KeyAction::Edited => r.refresh()?,
+                }
+            }
         }
     }
 }
@@ -690,21 +711,62 @@ enum KeyAction {
     Exit,
 }
 
-/// Apply one key to the line editor. Shared by the idle prompt and the
-/// working-state pump so editing feels identical in both.
+/// Apply one key to the draft on the input line: the editing of its text,
+/// which is the same wherever a line is typed — at the prompt, where
+/// [`line::key`] adds the history and completion to it, and in an answer
+/// to a question.
+///
+/// | Key | |
+/// |-----|---|
+/// | Enter | Enter the line — after a backslash, start a new line in its place |
+/// | Ctrl-J, Alt-Enter | Start a new line (Shift-Enter too, where the terminal tells it from Enter) |
+/// | Left, Right, Ctrl-B, Ctrl-F | One character |
+/// | Ctrl-Left, Ctrl-Right, Alt-B, Alt-F | One word |
+/// | Home, End, Ctrl-A, Ctrl-E | The start and the end of the line |
+/// | Up, Down | One row, in a draft of several |
+/// | Backspace, Delete, Ctrl-D | One character (Ctrl-D on an empty line leaves) |
+/// | Alt-Backspace, Alt-D | The word before the cursor, the word after it |
+/// | Ctrl-W | Back to the last space |
+/// | Ctrl-U, Ctrl-K | To the start of the line, to its end |
+/// | Ctrl-Y | Put back what the last of those cut — or Ctrl-C cleared |
+/// | Ctrl-C | Clear the draft |
+/// | Ctrl-L | A clean screen: what is on it scrolls away, and stays in the scrollback |
 fn edit_key(r: &mut Renderer, k: Key) -> KeyAction {
+    let editor = &mut r.editor;
     match k {
-        Key::Ctrl('d') if r.editor.is_empty() => return KeyAction::Exit,
-        // Ctrl-C cancels the current (unsent) input.
-        Key::Ctrl('c') => r.editor.clear(),
-        Key::Char(c) => r.editor.insert(c),
-        Key::Backspace => r.editor.backspace(),
-        Key::Delete => r.editor.delete(),
-        Key::Left => r.editor.left(),
-        Key::Right => r.editor.right(),
-        Key::Home => r.editor.home(),
-        Key::End => r.editor.end(),
-        Key::Enter => return KeyAction::Submit(r.editor.take()),
+        Key::Ctrl('d') if editor.is_empty() => return KeyAction::Exit,
+        Key::Ctrl('d') | Key::Delete => editor.delete(),
+        // Ctrl-C cancels the current (unsent) input, which Ctrl-Y brings
+        // back.
+        Key::Ctrl('c') => editor.kill_all(),
+        Key::Char(c) => editor.insert(c),
+        Key::Ctrl('j') | Key::AltEnter => editor.insert('\n'),
+        // A backslash at the end of a line continues it, as in a shell.
+        Key::Enter if editor.follows('\\') => {
+            editor.backspace();
+            editor.insert('\n');
+        }
+        Key::Enter => return KeyAction::Submit(editor.take()),
+        Key::Backspace => editor.backspace(),
+        Key::Left | Key::Ctrl('b') => editor.left(),
+        Key::Right | Key::Ctrl('f') => editor.right(),
+        Key::WordLeft | Key::Alt('b') => editor.word_left(),
+        Key::WordRight | Key::Alt('f') => editor.word_right(),
+        Key::Home | Key::Ctrl('a') => editor.home(),
+        Key::End | Key::Ctrl('e') => editor.end(),
+        Key::Up => {
+            editor.up(line::cols());
+        }
+        Key::Down => {
+            editor.down(line::cols());
+        }
+        Key::AltBackspace => editor.kill_word_back(),
+        Key::Alt('d') => editor.kill_word_forward(),
+        Key::Ctrl('w') => editor.kill_space_word_back(),
+        Key::Ctrl('u') => editor.kill_to_start(),
+        Key::Ctrl('k') => editor.kill_to_end(),
+        Key::Ctrl('y') => editor.yank(),
+        Key::Ctrl('l') => r.clean = true,
         _ => {}
     }
     KeyAction::Edited
@@ -880,6 +942,17 @@ fn pump(
         };
         match event {
             Some(Event::Resize) => r.refresh()?,
+            // What is pasted is text: for the answer or the message being
+            // written, and never an answer to an approval by itself.
+            Some(Event::Paste(text)) => {
+                if r.approval_pending {
+                } else if r.question.is_some() {
+                    r.editor.paste(&text);
+                } else {
+                    line::paste(r, &text);
+                }
+                r.refresh()?;
+            }
             Some(Event::Key(k)) => {
                 if k == Key::Ctrl('t') && r.command.is_some() {
                     r.attach()?;
@@ -957,7 +1030,7 @@ fn pump(
 /// queues it rather than sending. Ctrl-C on an empty line drops the queue,
 /// or, with nothing queued, stops the turn.
 fn working_key(r: &mut Renderer, k: Key) {
-    if k == Key::Ctrl('c') && r.editor.is_empty() {
+    if k == Key::Ctrl('c') && r.at_rest() {
         let dropped = r.clear_queue();
         if dropped > 0 {
             r.push_line(format!("! dropped {dropped} queued message(s)"), true);
@@ -969,7 +1042,7 @@ fn working_key(r: &mut Renderer, k: Key) {
         }
         return;
     }
-    match edit_key(r, k) {
+    match line::key(r, k) {
         KeyAction::Submit(line) => {
             if !line.trim().is_empty() {
                 r.enqueue(line);
@@ -1300,9 +1373,13 @@ struct Renderer {
     pending: String,
     /// Whether `pending` is styled as reasoning (dimmed).
     pending_dim: bool,
-    /// Row count of the live region as last drawn, so the next refresh knows
-    /// how far up to walk before clearing.
-    live_height: u16,
+    /// The live region as last drawn, so the next refresh knows how far up
+    /// to walk before clearing: `None` when it is not on the screen.
+    drawn: Option<Drawn>,
+    /// What the input line has beyond its text: history, completion.
+    aids: line::Aids,
+    /// Ctrl-L was pressed: the next refresh starts on a clean screen.
+    clean: bool,
     /// When the running turn started; `None` while idle. Drives the spinner
     /// and elapsed counter in the status strip.
     working: Option<Instant>,
@@ -1346,7 +1423,9 @@ impl Renderer {
             scroll: Vec::new(),
             pending: String::new(),
             pending_dim: false,
-            live_height: 0,
+            drawn: None,
+            aids: line::Aids::new(),
+            clean: false,
             working: None,
             progress: None,
             approval_pending: false,
@@ -1429,6 +1508,10 @@ impl Renderer {
         let command = self.command.as_mut().expect("checked above");
         out.write_all(&command.last_line)?;
         out.flush()?;
+        drop(out);
+        // The command gets what is typed as a terminal sends it: a paste
+        // is marked only if the command itself asks its terminal for that.
+        term::paste_marks(false);
         command.attached = true;
         command.wants_input = false;
         self.send_command(CommandInput::Attach);
@@ -1448,6 +1531,8 @@ impl Renderer {
             out.write_all(b"\r\n")?;
             out.flush()?;
         }
+        // The keys are atelier's again, and so is what is pasted.
+        term::paste_marks(true);
         self.send_command(CommandInput::Detach);
         Ok(())
     }
@@ -1649,13 +1734,21 @@ impl Renderer {
         }
     }
 
-    /// Queue a whole line for the scrollback.
+    /// Queue a whole line for the scrollback. A line that echoes what was
+    /// entered (it starts with the prompt) may be a draft of many lines:
+    /// see [`echoed`].
     fn push_line(&mut self, text: String, dim: bool) {
         if self.front == Front::Repl {
             if dim {
                 println!("{}{text}{}", term::DIM, term::RESET);
             } else {
                 println!("{text}");
+            }
+            return;
+        }
+        if text.starts_with(PROMPT) && (text.contains('\n') || text.len() > ECHO_COLS) {
+            for text in echoed(&text) {
+                self.scroll.push(ScrollLine { text, dim });
             }
             return;
         }
@@ -1713,9 +1806,23 @@ impl Renderer {
         self.commit_pending_if_any();
     }
 
+    /// Whether the input line is at rest: nothing typed, and no search or
+    /// list of candidates for the next key to go to.
+    fn at_rest(&self) -> bool {
+        self.editor.is_empty() && !self.aids.busy()
+    }
+
     /// Repaint the live region, first flushing any committed lines into the
     /// scrollback above it. This is the sole routine that upholds the
     /// append-only invariant; see the module docs.
+    ///
+    /// The region, top to bottom: the output line in progress, if there is
+    /// one; the status strip; the draft, in as many rows as it takes up to
+    /// half of what the window has left ([`INPUT_ROWS`] at most), the rows
+    /// around the cursor when it is taller; and under it what the input
+    /// line has to show for the moment — the candidates of a completion,
+    /// a search through the history ([`line::panel`]). The cursor is left
+    /// where typing goes: in the draft, or in the search.
     fn refresh(&mut self) -> io::Result<()> {
         if self.front == Front::Repl {
             return io::stdout().flush();
@@ -1730,41 +1837,132 @@ impl Renderer {
         if self.attached() {
             return Ok(());
         }
-        let width = term::size().map_or(80, |(w, _)| w).max(1);
+        let (width, height) = term::size().unwrap_or((80, 24));
+        let (width, height) = (width.max(1), height.max(1));
+        let cols = usize::from(width);
         let mut out = io::stdout().lock();
         write!(out, "{}", term::HIDE_CURSOR)?;
         self.leave_live(&mut out)?;
+        // Ctrl-L: what is on the screen scrolls off its top — into the
+        // terminal's scrollback, where it stays — and the live region is
+        // drawn at the top of a clean screen.
+        if std::mem::take(&mut self.clean) {
+            let down = "\n".repeat(usize::from(height));
+            write!(out, "{down}{}", term::move_to(0, 0))?;
+        }
 
         // --- Draw the live region (top to bottom) ---
-        let mut height: u16 = 0;
+        // The columns each row takes, for the next refresh to find its way
+        // back up whatever became of the window.
+        let mut rows: Vec<u16> = Vec::new();
 
         // 1. The in-progress output fragment, if any (dim when reasoning).
         if !self.pending.is_empty() {
-            let shown = truncate_tail(&self.pending, width as usize);
+            let shown = truncate_tail(&self.pending, cols);
             let style = if self.pending_dim { term::DIM } else { "" };
             write!(out, "{style}{shown}{}\r\n", term::RESET)?;
-            height += 1;
+            rows.push(input::text_width(&shown) as u16);
         }
 
         // 2. The status strip: a reverse-video bar padded to full width.
-        let bar = pad_to(&self.status_line(), width as usize);
+        let bar = pad_to(&self.status_line(), cols);
         write!(out, "{}{bar}{}\r\n", term::REVERSE, term::RESET)?;
-        height += 1;
+        rows.push(width);
 
-        // 3. The input line, horizontally scrolled to keep the cursor visible.
-        let (shown, col) = self.editor.view(width as usize, PROMPT_COLS);
-        write!(out, "{PROMPT}{shown}")?;
-        height += 1;
+        // 3. The draft, wrapped, and what goes under it.
+        let room = usize::from(height).saturating_sub(rows.len());
+        let layout = self
+            .editor
+            .layout(line::text_cols(cols), (room / 2).clamp(1, INPUT_ROWS));
+        let panel = line::panel(self, cols, room.saturating_sub(layout.rows.len()));
+        let top = rows.len();
+        let last = layout.rows.len() - 1;
+        for (n, row) in layout.rows.iter().enumerate() {
+            // The prompt where the draft starts; an arrow where more of
+            // it is out of sight.
+            let more = (n == 0 && layout.above > 0, n == last && layout.below > 0);
+            let gutter = match more {
+                _ if row.first => PROMPT,
+                (true, true) => "↕ ",
+                (true, false) => "↑ ",
+                (false, true) => "↓ ",
+                (false, false) => "  ",
+            };
+            let end = if n > 0 { "\r\n" } else { "" };
+            write!(out, "{end}{gutter}{}", row.text)?;
+            rows.push((PROMPT_COLS + row.width) as u16);
+        }
+        for row in &panel.rows {
+            write!(out, "\r\n")?;
+            for (text, tone) in row {
+                let style = match tone {
+                    complete::Tone::Plain => "",
+                    complete::Tone::Dim => term::DIM,
+                    complete::Tone::Chosen => term::REVERSE,
+                };
+                write!(out, "{style}{text}{}", term::RESET)?;
+            }
+            rows.push(complete::row_width(row) as u16);
+        }
 
-        // Park the cursor at the edit position on the input row.
+        // Park the cursor where typing goes.
+        let (row, col) = match panel.cursor {
+            Some((row, col)) => (top + layout.rows.len() + row, col),
+            None => (top + layout.cursor.0, PROMPT_COLS + layout.cursor.1),
+        };
         write!(
             out,
-            "{}{}",
+            "{}{}{}",
+            term::move_up((rows.len() - 1 - row) as u16),
             term::move_to_column(col as u16),
             term::SHOW_CURSOR
         )?;
-        self.live_height = height;
+        self.drawn = Some(Drawn {
+            width,
+            rows,
+            cursor: (row as u16, col as u16),
+        });
         out.flush()
+    }
+}
+
+/// The most rows the draft takes on the screen; a longer one scrolls.
+const INPUT_ROWS: usize = 12;
+
+/// The live region as it was last drawn.
+struct Drawn {
+    /// How wide the window was.
+    width: u16,
+    /// The columns each of its rows took, top to bottom.
+    rows: Vec<u16>,
+    /// Where the cursor was left: the row among them, and the column.
+    cursor: (u16, u16),
+}
+
+impl Drawn {
+    /// How many rows above the cursor the region starts, now that the
+    /// window is `width` columns wide. In a window that got narrower the
+    /// terminal has wrapped the rows that no longer fit — the status strip
+    /// always, being as wide as the window was — and the cursor went down
+    /// with them ([`term::rewraps`] says whether the terminal is one that
+    /// does).
+    fn above(&self, width: u16) -> u16 {
+        let (row, col) = self.cursor;
+        if width >= self.width || !term::rewraps() {
+            return row;
+        }
+        let width = width.max(1);
+        let row = usize::from(row).min(self.rows.len());
+        let wrapped: u16 = self.rows[..row]
+            .iter()
+            .map(|w| (*w).max(1).div_ceil(width))
+            .sum();
+        // A cursor past the end of its row's text stays with the last
+        // character of it. (Where terminals differ, this is the count
+        // that walks up too little rather than into the scrollback.)
+        let at_end = self.rows.get(row).is_some_and(|w| col >= *w);
+        let within = if at_end { col.saturating_sub(1) } else { col };
+        wrapped + within / width
     }
 }
 
@@ -1776,10 +1974,14 @@ impl Renderer {
     fn leave_live(&mut self, out: &mut impl Write) -> io::Result<()> {
         // Walk to the top-left of the previously drawn live region and wipe
         // it (nothing above it is ever touched).
+        let up = match self.drawn.take() {
+            Some(drawn) => drawn.above(term::size().map_or(drawn.width, |(w, _)| w)),
+            None => 0,
+        };
         write!(
             out,
             "{}{}{}",
-            term::move_up(self.live_height.saturating_sub(1)),
+            term::move_up(up),
             term::move_to_column(0),
             term::CLEAR_DOWN
         )?;
@@ -1787,11 +1989,65 @@ impl Renderer {
         // Flush committed lines — printed once here, then immutable scrollback.
         for line in std::mem::take(&mut self.scroll) {
             let style = if line.dim { term::DIM } else { "" };
-            write!(out, "{style}{}{}\r\n", line.text, term::RESET)?;
+            // (Output is written as is: a line feed alone would not go
+            // back to the first column.)
+            let text = match line.text.contains('\n') {
+                true => line.text.replace('\n', "\r\n"),
+                false => line.text,
+            };
+            write!(out, "{style}{text}{}\r\n", term::RESET)?;
         }
-        self.live_height = 0;
         out.flush()
     }
+}
+
+/// The most lines of an entered draft that its echo in the scrollback
+/// shows, and how many of them are its last.
+const ECHO_LINES: usize = 20;
+const ECHO_TAIL: usize = 3;
+/// The most of one line of it, and how much of that is the line's end.
+const ECHO_COLS: usize = 2000;
+const ECHO_END: usize = 80;
+
+/// The scrollback lines for the echo `text` of what was entered — the
+/// prompt, the draft, and whatever the echo says after it. The lines after
+/// the first are indented under it; of a draft of more than [`ECHO_LINES`]
+/// lines (a paste, usually) the middle is left out, and so is the middle
+/// of a line of more than [`ECHO_COLS`] characters — each with a count of
+/// what is not shown. The model gets all of it either way.
+fn echoed(text: &str) -> Vec<String> {
+    let cut = |line: &str| -> String {
+        let count = match line.len() > ECHO_COLS {
+            true => line.chars().count(),
+            false => 0,
+        };
+        if count <= ECHO_COLS {
+            return line.to_string();
+        }
+        let head: String = line.chars().take(ECHO_COLS - ECHO_END).collect();
+        let end: String = line.chars().skip(count - ECHO_END).collect();
+        format!("{head} … {} more characters … {end}", count - ECHO_COLS)
+    };
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.len() > 1 && lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let skipped = match lines.len() > ECHO_LINES {
+        true => ECHO_LINES - ECHO_TAIL..lines.len() - ECHO_TAIL,
+        false => 0..0,
+    };
+    let mut out = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        if n == skipped.start && !skipped.is_empty() {
+            out.push(format!("  … {} more lines …", skipped.len()));
+        }
+        match n {
+            _ if skipped.contains(&n) => {}
+            0 => out.push(cut(line)),
+            _ => out.push(format!("  {}", cut(line))),
+        }
+    }
+    out
 }
 
 /// A synchronous [`Ui`] over the renderer, used on the main thread for slash
@@ -1920,18 +2176,26 @@ fn spinner_frame(elapsed: Duration) -> char {
     SPINNER[idx]
 }
 
-/// Truncate `s` to `width` columns, keeping the tail (with a leading `…` when
-/// clipped). Used for the live output fragment so the freshest text is visible.
+/// Truncate `s` to `width` columns — as a terminal counts them, two for a
+/// wide character — keeping the tail (with a leading `…` when clipped). Used
+/// for the live output fragment so the freshest text is visible.
 fn truncate_tail(s: &str, width: usize) -> String {
-    let count = s.chars().count();
-    if count <= width {
+    if input::text_width(s) <= width {
         return s.to_string();
     }
-    if width <= 1 {
-        return s.chars().skip(count - width).collect();
+    // The end of it, in the columns the `…` leaves (all of them, where
+    // there is no room for one).
+    let room = if width <= 1 { width } else { width - 1 };
+    let (mut start, mut taken) = (s.len(), 0);
+    for (at, c) in s.char_indices().rev() {
+        taken += input::char_width(c);
+        if taken > room {
+            break;
+        }
+        start = at;
     }
-    let tail: String = s.chars().skip(count - (width - 1)).collect();
-    format!("…{tail}")
+    let mark = if width <= 1 { "" } else { "…" };
+    format!("{mark}{}", &s[start..])
 }
 
 /// Truncate `s` to at most `max` chars, keeping the head (with a trailing `…`).
@@ -1946,8 +2210,8 @@ fn truncate_tail_head(s: &str, max: usize) -> String {
 
 /// Clip `s` to `width` columns, right-padding with spaces to exactly fill it.
 fn pad_to(s: &str, width: usize) -> String {
-    let mut out: String = s.chars().take(width).collect();
-    let len = out.chars().count();
+    let mut out = input::clip(s, width).to_string();
+    let len = input::text_width(&out);
     if len < width {
         out.push_str(&" ".repeat(width - len));
     }
@@ -1971,10 +2235,17 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) {
         // Still raw here (the modes come back when `_raw` drops, after
-        // this): leave the shell prompt on a fresh line below the last
-        // input row.
+        // this): leave the shell prompt on a fresh line below the cursor's
+        // row, with nothing under it of what was drawn there — the rest
+        // of a draft of several rows, or what was listed under it.
         let mut out = io::stdout();
-        let _ = write!(out, "{}{}\r\n", term::RESET, term::SHOW_CURSOR);
+        let _ = write!(
+            out,
+            "{}{}\r\n{}",
+            term::RESET,
+            term::SHOW_CURSOR,
+            term::CLEAR_DOWN
+        );
         let _ = out.flush();
     }
 }
