@@ -3346,7 +3346,9 @@ fn a_remote_terminal_is_typed_at_and_interrupts_like_the_owners() {
 /// A session with no terminal of its own has no screen to draw the
 /// settings on: `/config` reaching it as a line of its own — steered into a
 /// turn, served when the turn is over — prints them, and the session goes
-/// on. (A remote terminal's `/config` is its own screen, above.)
+/// on. (A remote terminal's `/config` is its own screen, above.) Nor has it
+/// a screen to leave a line on while nobody is attached: the next terminal
+/// that attaches is shown it.
 #[test]
 fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     let mock = Mock::scripted(|n, body| {
@@ -3384,6 +3386,31 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     // And it is still there to be asked.
     wait_idle(&dir);
     assert_eq!(raw.result("owner/status", json!({}))["pid"], owner["pid"]);
+
+    // What it says with nobody attached, it has no screen to leave on:
+    // that is kept for the next terminal that attaches, with when it was.
+    std::fs::remove_file(dir.join("started")).unwrap();
+    std::fs::remove_file(dir.join("go")).unwrap();
+    raw.result("turn/start", json!({ "text": "hold" }));
+    wait_until("the command to start", || dir.join("started").exists());
+    raw.result("turn/steer", json!({ "text": "/config" }));
+    drop(raw);
+    let mut asking = Remote::connect(&dir);
+    wait_until("the remote to be gone", || {
+        asking.result("owner/status", json!({}))["remotes"] == 0
+    });
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_until("the turn to end", || {
+        asking.result("owner/status", json!({}))["busy"] == false
+    });
+    thread::sleep(Duration::from_millis(300));
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("s ago, with no terminal attached ──");
+    remote.wait_for("context limit:");
+    assert_eq!(drawn(&remote, "with no terminal attached"), 1);
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+
     manager.keys(b"q");
     assert_eq!(manager.exit(), 0);
 }

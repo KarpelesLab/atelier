@@ -62,6 +62,14 @@ pub fn typing() -> bool {
     hub().is_some_and(|hub| hub.typing())
 }
 
+/// Tell the remote that just attached what the session said while nobody
+/// was attached, where it had no terminal of its own to say it on.
+pub fn missed(remote: u64) {
+    if let Some(hub) = hub() {
+        hub.missed(remote);
+    }
+}
+
 /// Leave the session as it is now, for what remotes are answered without
 /// it (`session/status`, `session/history`, `initialize`).
 pub fn publish(snapshot: impl FnOnce() -> Snapshot) {

@@ -1444,6 +1444,13 @@ running now. `session` is as of the last time the session was idle.
 - **What is waiting for an answer** — an `approval/request` or a
   `question/request` nobody has answered yet — is sent to a remote that
   attaches while it waits.
+- **What was said with nobody attached**, by a session that has no terminal
+  of its own (a [managed session](manager.md)): the lines it produced
+  between turns — [`event/idle`](#eventidle) of kind `info` or `notice`: a
+  background job that ended, a message from another instance — are kept,
+  the last 100 of them, and sent to the first remote that attaches with
+  `"terminal": true`, each with `ago_ms`: how long ago that was. A session
+  with a terminal has said it there.
 
 ### Turns
 

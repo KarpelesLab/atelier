@@ -77,7 +77,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -358,7 +358,15 @@ struct State {
     /// that left without taking its word back is not among the remotes any
     /// more, and does not count.
     typing: BTreeSet<u64>,
+    /// What the session said between turns with nobody attached and no
+    /// terminal of its own to say it on (`event/idle`'s params), and when:
+    /// for the next remote that shows the session to somebody (see
+    /// [`Hub::missed`]). The last [`MISSED`] of it.
+    missed: VecDeque<(Instant, Value)>,
 }
+
+/// How much of what nobody was there to hear is kept.
+const MISSED: usize = 100;
 
 impl State {
     fn busy(&self) -> bool {
@@ -1149,6 +1157,36 @@ impl Hub {
         lock(&self.state).targets(true).len()
     }
 
+    /// What was said while nobody was attached (see [`State::missed`]),
+    /// for the remote that just attached: as `event/idle`, each with how
+    /// long ago it was (`ago_ms`). Only for a remote that is somebody's
+    /// screen (`terminal`): a program passing a message on is not told
+    /// what was meant for whoever looks next.
+    pub(super) fn missed(&self, remote: u64) {
+        let (remote, lines) = {
+            let mut state = lock(&self.state);
+            let Some(remote) = state.remotes.get(&remote).cloned() else {
+                return;
+            };
+            if !remote.terminal.load(Ordering::Relaxed) {
+                return;
+            }
+            let lines: Vec<String> = state
+                .missed
+                .drain(..)
+                .map(|(at, mut params)| {
+                    let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    params["ago_ms"] = Value::from(ago);
+                    notification("event/idle", params)
+                })
+                .collect();
+            (remote, lines)
+        };
+        for line in &lines {
+            remote.send(line);
+        }
+    }
+
     /// Whether the user of an attached remote has a line under way.
     pub(super) fn typing(&self) -> bool {
         let state = lock(&self.state);
@@ -1315,7 +1353,21 @@ impl Hub {
                     notification(&format!("event/{kind}"), params)
                 }
                 Some(Running::Busy) => notification(&format!("event/{kind}"), params),
-                None if state.remotes.is_empty() => return,
+                // Nobody hears it. Where this is the session's only
+                // screen, a line for its user — a job that ended, a
+                // message from another instance — is kept for whoever
+                // looks next.
+                None if state.remotes.is_empty() => {
+                    if self.record.kind == super::Kind::Managed && matches!(kind, "info" | "notice")
+                    {
+                        params["kind"] = Value::from(kind);
+                        if state.missed.len() >= MISSED {
+                            state.missed.pop_front();
+                        }
+                        state.missed.push_back((Instant::now(), params));
+                    }
+                    return;
+                }
                 None => {
                     params["kind"] = Value::from(kind);
                     notification("event/idle", params)

@@ -177,6 +177,9 @@ struct Link {
     steered: Vec<String>,
     /// The turn was asked to stop, and has not ended yet.
     stopping: bool,
+    /// When the session last said something nobody was attached to hear,
+    /// as the line above it here says: one line for all that was said then.
+    missed: Option<String>,
     /// What the owner was last told of a line being under way here.
     typing: bool,
     /// The end of what was typed to a command that stops inside a
@@ -309,6 +312,18 @@ impl Link {
                 self.session[key] = value.clone();
             }
         }
+    }
+
+    /// Whether a line entered here is still ahead of what is typed now:
+    /// sent and not answered yet, or waiting to be sent.
+    fn line_ahead(&self) -> bool {
+        let line = |ask: &Ask| matches!(ask, Ask::Line(_));
+        self.asks.iter().any(line)
+            || self.again.as_ref().is_some_and(|(ask, _)| line(ask))
+            || self
+                .waiting
+                .values()
+                .any(|sent| matches!(sent, Sent::Ask(ask) if line(ask)))
     }
 
     /// Whether a screen of this terminal is up, or about to be: its
@@ -453,6 +468,16 @@ impl Link {
     }
 }
 
+/// How long ago something `secs` seconds old was, as people say it.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 90 => format!("{s} s ago"),
+        s if s < 90 * 60 => format!("{} min ago", s / 60),
+        s if s < 48 * 3600 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
 /// The branch checked out in `cwd`, as the owner's strip shows it
 /// (best-effort: `git branch --show-current`).
 fn git_branch(cwd: &str) -> Option<String> {
@@ -528,6 +553,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         looked: Instant::now(),
         steered: Vec::new(),
         stopping: false,
+        missed: None,
         typing: false,
         partial: Vec::new(),
         screens: true,
@@ -768,7 +794,7 @@ fn serve(r: &mut Renderer, link: &mut Link) -> bool {
         // that turn's, as they are when typed during it; a command, and
         // what is behind it, waits for the turn's end.
         let mut sent = false;
-        if link.again.is_none() && link.asks.is_empty() {
+        if !link.line_ahead() {
             while let Some(line) = pop_message(r) {
                 link.steer(line);
                 sent = true;
@@ -860,6 +886,7 @@ fn screen(r: &mut Renderer, link: &mut Link, open: Open) -> Result<()> {
                     }
                 });
             }
+            return Ok(());
         }
         Open::Workers { sections, selected } => {
             link.review = Some(Review::open(sections, selected.as_deref()));
@@ -1005,8 +1032,13 @@ fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
     // A command needs the session, which is the turn's: it waits for the
     // turn's end, and so does what is typed behind it. So does anything
     // typed before the owner has said what the last line was.
-    let ahead = link.sending || link.again.is_some() || !link.asks.is_empty();
-    if ahead || r.queued_len() > 0 || (link.busy && command.is_some()) {
+    let ahead = match link.busy {
+        // (What a screen left to ask does not keep a message from the
+        // turn that runs.)
+        true => link.line_ahead() || command.is_some(),
+        false => link.sending || link.again.is_some() || !link.asks.is_empty(),
+    };
+    if ahead || r.queued_len() > 0 {
         r.enqueue(line.to_string());
         return Next::Stay;
     }
@@ -1165,6 +1197,16 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
         // instance, a wake-up. What the strip counts may have moved.
         "event/idle" => {
             link.stale = true;
+            // Said while nobody was attached, and kept for whoever looks
+            // next: with when that was.
+            if let Some(ms) = params["ago_ms"].as_u64() {
+                let when = ago(ms / 1000);
+                if link.missed.as_deref() != Some(&when) {
+                    r.commit_pending_if_any();
+                    r.push_line(format!("── {when}, with no terminal attached ──"), true);
+                    link.missed = Some(when);
+                }
+            }
             event(r, link, params["kind"].as_str().unwrap_or(""), params, text);
         }
         _ => {
