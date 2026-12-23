@@ -247,7 +247,6 @@ impl Panel {
             Key::Right => draft.input.right(),
             Key::Home | Key::Ctrl('a') => draft.input.home(),
             Key::End | Key::Ctrl('e') => draft.input.end(),
-            Key::Ctrl('u') => draft.input.clear(),
             Key::Enter
                 if matches!(draft.purpose, Purpose::Project { .. })
                     || !draft.input.text().trim().is_empty() =>
@@ -315,7 +314,22 @@ impl Panel {
                     }
                 };
             }
-            _ => {}
+            // The other keys that edit a line, as at a session's prompt:
+            // by word, cutting and putting back.
+            key => {
+                draft.input.key(key);
+            }
+        }
+    }
+
+    /// Text was pasted: it goes into the line being written, when one is,
+    /// and presses none of the dashboard's keys.
+    fn paste(&mut self, text: &str) {
+        if self.confirm.is_none()
+            && self.saved.is_none()
+            && let Some(draft) = &mut self.draft
+        {
+            draft.input.paste(text);
         }
     }
 
@@ -675,8 +689,13 @@ pub(crate) fn run() -> Result<()> {
                 out.flush()?;
                 previous = frame;
             }
-            let Some(Event::Key(key)) = term::poll(Duration::from_millis(100))? else {
-                continue;
+            let key = match term::poll(Duration::from_millis(100))? {
+                Some(Event::Key(key)) => key,
+                Some(Event::Paste(text)) => {
+                    panel.paste(&text);
+                    continue;
+                }
+                _ => continue,
             };
             if let Some(record) = panel.confirm.take() {
                 panel.note = if key == Key::Char('y') {

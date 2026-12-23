@@ -32,6 +32,8 @@
 
 use std::sync::Arc;
 
+use super::term::Key;
+
 /// A pasted text of more lines than this is folded.
 const FOLD_LINES: usize = 10;
 /// And one of more characters than this, however few its lines.
@@ -634,6 +636,44 @@ impl LineEditor {
     /// Cut to the end of the word ahead of the cursor.
     pub(crate) fn kill_word_forward(&mut self) {
         self.kill(self.cursor, self.word_end());
+    }
+
+    /// Apply a key that edits a line — one that types into it, moves in
+    /// it, cuts from it or puts back what was cut — and say whether `k`
+    /// was one. The same keys wherever a line is typed: at the prompt,
+    /// which adds its own to them ([`super::edit_key`]), and on the prompt
+    /// line of the Manager's dashboard.
+    ///
+    /// | Key | |
+    /// |-----|---|
+    /// | Left, Right, Ctrl-B, Ctrl-F | One character |
+    /// | Ctrl-Left, Ctrl-Right, Alt-B, Alt-F | One word |
+    /// | Home, End, Ctrl-A, Ctrl-E | The start and the end of the line |
+    /// | Backspace, Delete, Ctrl-D | Delete one character |
+    /// | Alt-Backspace, Alt-D | Cut the word before the cursor, the word after it |
+    /// | Ctrl-W | Cut back to the last space |
+    /// | Ctrl-U, Ctrl-K | Cut to the start of the line, to its end |
+    /// | Ctrl-Y | Put back what was last cut |
+    pub(crate) fn key(&mut self, k: Key) -> bool {
+        match k {
+            Key::Char(c) => self.insert(c),
+            Key::Backspace => self.backspace(),
+            Key::Delete | Key::Ctrl('d') => self.delete(),
+            Key::Left | Key::Ctrl('b') => self.left(),
+            Key::Right | Key::Ctrl('f') => self.right(),
+            Key::WordLeft | Key::Alt('b') => self.word_left(),
+            Key::WordRight | Key::Alt('f') => self.word_right(),
+            Key::Home | Key::Ctrl('a') => self.home(),
+            Key::End | Key::Ctrl('e') => self.end(),
+            Key::AltBackspace => self.kill_word_back(),
+            Key::Alt('d') => self.kill_word_forward(),
+            Key::Ctrl('w') => self.kill_space_word_back(),
+            Key::Ctrl('u') => self.kill_to_start(),
+            Key::Ctrl('k') => self.kill_to_end(),
+            Key::Ctrl('y') => self.yank(),
+            _ => return false,
+        }
+        true
     }
 
     /// Cut the whole draft, to be put back with [`yank`](Self::yank): how

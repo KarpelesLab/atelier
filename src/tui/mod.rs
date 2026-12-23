@@ -720,26 +720,20 @@ enum KeyAction {
 /// |-----|---|
 /// | Enter | Enter the line — after a backslash, start a new line in its place |
 /// | Ctrl-J, Alt-Enter | Start a new line (Shift-Enter too, where the terminal tells it from Enter) |
-/// | Left, Right, Ctrl-B, Ctrl-F | One character |
-/// | Ctrl-Left, Ctrl-Right, Alt-B, Alt-F | One word |
-/// | Home, End, Ctrl-A, Ctrl-E | The start and the end of the line |
 /// | Up, Down | One row, in a draft of several |
-/// | Backspace, Delete, Ctrl-D | One character (Ctrl-D on an empty line leaves) |
-/// | Alt-Backspace, Alt-D | The word before the cursor, the word after it |
-/// | Ctrl-W | Back to the last space |
-/// | Ctrl-U, Ctrl-K | To the start of the line, to its end |
-/// | Ctrl-Y | Put back what the last of those cut — or Ctrl-C cleared |
-/// | Ctrl-C | Clear the draft |
+/// | Ctrl-D | On an empty line: leave |
+/// | Ctrl-C | Clear the draft (Ctrl-Y puts it back) |
 /// | Ctrl-L | A clean screen: what is on it scrolls away, and stays in the scrollback |
+///
+/// And the keys that edit a line anywhere ([`LineEditor::key`]): by
+/// character, by word, to the ends of the line, cutting and putting back.
 fn edit_key(r: &mut Renderer, k: Key) -> KeyAction {
     let editor = &mut r.editor;
     match k {
         Key::Ctrl('d') if editor.is_empty() => return KeyAction::Exit,
-        Key::Ctrl('d') | Key::Delete => editor.delete(),
         // Ctrl-C cancels the current (unsent) input, which Ctrl-Y brings
         // back.
         Key::Ctrl('c') => editor.kill_all(),
-        Key::Char(c) => editor.insert(c),
         Key::Ctrl('j') | Key::AltEnter => editor.insert('\n'),
         // A backslash at the end of a line continues it, as in a shell.
         Key::Enter if editor.follows('\\') => {
@@ -747,27 +741,16 @@ fn edit_key(r: &mut Renderer, k: Key) -> KeyAction {
             editor.insert('\n');
         }
         Key::Enter => return KeyAction::Submit(editor.take()),
-        Key::Backspace => editor.backspace(),
-        Key::Left | Key::Ctrl('b') => editor.left(),
-        Key::Right | Key::Ctrl('f') => editor.right(),
-        Key::WordLeft | Key::Alt('b') => editor.word_left(),
-        Key::WordRight | Key::Alt('f') => editor.word_right(),
-        Key::Home | Key::Ctrl('a') => editor.home(),
-        Key::End | Key::Ctrl('e') => editor.end(),
         Key::Up => {
             editor.up(line::cols());
         }
         Key::Down => {
             editor.down(line::cols());
         }
-        Key::AltBackspace => editor.kill_word_back(),
-        Key::Alt('d') => editor.kill_word_forward(),
-        Key::Ctrl('w') => editor.kill_space_word_back(),
-        Key::Ctrl('u') => editor.kill_to_start(),
-        Key::Ctrl('k') => editor.kill_to_end(),
-        Key::Ctrl('y') => editor.yank(),
         Key::Ctrl('l') => r.clean = true,
-        _ => {}
+        k => {
+            editor.key(k);
+        }
     }
     KeyAction::Edited
 }
