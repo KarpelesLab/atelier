@@ -929,6 +929,14 @@ fn not_pending(entry: &Entry, id: u64, kind: Asking, pending: &[Request]) -> any
     }
 }
 
+/// `n` of something, by its name for one: "1 session", "3 sessions".
+fn count(n: u64, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    }
+}
+
 /// How long ago `then` (milliseconds since the epoch) was.
 fn ago(then: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -1024,8 +1032,10 @@ impl Shared {
         }
         if entry.workers + entry.jobs + entry.agents > 0 {
             lines.push(format!(
-                "  background: {} workers, {} shell jobs, {} subagents",
-                entry.workers, entry.jobs, entry.agents
+                "  background: {}, {}, {}",
+                count(entry.workers, "worker"),
+                count(entry.jobs, "shell job"),
+                count(entry.agents, "subagent")
             ));
         }
         if let Some(id) = &entry.conversation_id {
@@ -1077,8 +1087,8 @@ impl Shared {
             .filter(|e| e.state == "working")
             .count();
         let mut out = format!(
-            "{} sessions · {waiting} need attention · {working} working\n",
-            board.sessions.len()
+            "{} · {waiting} waiting for an answer · {working} working\n",
+            count(board.sessions.len() as u64, "session")
         );
         for entry in &board.sessions {
             out.push('\n');
@@ -1496,8 +1506,8 @@ fn saved(base: &Path, args: &Value) -> Result<String> {
     }
     const SHOWN: usize = 50;
     let mut out = format!(
-        "{} saved conversations in {}, newest first:\n",
-        rows.len(),
+        "{} in {}, newest first:\n",
+        count(rows.len() as u64, "saved conversation"),
         dir.display()
     );
     for row in rows.iter().take(SHOWN) {
@@ -1506,18 +1516,18 @@ fn saved(base: &Path, args: &Value) -> Result<String> {
             None => String::new(),
         };
         out.push_str(&format!(
-            "\n{} · {} · {} turns · {}{forked}\n  {}\n",
+            "\n{} · {} · {} · {}{forked}\n  {}\n",
             clean(&row.id),
             clean(&row.backend),
-            row.turns,
+            count(row.turns as u64, "turn"),
             ago(row.updated_ms),
             head(&row.title, 200)
         ));
     }
     if rows.len() > SHOWN {
         out.push_str(&format!(
-            "\n({} older ones are not shown.)\n",
-            rows.len() - SHOWN
+            "\n({} not shown.)\n",
+            count((rows.len() - SHOWN) as u64, "older one")
         ));
     }
     Ok(out)

@@ -247,7 +247,7 @@ fn sessions_are_listed_and_named_by_directory_or_pid() {
     let mut a = Piped::repl(&mock, &home, &home);
     let mut b = Piped::repl(&mock, &home, &other);
     let board = tools.ok("sessions_list", json!({}));
-    has(&board, "2 sessions · 0 need attention · 0 working");
+    has(&board, "2 sessions · 0 waiting for an answer · 0 working");
     has(&board, &format!("· pid {} · {}", a.pid(), home.display()));
     has(&board, &format!("· pid {} · {}", b.pid(), other.display()));
     assert_eq!(
@@ -419,7 +419,7 @@ fn work_is_sent_waited_for_read_steered_and_stopped() {
     assert!(waited.starts_with("Timed out after 1 s."), "{waited}");
     has(&waited, &format!("(pid {}): working", repl.pid()));
     let board = tools.ok("sessions_list", json!({}));
-    has(&board, "1 sessions · 0 need attention · 1 working");
+    has(&board, "1 session · 0 waiting for an answer · 1 working");
     has(&board, "turn 2 running");
     has(&board, "prompt: please hold");
     let read = tools.ok("session_read", json!({ "session": dir }));
@@ -601,7 +601,7 @@ fn a_question_is_answered_by_its_id() {
     has(&asked, "answer with session_answer");
     let id = request_id(&asked);
     let board = tools.ok("sessions_list", json!({}));
-    has(&board, "1 sessions · 1 need attention · 0 working");
+    has(&board, "1 session · 1 waiting for an answer · 0 working");
     has(&board, &format!("question (request {id}): Which database?"));
     let read = tools.ok("session_read", json!({ "session": dir }));
     has(&read, &format!("question (request {id}): Which database?"));
@@ -883,7 +883,7 @@ fn approvals_stay_with_the_operator_when_switched_off() {
         }
         assert!(!ran());
         let board = tools.ok("sessions_list", json!({}));
-        has(&board, "1 need attention");
+        has(&board, "1 waiting for an answer");
     };
 
     let mut flagged = Tools::start(&mock, &home, &["--no-approvals"]);
@@ -1087,9 +1087,9 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let saved = tools.ok("saved_conversations", json!({ "directory": dir }));
-    has(&saved, "1 saved conversations in");
+    has(&saved, "1 saved conversation in");
     has(&saved, "savedviolet");
-    let original = saved.lines().find(|l| l.contains(" turns · ")).unwrap();
+    let original = saved.lines().find(|l| l.contains(" · 1 turn · ")).unwrap();
     let original = original.split(" · ").next().unwrap().to_string();
 
     let err = tools.refused(
