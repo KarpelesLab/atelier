@@ -35,6 +35,7 @@ wait for `/trust`.
 | `[search] key_env`, `[search] url` | An environment variable of the file's choosing, sent as the key to a search endpoint — and the endpoint itself, which would also be sent the key in your own `ATELIER_SEARCH_KEY`, and the agent's queries |
 | `[sandbox] enabled` | Either way it is a say over the `bash` tool: `true` stops the commands the [sandbox](sandbox.md) can run from asking; `false` takes away a sandbox you switched on in your own file, so commands — and the project's hooks and checkers, which run [where `bash` does](sandbox.md#what-runs-where) — run on the host |
 | `[sandbox] network` | Hosts the sandbox's guest can [connect to](sandbox.md#the-network). Its commands are not asked about, so a host on the list is somewhere they can send the project |
+| `[plan] reads` | Commands [taken to only read](permissions.md#commands-you-vouch-for-plan-reads), which plan mode then runs where an allow rule covers them: a file's word for what a program does, in the one mode that promises nothing changes |
 
 Not gated, because they only restrict or are harmless:
 
@@ -110,6 +111,8 @@ endpoint and model.
 - The project's `[sandbox] network` allows nothing: the guest reaches the
   hosts of your own file's list, or none. Read from the file at each call
   like `enabled`.
+- The project's `[plan] reads` vouches for nothing: in plan mode `bash`
+  runs what atelier knows to only read and what your own file's list names.
 
 ## Accepting
 
@@ -172,7 +175,8 @@ accept anything. What goes into the hash, in the file's order:
 - each `[[hooks]]`: `event`, `match`, `command`, `timeout_secs`;
 - `[search]` `provider`, `url` and `key_env`, when `key_env` or `url` is set;
 - `[sandbox] enabled`, when it is set;
-- `[sandbox] network`, when it lists anything: every entry.
+- `[sandbox] network`, when it lists anything: every entry;
+- each entry of `[plan] reads`.
 
 So a `git pull` that edits a hook's command, or the agent editing
 `atelier.toml` to add an allow rule or rewriting the reviewer's policy file,
@@ -231,8 +235,8 @@ project trust: skipped 1 MCP server, 2 allow rules, 1 hook: this project is not 
 `path` is the project directory; the default is the current one.
 
 `atelier permissions check` judges a call as a session started there would:
-in an untrusted project the file's allow rules and mode default are not
-counted, and it says so.
+in an untrusted project the file's allow rules, its `[plan] reads` and its
+mode default are not counted, and it says so.
 
 ## Limits
 

@@ -391,6 +391,14 @@ pub const SPECS: &[Spec] = &[
     )
     .both(),
     spec(
+        "plan.reads",
+        Kind::List,
+        "Commands taken to only read (`bash` patterns), which plan mode runs where an allow \
+         rule covers them; a project's count once it is trusted",
+    )
+    .both()
+    .combined(),
+    spec(
         "mcp",
         Kind::Tables,
         "MCP servers started with the session (stdio); a project's entry replaces a user-global \

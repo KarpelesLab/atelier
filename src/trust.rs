@@ -31,7 +31,10 @@
 //! - `[sandbox] enabled`: on, sandboxed `bash` commands stop asking; off, a
 //!   sandbox the user switched on in their own file is switched off;
 //! - `[sandbox] network`: hosts the sandboxed commands — which nobody is
-//!   asked about — can reach, and so send the project to.
+//!   asked about — can reach, and so send the project to;
+//! - `[plan] reads`: commands taken to only read, which plan mode then
+//!   runs where an allow rule covers them — a file's word for what a
+//!   program does, in the one mode that promises nothing changes.
 //!
 //! `[coordinator]` and `[loops]` are left out too while the project is not
 //! trusted, though they are not part of what is accepted: they say how far
@@ -245,6 +248,8 @@ enum Kind {
     SandboxNetwork,
     /// `[permissions.reviewer]`, switched on.
     Reviewer,
+    /// An entry of `[plan] reads`: a command taken to only read.
+    PlanReads,
 }
 
 impl Kind {
@@ -268,6 +273,7 @@ impl Kind {
             Kind::Sandbox => "sandbox",
             Kind::SandboxNetwork => "sandbox-network",
             Kind::Reviewer => "reviewer",
+            Kind::PlanReads => "plan-reads",
         }
     }
 
@@ -290,6 +296,7 @@ impl Kind {
             Kind::Sandbox => return "the sandbox switch".to_string(),
             Kind::SandboxNetwork => return "the sandbox's network".to_string(),
             Kind::Reviewer => return "the approval reviewer".to_string(),
+            Kind::PlanReads => ("command taken to only read", "commands taken to only read"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -640,6 +647,19 @@ fn items_with(root: &Path, settings: &Settings, agents: &[AgentRule]) -> Vec<Ite
             ),
         );
     }
+    // What a program does is not visible in its name: an entry here is the
+    // file's word that the command changes nothing, on which plan mode
+    // runs it. Entry by entry, so that one more asks again.
+    for command in &settings.plan.reads {
+        add(
+            Kind::PlanReads,
+            json!(command),
+            format!(
+                "command taken to only read, which plan mode runs where an allow rule \
+                 covers it: {command}"
+            ),
+        );
+    }
     out
 }
 
@@ -799,6 +819,9 @@ impl Trust {
         // file, `ATELIER_SANDBOX`), and so is where its guest can connect.
         s.sandbox.enabled = None;
         s.sandbox.network.clear();
+        // What only reads is then what atelier knows to, and what the
+        // user's own file vouches for.
+        s.plan.reads.clear();
         // Whether peers may set this instance to work, and how long a
         // `/loop` goes on unattended, are the user's to say.
         s.coordinator = Default::default();
@@ -855,6 +878,16 @@ impl Trust {
             // that switches it on would have the file pick the judge of
             // its own commands.
             reviewer: rules.reviewer.clone().filter(|r| !r.enabled),
+        }
+    }
+
+    /// The project's `[plan] reads` as they apply: `reads` in a trusted
+    /// project, none otherwise. (The user's own file's are not these: see
+    /// [`Policy::load`](crate::permissions::Policy::load).)
+    pub fn plan_reads(&self, reads: &[String]) -> Vec<String> {
+        match self.active() {
+            true => reads.to_vec(),
+            false => Vec::new(),
         }
     }
 
@@ -1426,6 +1459,52 @@ key_env = "GITHUB_TOKEN"
         // A table that does not touch the switch needs no decision.
         assert!(hash(&root, "[sandbox]\nmemory_mb = 512\n").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `[plan] reads` is a file's word for what a program does, and plan
+    /// mode runs a command on it: each entry is shown and hashed, and none
+    /// counts until the project is trusted.
+    #[test]
+    fn the_commands_a_project_takes_to_only_read_are_gated() {
+        struct Cleared(PathBuf);
+        impl Drop for Cleared {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = dir("plan-reads");
+        let _cleared = Cleared(root.clone());
+        let text = "[plan]\nreads = [\"kubectl get *\", \"terraform show *\"]\n";
+        let s = settings(text);
+        let list = items(&root, &s);
+        let kinds: Vec<Kind> = list.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [Kind::PlanReads, Kind::PlanReads]);
+        assert_eq!(
+            list[0].line,
+            "command taken to only read, which plan mode runs where an allow rule covers it: \
+             kubectl get *"
+        );
+        assert_eq!(tally(&list), "2 commands taken to only read");
+
+        let untrusted = Trust::load(&root, &s, Store::default());
+        assert_eq!(untrusted.state(), State::Untrusted);
+        assert!(untrusted.effective(&s).plan.reads.is_empty());
+        assert!(untrusted.plan_reads(&s.plan.reads).is_empty());
+        let accepted = Store {
+            accept_all: true,
+            ..Store::default()
+        };
+        let trusted = Trust::load(&root, &s, accepted);
+        let both = ["kubectl get *", "terraform show *"];
+        assert_eq!(trusted.effective(&s).plan.reads, both);
+        assert_eq!(trusted.plan_reads(&s.plan.reads), both);
+
+        // One entry more is another decision; no entry is none.
+        assert_ne!(
+            hash(&root, text),
+            hash(&root, "[plan]\nreads = [\"kubectl get *\"]\n")
+        );
+        assert!(hash(&root, "[plan]\nreads = []\n").is_none());
     }
 
     /// `[sandbox] network` opens the network to commands nobody is asked

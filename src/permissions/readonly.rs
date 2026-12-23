@@ -16,7 +16,9 @@
 //! without its actions, `xargs` in front of a reader. Everything else —
 //! `sed`, `awk`, an interpreter, a build tool, a script — is not known, and
 //! so is refused, whatever it would have done: there is no telling from
-//! its arguments.
+//! its arguments. What the user knows about a command of theirs they can
+//! say: `[plan] reads` names commands to take for reading ones, and is
+//! consulted where this module objects (`Policy::objection`).
 //!
 //! What is checked is the command as written. It is not a sandbox: a
 //! program reads its configuration and its environment (a pager, a `git`
@@ -192,9 +194,17 @@ pub fn objection(part: &Part) -> Option<String> {
         .map(|why| format!("`{line}` is not known to only read: {why}"))
 }
 
-fn reads(part: &Part) -> Result<(), String> {
-    let mut words = &part.words[..];
-    // What an allow rule looks through. `nohup` leaves a `nohup.out`.
+/// The command of `part` as one line, without what is looked through in
+/// front of it (`time git log` → `git log`): what a command the user
+/// vouches for (`[plan] reads`) is matched against.
+pub fn command_line(part: &Part) -> String {
+    shell::render(bare(&part.words))
+}
+
+/// `words` without the wrappers in front that change nothing about what
+/// runs: what an allow rule looks through, except `nohup`, which leaves a
+/// `nohup.out`.
+fn bare(mut words: &[String]) -> &[String] {
     while let [first, rest @ ..] = words
         && !rest.is_empty()
         && !rest[0].starts_with('-')
@@ -202,6 +212,11 @@ fn reads(part: &Part) -> Result<(), String> {
     {
         words = rest;
     }
+    words
+}
+
+fn reads(part: &Part) -> Result<(), String> {
+    let words = bare(&part.words);
     let Some((program, args)) = words.split_first() else {
         return Err("it runs nothing that is known".into());
     };

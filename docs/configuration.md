@@ -107,6 +107,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[coordinator]`, `[loops]` | both | per key; the project's only once trusted | how far the instance goes unattended is yours to say |
 | `[permissions] allow`, `ask`, `deny` | both | yours, then the project's; the project's `allow` once trusted | rules only add; a project cannot remove one of yours |
 | `[permissions.reviewer]` | both | whole table; an untrusted project's only to switch it off | `policy` is a path relative to its own file |
+| `[plan] reads` | both | yours, then the project's (once trusted) | what a program does is not a repository's to say unasked |
 | `[[hooks]]` | both | yours, then the project's (once trusted) | |
 | `[instructions] files` | both | yours, then the project's | each relative to its own file |
 | `[[mcp]]`, `[[mcp_http]]` | both | by name, across both kinds; the project's once trusted | |
@@ -315,6 +316,21 @@ The table is read from the user-global file as well; a project's replaces it
 whole, and counts only in a [trusted project](trust.md) (an untrusted
 project can switch your reviewer off, never on). Verdicts are appended to
 `$XDG_STATE_HOME/atelier/approvals.jsonl`.
+
+### `[plan]`
+
+| Field   | Type     | Meaning |
+|---------|----------|---------|
+| `reads` | string[] | Commands you vouch for as only reading, each written as the pattern of a `bash(…)` rule. [Plan mode](permissions.md#commands-you-vouch-for-plan-reads) runs one where an allow rule covers it, as it does the commands atelier knows to only read |
+
+```toml
+[plan]
+reads = ["kubectl get *", "terraform show *"]
+```
+
+Your own file's entries always count; the project's once it is
+[trusted](trust.md). An entry allows nothing by itself: the command still
+needs its `[permissions] allow` rule.
 
 ## `[defaults]`
 

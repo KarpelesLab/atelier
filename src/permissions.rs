@@ -399,6 +399,14 @@ pub enum Source {
 }
 
 impl Source {
+    /// `project` or `user`.
+    fn word(self) -> &'static str {
+        match self {
+            Source::Project => "project",
+            Source::User => "user",
+        }
+    }
+
     fn describe(self, root: &Path) -> String {
         match self {
             Source::Project => format!("project, {}", Settings::path(root).display()),
@@ -622,6 +630,31 @@ pub struct Policy {
     /// caller passes the rules as they apply, so an untrusted project's
     /// cannot switch the reviewer on), else the user's.
     reviewer: Option<reviewer::Setup>,
+    /// `[plan] reads`: the commands the user vouches for as only reading
+    /// (see [`Policy::objection`]). The user's own file's come with
+    /// [`load`](Self::load); a project's are added by whoever knows that
+    /// the project is trusted ([`vouching`](Self::vouching)).
+    reads: Vec<Vouched>,
+}
+
+/// One entry of `[plan] reads`: a command taken to only read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Vouched {
+    /// A `bash` pattern, matched as an allow rule's is.
+    pattern: String,
+    source: Source,
+}
+
+/// What plan mode makes of one simple command ([`Policy::reading`]).
+enum Reading<'a> {
+    /// atelier knows it to only read.
+    Known,
+    /// The user vouches for it, by this entry.
+    Vouched(&'a Vouched),
+    /// This entry matches it, but the shell computes some of its words.
+    Computed(&'a Vouched),
+    /// Nobody says it only reads: why atelier does not.
+    Unknown(String),
 }
 
 impl Policy {
@@ -638,6 +671,7 @@ impl Policy {
             problems: Vec::new(),
             home,
             reviewer: setup(project, Source::Project).or_else(|| setup(user, Source::User)),
+            reads: Vec::new(),
         };
         for (perms, source) in [(project, Source::Project), (user, Source::User)] {
             for (name, texts) in [
@@ -657,10 +691,7 @@ impl Policy {
                         }
                         Err(e) => policy.problems.push(format!(
                             "ignored {name} rule `{text}` ({}): {e}",
-                            match source {
-                                Source::Project => "project",
-                                Source::User => "user",
-                            }
+                            source.word()
                         )),
                     }
                 }
@@ -670,24 +701,104 @@ impl Policy {
     }
 
     /// The policy for a session: the project's rules over the user-global
-    /// file's, which is read once per process.
+    /// file's, which is read once per process — and with it the commands
+    /// that file vouches for (`[plan] reads`).
     pub fn load(project: &Permissions) -> Self {
-        static USER: OnceLock<(Permissions, Option<String>)> = OnceLock::new();
-        let (user, error) =
+        static USER: OnceLock<(Permissions, Vec<String>, Option<String>)> = OnceLock::new();
+        let (user, reads, error) =
             USER.get_or_init(
                 || match Settings::user_dir().map(|dir| Settings::load(&dir)) {
-                    Some(Ok(settings)) => (settings.permissions, None),
+                    Some(Ok(settings)) => (settings.permissions, settings.plan.reads, None),
                     Some(Err(e)) => (
                         Permissions::default(),
+                        Vec::new(),
                         Some(format!("user permission rules not loaded: {e:#}")),
                     ),
-                    None => (Permissions::default(), None),
+                    None => (Permissions::default(), Vec::new(), None),
                 },
             );
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut policy = Self::new(project, user, home);
         policy.problems.extend(error.clone());
+        policy.vouch(reads, Source::User);
         policy
+    }
+
+    /// This policy with the project's `[plan] reads` — `commands` as they
+    /// apply, so none of an untrusted project's
+    /// ([`Trust::plan_reads`](crate::trust::Trust::plan_reads)).
+    pub fn vouching(&self, commands: &[String]) -> Self {
+        let mut policy = self.clone();
+        policy.vouch(commands, Source::Project);
+        policy
+    }
+
+    /// Take `commands`, entries of a `[plan] reads`, as only reading. An
+    /// entry has to name its program: one that starts with a wildcard
+    /// would vouch for programs nobody named.
+    fn vouch(&mut self, commands: &[String], source: Source) {
+        for text in commands {
+            let pattern = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let program = pattern.split(' ').next().unwrap_or("");
+            if program.is_empty() || program.contains(['*', '(']) {
+                let problem = format!(
+                    "ignored `[plan] reads` entry `{text}` ({}): it has to start with the \
+                     name of a program, as the pattern of a `bash(…)` rule does",
+                    source.word()
+                );
+                if !self.problems.contains(&problem) {
+                    self.problems.push(problem);
+                }
+            } else if self.reads.iter().all(|v| v.pattern != pattern) {
+                self.reads.push(Vouched { pattern, source });
+            }
+        }
+    }
+
+    /// What plan mode makes of `part`, one simple command of a line the
+    /// allow rules cover: atelier knows it to only read ([`readonly`]), or
+    /// `[plan] reads` vouches for it, or neither.
+    ///
+    /// An entry is matched as the pattern of a `bash(…)` rule is, against
+    /// the command as written — and that is all it vouches for: where the
+    /// shell computes some of the words, what runs is not what was matched.
+    fn reading(&self, part: &shell::Part) -> Reading<'_> {
+        let Some(why) = readonly::objection(part) else {
+            return Reading::Known;
+        };
+        match self.vouched(part) {
+            Some(by) if part.computed => Reading::Computed(by),
+            Some(by) => Reading::Vouched(by),
+            None => Reading::Unknown(why),
+        }
+    }
+
+    /// Why plan mode does not take `part` to only read; `None` when it
+    /// does.
+    fn objection(&self, part: &shell::Part) -> Option<String> {
+        match self.reading(part) {
+            Reading::Known | Reading::Vouched(_) => None,
+            Reading::Unknown(why) => Some(why),
+            Reading::Computed(by) => Some(format!(
+                "`{}` is taken to only read as written (`{}` in `[plan] reads`), and the \
+                 shell computes some of its words",
+                shell::render(&part.words),
+                by.pattern
+            )),
+        }
+    }
+
+    /// The `[plan] reads` entry that covers `part`, if one does.
+    fn vouched(&self, part: &shell::Part) -> Option<&Vouched> {
+        let line = readonly::command_line(part);
+        self.reads.iter().find(|v| bash_match(&v.pattern, &line))
+    }
+
+    /// `[plan] reads` as it is in force, each entry with the file it is
+    /// from: "`kubectl get *` (user), `terraform show *` (project)".
+    fn reads_listed(&self) -> String {
+        let entry = |v: &Vouched| format!("`{}` ({})", v.pattern, v.source.word());
+        self.reads.iter().map(entry).collect::<Vec<_>>().join(", ")
     }
 
     /// The approval reviewer, if one is switched on.
@@ -1450,7 +1561,8 @@ enum PlanBash {
 
 /// Whether plan mode runs a `bash` call: when allow rules with a pattern
 /// cover the command in full, and every command in it is known to only read
-/// ([`readonly`]). Such a rule names the command, and an allow never covers
+/// ([`readonly`]) or vouched for as such (`[plan] reads`, see
+/// [`Policy::objection`]). Such a rule names the command, and an allow never covers
 /// a part that writes to a file, sets variables or cannot be followed (see
 /// [`Policy::allowed`]); a whole-tool `bash` rule names nothing, so the
 /// command is judged as if only the rules with a pattern were there. But a
@@ -1469,7 +1581,7 @@ fn plan_bash(policy: &Policy, args: &Value, root: &Path) -> PlanBash {
         .iter()
         // A plain `sh -c '…'` is its script, whose commands are parts.
         .filter(|part| !part.wrapper)
-        .filter_map(readonly::objection)
+        .filter_map(|part| policy.objection(part))
         .collect();
     if args["persist_packages"] == true {
         writes.push("`persist_packages` keeps what the command changes in the sandbox".into());
@@ -1479,6 +1591,28 @@ fn plan_bash(policy: &Policy, args: &Value, root: &Path) -> PlanBash {
     } else {
         PlanBash::Writes(writes)
     }
+}
+
+/// For `permissions check`, about a `bash` call in plan mode: one line for
+/// each of its commands that is taken to only read on the user's word
+/// rather than atelier's, and whether one of them is on nobody's.
+fn vouched_notes(policy: &Policy, args: &Value, root: &Path) -> (Vec<String>, bool) {
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+    let parts = shell::split(command).unwrap_or_default();
+    let (mut notes, mut unknown) = (Vec::new(), false);
+    for part in parts.iter().filter(|part| !part.wrapper) {
+        match policy.reading(part) {
+            Reading::Vouched(by) => notes.push(format!(
+                "  `{}` is taken to only read: `{}` in [plan] reads ({})",
+                shell::render(&part.words),
+                by.pattern,
+                by.source.describe(root)
+            )),
+            Reading::Unknown(_) => unknown = true,
+            Reading::Known | Reading::Computed(_) => {}
+        }
+    }
+    (notes, unknown)
 }
 
 /// The tool result for a call plan mode refuses: what to do instead.
@@ -1497,6 +1631,16 @@ fn plan_refusal(policy: &Policy, mode: Mode, tool: &str, args: &Value, root: &Pa
             " (In plan mode bash runs only commands that a [permissions] allow rule names, \
              such as `bash(git log *)`, and that are known to only read",
         );
+        // What the user vouches for is not something the model can guess.
+        if !policy.reads.is_empty() {
+            let commands: Vec<String> = (policy.reads.iter())
+                .map(|v| format!("`{}`", v.pattern))
+                .collect();
+            msg.push_str(&format!(
+                " — by atelier, or on the user's word, which these have: {}",
+                commands.join(", ")
+            ));
+        }
         match plan_bash(policy, args, root) {
             PlanBash::Writes(why) => msg.push_str(&format!(
                 ". A rule covers this one, but {}.)",
@@ -1559,7 +1703,8 @@ pub fn approve(
 /// The rules in force for a session's own calls. Trouble with the rule
 /// files is said once, not at every call.
 fn loaded(settings: &Settings, trust: &Trust, ui: &mut dyn Ui) -> Policy {
-    let policy = Policy::load(&trust.permissions(&settings.permissions));
+    let policy = Policy::load(&trust.permissions(&settings.permissions))
+        .vouching(&trust.plan_reads(&settings.plan.reads));
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !policy.problems.is_empty() && !WARNED.swap(true, Ordering::Relaxed) {
         for problem in &policy.problems {
@@ -1570,7 +1715,9 @@ fn loaded(settings: &Settings, trust: &Trust, ui: &mut dyn Ui) -> Policy {
 }
 
 /// [`approve`] under a given policy, for a call that is judged whole
-/// ([`Runs::Child`]).
+/// ([`Runs::Child`]). Whoever's rules the policy holds — a subagent's, over
+/// the session's — what the project's `[plan] reads` vouches for is the
+/// session's to know, and is added here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn approve_with(
     policy: &Policy,
@@ -1582,6 +1729,7 @@ pub(crate) fn approve_with(
     host: Option<&mut reviewer::Host>,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
+    let policy = &policy.vouching(&trust.plan_reads(&settings.plan.reads));
     approve_under(
         policy,
         settings,
@@ -1922,7 +2070,7 @@ pub fn run_command(args: &[String]) -> Result<()> {
     let settings = Settings::load(&root)?;
     let trust = Trust::load(&root, &settings, crate::trust::Store::from_env());
     let settings = trust.effective(&settings);
-    let policy = Policy::load(&settings.permissions);
+    let policy = Policy::load(&settings.permissions).vouching(&settings.plan.reads);
     let mode = match chosen {
         Some(mode) => mode,
         None => Mode::from_env()
@@ -1956,8 +2104,8 @@ pub fn run_command(args: &[String]) -> Result<()> {
     }
     if !trust.active() {
         println!(
-            "note: this project is not trusted, so its allow rules and mode default are not \
-             counted (atelier trust status)"
+            "note: this project is not trusted, so its allow rules, its `[plan] reads` and \
+             its mode default are not counted (atelier trust status)"
         );
     }
     Ok(())
@@ -2018,13 +2166,39 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
                 .map(|rule| format!("  leaves out the paths {rule} names")),
         );
     }
-    // What plan mode holds against a command the rules cover.
-    if mode == Mode::Plan
-        && tool == "bash"
-        && ruling == Ruling::Planning
-        && let PlanBash::Writes(why) = plan_bash(policy, args, root)
-    {
-        out.extend(why.iter().map(|w| format!("  {w}")));
+    // What plan mode holds against a command the rules cover, and what it
+    // takes on the user's word.
+    if mode == Mode::Plan && tool == "bash" {
+        let (vouched, unknown) = vouched_notes(policy, args, root);
+        match (ruling, plan_bash(policy, args, root)) {
+            (Ruling::Planning, PlanBash::Writes(why)) => {
+                out.extend(why.iter().map(|w| format!("  {w}")));
+                if unknown {
+                    out.push(
+                        "  a command you know to only read runs in plan mode once `[plan] \
+                         reads` names it"
+                            .to_string(),
+                    );
+                }
+            }
+            // Vouched for, and still not run: the other half is missing.
+            (Ruling::Planning, PlanBash::Unnamed) if !vouched.is_empty() => {
+                out.extend(vouched);
+                out.push(
+                    "  `[plan] reads` says what a command does, not that it may run: plan \
+                     mode runs it once an allow rule with a pattern covers it too"
+                        .to_string(),
+                );
+            }
+            (Ruling::Run, _) => out.extend(vouched),
+            _ => {}
+        }
+        if !policy.reads.is_empty() {
+            out.push(format!(
+                "  taken to only read, besides what atelier knows to ([plan] reads): {}",
+                policy.reads_listed()
+            ));
+        }
     }
     out.extend(policy.problems.iter().map(|p| format!("! {p}")));
     out
@@ -4531,6 +4705,259 @@ mod tests {
             assert!(gate.bash(cmd, &mut ui).is_ok(), "{cmd}");
         }
         assert_eq!(ui.asked, 0);
+    }
+
+    /// What a program does is the user's to vouch for: a command `[plan]
+    /// reads` names runs in plan mode — where an allow rule covers it, as
+    /// it is written, and no further than the entry goes.
+    #[test]
+    fn plan_mode_runs_a_command_the_user_vouches_for() {
+        let mut ui = Scripted::new(|| Approval::Once);
+        let rules = perms(
+            &[
+                "bash(kubectl *)",
+                "bash(cat *)",
+                "bash(nohup *)",
+                "bash(./status.sh)",
+                "bash(sort *)",
+            ],
+            &[],
+            &["bash(kubectl get secrets *)"],
+        );
+        let mut gate = Gate::new("plan-reads", rules);
+        gate.mode = Mode::Plan;
+        // Nobody vouches for it: refused, as it was.
+        let err = gate.bash("kubectl get pods", &mut ui).unwrap_err();
+        assert!(
+            err.contains("of this program only `--version` is known to only read"),
+            "{err}"
+        );
+        assert!(!err.contains("on the user's word"), "{err}");
+
+        let reads = ["kubectl get *", "./status.sh", "sort *", "terraform show *"];
+        gate.settings.plan.reads = reads.iter().map(|r| r.to_string()).collect();
+        for cmd in [
+            "kubectl get pods",
+            "kubectl get",
+            "kubectl get pods -o name | cat",
+            "time kubectl get pods",
+            "sh -c 'kubectl get pods && cat notes'",
+            "cat $(kubectl get pods -o name)",
+            "./status.sh",
+            // Vouched for with any arguments, so with these too.
+            "sort -o out.txt names",
+        ] {
+            let ran = gate.bash(cmd, &mut ui);
+            assert!(ran.is_ok(), "{cmd:?}: {ran:?}");
+        }
+        for (cmd, why) in [
+            // Another command of the same program.
+            (
+                "kubectl delete pod x",
+                "of this program only `--version` is known to only read",
+            ),
+            (
+                "kubectl get pods && kubectl apply -f x",
+                "`kubectl apply -f x` is not known",
+            ),
+            (
+                "kubectl getx",
+                "of this program only `--version` is known to only read",
+            ),
+            // What the shell computes was not what the entry was matched
+            // against.
+            (
+                "kubectl get pods -n $NS",
+                "`kubectl get pods -n $NS` is taken to only read as written (`kubectl get *` \
+                 in `[plan] reads`), and the shell computes some of its words",
+            ),
+            (
+                "kubectl get $(cat names)",
+                "the shell computes some of its words",
+            ),
+            // `nohup` writes a file of its own: not looked through.
+            (
+                "nohup kubectl get pods",
+                "`nohup` is not a program known to only read",
+            ),
+        ] {
+            let err = gate.bash(cmd, &mut ui).unwrap_err();
+            assert!(
+                err.contains("A rule covers this one, but"),
+                "{cmd:?}: {err}"
+            );
+            assert!(err.contains(why), "{cmd:?}: {err}");
+            // The model is told what it could have run.
+            assert!(
+                err.contains(
+                    "known to only read — by atelier, or on the user's word, which these \
+                     have: `kubectl get *`, `./status.sh`, `sort *`, `terraform show *`. A rule"
+                ),
+                "{cmd:?}: {err}"
+            );
+        }
+        // An entry says what a command does, not that it may run: that is
+        // an allow rule's to say.
+        let err = gate.bash("terraform show", &mut ui).unwrap_err();
+        assert!(err.contains("; no such rule covers this one.)"), "{err}");
+        // And a deny rule refuses what is vouched for.
+        let err = gate.bash("kubectl get secrets", &mut ui).unwrap_err();
+        assert!(
+            err.starts_with("error: refused by the permission rule `bash(kubectl get secrets *)`"),
+            "{err}"
+        );
+        assert_eq!(ui.asked, 0);
+
+        // Outside plan mode an entry changes nothing: what asks still asks.
+        gate.mode = Mode::AutoEdit;
+        gate.settings.permissions.allow.clear();
+        assert!(gate.bash("kubectl get pods", &mut ui).is_ok());
+        assert_eq!(ui.asked, 1);
+    }
+
+    /// A project's `[plan] reads` is its word for what a program does: it
+    /// counts once the project is trusted, the user's own file's always.
+    #[test]
+    fn a_projects_word_for_what_only_reads_counts_once_it_is_trusted() {
+        let mut ui = Scripted::new(|| Approval::Once);
+        // The allow rule is the user's own, so that it is in force either
+        // way.
+        let user = perms(&["bash(kubectl *)", "bash(terraform *)"], &[], &[]);
+        let mut theirs = Policy::new(&Permissions::default(), &user, None);
+        let mut gate = Gate::new("plan-reads-trust", Permissions::default());
+        gate.mode = Mode::Plan;
+        gate.settings.plan.reads = vec!["kubectl get *".to_string()];
+        let run = |gate: &mut Gate, policy: &Policy, command: &str, ui: &mut Scripted| {
+            let arguments = json!({ "command": command }).to_string();
+            let req = Request {
+                tool: "bash",
+                arguments: &arguments,
+                needs_approval: true,
+                hook_allowed: false,
+                hooks: None,
+                mutates: true,
+            };
+            let (dir, mode, trust) = (&gate.dir, gate.mode, &gate.trust);
+            approve_with(policy, &mut gate.settings, dir, mode, req, trust, None, ui)
+        };
+        assert_eq!(run(&mut gate, &theirs, "kubectl get pods", &mut ui), Ok(()));
+
+        gate.trust = crate::trust::testing::closed(&gate.dir);
+        let err = run(&mut gate, &theirs, "kubectl get pods", &mut ui).unwrap_err();
+        assert!(err.contains("A rule covers this one, but"), "{err}");
+        assert!(!err.contains("on the user's word"), "{err}");
+
+        // What the user's own file vouches for needs no trust.
+        theirs.vouch(&["terraform show *".to_string()], Source::User);
+        assert_eq!(run(&mut gate, &theirs, "terraform show", &mut ui), Ok(()));
+        assert!(run(&mut gate, &theirs, "kubectl get pods", &mut ui).is_err());
+        assert_eq!(ui.asked, 0);
+    }
+
+    /// An entry of `[plan] reads` names its program: one that would vouch
+    /// for programs nobody named is left out, and said to be.
+    #[test]
+    fn an_entry_that_names_no_program_vouches_for_nothing() {
+        let p = policy(&["bash(kubectl *)", "bash(make *)"], &[], &[]);
+        let entries = [
+            "*",
+            "* --help",
+            "k* get *",
+            "",
+            "bash(make *)",
+            "  kubectl   get  * ",
+        ];
+        let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+        let p = p.vouching(&entries).vouching(&entries);
+        let listed: Vec<&str> = p.reads.iter().map(|v| v.pattern.as_str()).collect();
+        assert_eq!(listed, ["kubectl get *"]);
+        // Said once for each, whoever asks again.
+        assert_eq!(p.problems.len(), 5, "{:?}", p.problems);
+        assert_eq!(
+            p.problems[0],
+            "ignored `[plan] reads` entry `*` (project): it has to start with the name of a \
+             program, as the pattern of a `bash(…)` rule does"
+        );
+        let plan = |command: &str| plan_bash(&p, &json!({ "command": command }), Path::new(ROOT));
+        assert_eq!(plan("kubectl get pods"), PlanBash::Runs);
+        assert!(matches!(plan("make all"), PlanBash::Writes(_)));
+        assert!(matches!(plan("kubectl delete pod x"), PlanBash::Writes(_)));
+    }
+
+    #[test]
+    fn check_lists_what_plan_mode_takes_on_the_users_word() {
+        let root = Path::new(ROOT);
+        let mut p = policy(&["bash(kubectl *)"], &[], &[]);
+        p.vouch(&["kubectl get *".to_string()], Source::User);
+        let p = p.vouching(&["terraform show *".to_string()]);
+        let run = |mode: Mode, command: &str| {
+            let args = json!({ "command": command });
+            let arguments = args.to_string();
+            let req = Request {
+                tool: "bash",
+                arguments: &arguments,
+                needs_approval: true,
+                mutates: true,
+                hook_allowed: false,
+                hooks: None,
+            };
+            explain(&p, mode, &req, &args, root)
+        };
+        let in_force = "  taken to only read, besides what atelier knows to ([plan] reads): \
+                        `kubectl get *` (user), `terraform show *` (project)";
+        assert_eq!(
+            run(Mode::Plan, "kubectl get pods"),
+            [
+                "decision: allow".to_string(),
+                "rule:     bash(kubectl *) (project, /work/proj/atelier.toml)".to_string(),
+                "  `kubectl get pods` is allowed by `bash(kubectl *)`".to_string(),
+                format!(
+                    "  `kubectl get pods` is taken to only read: `kubectl get *` in [plan] \
+                     reads ({})",
+                    Source::User.describe(root)
+                ),
+                in_force.to_string(),
+            ]
+        );
+        // Covered by a rule, vouched for by nobody: what would make it run.
+        let out = run(Mode::Plan, "kubectl delete pod x");
+        assert_eq!(out[0], "decision: deny");
+        assert_eq!(
+            out[out.len() - 3..],
+            [
+                "  `kubectl delete pod x` is not known to only read: of this program only \
+                 `--version` is known to only read",
+                "  a command you know to only read runs in plan mode once `[plan] reads` names it",
+                in_force,
+            ]
+        );
+        // Named already, and not run as it is written: nothing to add.
+        let out = run(Mode::Plan, "kubectl get pods -n $NS");
+        assert_eq!(out[0], "decision: deny");
+        assert_eq!(
+            out[out.len() - 2..],
+            [
+                "  `kubectl get pods -n $NS` is taken to only read as written (`kubectl get *` \
+                 in `[plan] reads`), and the shell computes some of its words",
+                in_force,
+            ]
+        );
+        // Vouched for, covered by no rule: the half that is missing.
+        let out = run(Mode::Plan, "terraform show");
+        assert_eq!(out[0], "decision: deny");
+        assert_eq!(
+            out[out.len() - 3..],
+            [
+                "  `terraform show` is taken to only read: `terraform show *` in [plan] reads \
+                 (project, /work/proj/atelier.toml)",
+                "  `[plan] reads` says what a command does, not that it may run: plan mode \
+                 runs it once an allow rule with a pattern covers it too",
+                in_force,
+            ]
+        );
+        // The list is plan mode's: no other mode's answer mentions it.
+        let out = run(Mode::AutoEdit, "kubectl get pods");
+        assert!(!out.iter().any(|l| l.contains("[plan] reads")), "{out:?}");
     }
 
     #[test]

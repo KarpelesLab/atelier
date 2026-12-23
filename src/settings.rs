@@ -101,6 +101,32 @@ pub struct Settings {
     /// Bounds on `/loop`.
     #[serde(default, skip_serializing_if = "LoopSettings::is_unset")]
     pub loops: LoopSettings,
+    /// What plan mode takes a `bash` command to do.
+    #[serde(default, skip_serializing_if = "PlanSettings::is_unset")]
+    pub plan: PlanSettings,
+}
+
+/// `[plan]`: commands the user vouches for as only reading, on top of the
+/// ones atelier knows to (see `permissions::readonly`). Plan mode runs such
+/// a command where allow rules cover it, as it does the built-in ones.
+///
+/// ```toml
+/// [plan]
+/// reads = ["kubectl get *", "terraform show *"]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanSettings {
+    /// One command each, written as the pattern of a `bash(…)` rule is. A
+    /// project's entries count once the project is trusted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+}
+
+impl PlanSettings {
+    /// Nothing set: the table is left out when the settings are written.
+    fn is_unset(&self) -> bool {
+        self.reads.is_empty()
+    }
 }
 
 /// `[loops]`: how long a `/loop` may go on (see `agent::loops`).
@@ -797,8 +823,8 @@ impl Settings {
     ///   only where it is at least as careful as the user's: as with deny
     ///   rules, a project can tighten what the user chose, never loosen it.
     /// - **Lists that only add up** — `[permissions] allow`/`ask`/`deny`,
-    ///   `[[hooks]]`, `[instructions] files`, `[sandbox] network` — are the
-    ///   user's entries followed by the project's.
+    ///   `[[hooks]]`, `[instructions] files`, `[sandbox] network`, `[plan]
+    ///   reads` — are the user's entries followed by the project's.
     /// - **Named entries** — `[[mcp]]` and `[[mcp_http]]` (one namespace:
     ///   a server's tools are `mcp__<name>__*` whichever kind it is),
     ///   `[[provider]]`, `[variant.*]`, `[[lsp]]` — are both files'
@@ -922,6 +948,9 @@ impl Settings {
             },
             instructions: InstructionSettings {
                 files: both(&u.instructions.files, &p.instructions.files),
+            },
+            plan: PlanSettings {
+                reads: both(&u.plan.reads, &p.plan.reads),
             },
             agents: AgentSettings {
                 max_background: p.agents.max_background.or(u.agents.max_background),
@@ -1340,6 +1369,9 @@ files = ["~/notes.md"]
 [sandbox]
 network = ["crates.io"]
 
+[plan]
+reads = ["kubectl get *"]
+
 [[hooks]]
 event = "turn_end"
 command = "user-hook"
@@ -1357,6 +1389,9 @@ files = ["docs/style.md"]
 [sandbox]
 network = ["pypi.org"]
 
+[plan]
+reads = ["terraform show *"]
+
 [[hooks]]
 event = "turn_end"
 command = "project-hook"
@@ -1371,6 +1406,7 @@ command = "project-hook"
             ["~/notes.md", "docs/style.md"]
         );
         assert_eq!(names(&s.sandbox.network), ["crates.io", "pypi.org"]);
+        assert_eq!(names(&s.plan.reads), ["kubectl get *", "terraform show *"]);
         let hooks: Vec<&str> = s.hooks.iter().map(|h| h.command.as_str()).collect();
         assert_eq!(hooks, ["user-hook", "project-hook"]);
 

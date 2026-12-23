@@ -81,7 +81,8 @@ And with [rules](#rules):
   keeps `git log` and `rg TODO src` usable while planning, and not
   `git push`. A whole-tool rule (`allow = ["bash"]`) does not count: it
   names no command. Every other `bash` call is refused, and the refusal
-  says why.
+  says why. What atelier does not know to only read, [you can vouch
+  for](#commands-you-vouch-for-plan-reads).
 
 A refused call in plan mode returns, as the tool result:
 
@@ -134,9 +135,10 @@ one atelier knows to only read. That is a short list, on purpose:
 - **`<program> --version`** for the usual toolchains (`cargo`, `rustc`,
   `node`, `npm`, `python`, `go`, `make`, `docker`, …).
 
-Everything else is refused in plan mode, whatever it would have done:
-`sed`, `awk`, an interpreter, a build or test run, `curl`, a script of
-yours. So are a program named by a path other than `/bin`, `/usr/bin` or
+Everything else is refused in plan mode, whatever it would have done —
+unless [you vouch for it](#commands-you-vouch-for-plan-reads): `sed`, `awk`,
+an interpreter, a build or test run, `curl`, a script of yours. So are a
+program named by a path other than `/bin`, `/usr/bin` or
 `/usr/local/bin` (`./cat` is whatever is there), and — for every program
 outside the first group — a command some of whose arguments the shell
 computes (`sort $OPTS f`, `git log $(…)`, `find . {-delete,-print}`): the
@@ -151,6 +153,67 @@ The rules about what an allow rule covers apply first, here as in every
 mode: a command that redirects output to a file, sets a variable in front
 of a program or cannot be followed (see [`bash` patterns](#bash-patterns))
 is covered by no allow rule, so it does not run in plan mode either.
+
+#### Commands you vouch for: `[plan] reads`
+
+The list above is fixed because atelier cannot tell what a program it does
+not know will do. You can: `[plan] reads` in `atelier.toml` names commands
+to take for reading ones, on your word.
+
+```toml
+[permissions]
+allow = ["bash(kubectl *)", "bash(terraform *)"]
+
+[plan]
+reads = ["kubectl get *", "kubectl describe *", "terraform show *"]
+```
+
+Each entry is one command, written as the pattern of a `bash(…)` rule is
+(see [`bash` patterns](#bash-patterns)): a trailing `*` is "and any
+arguments". In plan mode a command an entry matches is treated like one of
+the built-in list, and nothing else about it changes:
+
+- **It still needs its allow rule.** An entry says what a command does, not
+  that it may run. `kubectl get pods` runs in plan mode because
+  `bash(kubectl *)` covers it *and* `kubectl get *` vouches for it; with the
+  entry alone it is refused like any command no rule names, with the rule
+  alone like any command not known to read. A deny rule refuses it as ever.
+- **It is matched as written**, each command of a pipe, a list, a `$(…)` or
+  a plain `sh -c '…'` on its own, and behind `time`, `command`, `builtin`
+  or `exec` — not behind `nohup`, which writes a file of its own. Where the
+  shell computes some of the command's words (`kubectl get pods -n $NS`,
+  `kubectl get $(…)`, a brace expansion) the entry does not apply: what
+  runs is not what was matched. The refusal says so, and the model can
+  write the value out.
+- **An entry vouches for everything it matches.** `sort *` takes
+  `sort -o out.txt` with it, and `kubectl *` takes `kubectl delete`: name
+  the subcommand. An entry for a program named by a path
+  (`./scripts/status.sh`) vouches for whatever is at that path where the
+  command runs.
+- **An entry starts with the program's name.** One that starts with a
+  wildcard (`*`, `* --help`, `k* get`) would vouch for programs nobody
+  named: it is ignored, and the session says so once, as does
+  `atelier permissions check`.
+
+Entries in your own file (`$XDG_CONFIG_HOME/atelier/atelier.toml`) always
+count. A project's `[plan] reads` is the repository's word for what a
+program does, in the one mode that promises nothing changes: it is a
+[gated setting](trust.md), shown entry by entry when you are asked to trust
+the project, and not counted before. The two lists add up. One place takes
+your own file's entries only: the calls of a [background
+subagent](agents.md#in-the-background), which are decided without the
+session — a command only the project vouches for is refused there in plan
+mode.
+
+When the list has entries, a plan-mode refusal names them, so the model
+knows what it could have run instead:
+
+```text
+error: plan mode: bash is not available — investigate with the read-only tools, then present a plan; the user will switch modes to let you carry it out. (In plan mode bash runs only commands that a [permissions] allow rule names, such as `bash(git log *)`, and that are known to only read — by atelier, or on the user's word, which these have: `kubectl get *`, `kubectl describe *`, `terraform show *`. A rule covers this one, but `kubectl delete pod web-1` is not known to only read: of this program only `--version` is known to only read.)
+```
+
+Outside plan mode the list does nothing: a command asks or runs as the
+rules say.
 
 The check reads the command as written. It is not a sandbox, and a program
 also does what its configuration and environment tell it: `git diff` runs a
@@ -618,6 +681,30 @@ rule:     bash(git log *) (project, /work/proj/atelier.toml)
 mode:     plan — read-only: `bash` runs only what an allow rule with a pattern covers and is known to only read
   `git log --output=x` is allowed by `bash(git log *)`
   `git log --output=x` is not known to only read: `--output=x` makes `git log` write or run something
+  a command you know to only read runs in plan mode once `[plan] reads` names it
+```
+
+For a `bash` command in plan mode it also says what [`[plan]
+reads`](#commands-you-vouch-for-plan-reads) has in force — your file's
+entries and, in a trusted project, the project's — and which entry a command
+runs on:
+
+```console
+$ atelier permissions check --mode plan -- kubectl get pods
+decision: allow
+rule:     bash(kubectl *) (project, /work/proj/atelier.toml)
+  `kubectl get pods` is allowed by `bash(kubectl *)`
+  `kubectl get pods` is taken to only read: `kubectl get *` in [plan] reads (user, /home/me/.config/atelier/atelier.toml)
+  taken to only read, besides what atelier knows to ([plan] reads): `kubectl get *` (user), `terraform show *` (project)
+
+$ atelier permissions check --mode plan -- terraform show
+decision: deny
+rule:     none — `bash` asks by default
+mode:     plan — read-only: `bash` runs only what an allow rule with a pattern covers and is known to only read
+  no allow rule covers `terraform show`
+  `terraform show` is taken to only read: `terraform show *` in [plan] reads (project, /work/proj/atelier.toml)
+  `[plan] reads` says what a command does, not that it may run: plan mode runs it once an allow rule with a pattern covers it too
+  taken to only read, besides what atelier knows to ([plan] reads): `kubectl get *` (user), `terraform show *` (project)
 ```
 
 For a [directory tool](#directory-tools) it answers for a call the session
