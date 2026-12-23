@@ -229,6 +229,12 @@ mod imp {
     /// them was seen doing something else, `None` when that cannot be told —
     /// a process that may not be looked at (`sudo`), one waiting in `poll`
     /// for it does not say what, or a system without `/proc/<pid>/syscall`.
+    ///
+    /// The read may be on any thread of the process: the sandbox's helper
+    /// reads what a guest asks of its terminal on a thread of its own (nixvm
+    /// 0.0.17), while its first thread waits for the machine. What a process
+    /// is otherwise doing is still what its first thread does — a pool of
+    /// threads waiting in `poll` says nothing about a question.
     #[cfg(any(
         target_os = "macos",
         not(any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -242,6 +248,39 @@ mod imp {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub fn reading(session: u32, path: &str) -> Option<bool> {
+        /// The system call a thread is in: its number and its first
+        /// argument, either of them `None` where the kernel gives something
+        /// else (a thread that is running is in no call).
+        type Call = (Option<u64>, Option<u64>);
+
+        /// What `file` — a `syscall` file of `/proc` — says its thread is
+        /// in, or `None` when it may not be read.
+        fn call_of(file: &str) -> Option<Call> {
+            let call = std::fs::read_to_string(file).ok()?;
+            let mut words = call.split_whitespace();
+            let number = words.next().and_then(|n| n.parse::<u64>().ok());
+            let argument = words
+                .next()
+                .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+            Some((number, argument))
+        }
+
+        /// The calls the threads of `pid` are in, its first thread aside
+        /// (the one `/proc/<pid>/syscall` is about). Nothing for a process
+        /// of one thread, or where the threads cannot be listed.
+        fn other_threads(pid: u32) -> impl Iterator<Item = Call> {
+            std::fs::read_dir(format!("/proc/{pid}/task"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(move |thread| {
+                    let tid = thread.file_name().to_str()?.parse::<u32>().ok()?;
+                    (tid != pid)
+                        .then(|| call_of(&format!("/proc/{pid}/task/{tid}/syscall")))
+                        .flatten()
+                })
+        }
+
         // The system calls' numbers: `read`, and the ones that wait for any
         // of several descriptors.
         #[cfg(target_arch = "x86_64")]
@@ -269,24 +308,23 @@ mod imp {
                 continue;
             }
             seen = true;
-            let Ok(call) = std::fs::read_to_string(format!("/proc/{pid}/syscall")) else {
+            // Whether a thread is in a `read` of the terminal.
+            let reads_terminal = |call: Call| match call {
+                (Some(n), Some(fd)) if n == read => {
+                    let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}"));
+                    target.is_ok_and(|t| t.as_os_str() == path || t.as_os_str() == "/dev/tty")
+                }
+                _ => false,
+            };
+            let Some(first) = call_of(&format!("/proc/{pid}/syscall")) else {
                 unknown = true;
                 continue;
             };
-            let mut words = call.split_whitespace();
-            let number = words.next().and_then(|n| n.parse::<u64>().ok());
-            let descriptor = words
-                .next()
-                .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
-            match (number, descriptor) {
-                (Some(n), Some(fd)) if n == read => {
-                    let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}"));
-                    if target.is_ok_and(|t| t.as_os_str() == path || t.as_os_str() == "/dev/tty") {
-                        return Some(true);
-                    }
-                }
-                (Some(n), _) if waits.contains(&n) => unknown = true,
-                _ => {}
+            if reads_terminal(first) || other_threads(pid).any(reads_terminal) {
+                return Some(true);
+            }
+            if first.0.is_some_and(|n| waits.contains(&n)) {
+                unknown = true;
             }
         }
         (seen && !unknown).then_some(false)
@@ -327,5 +365,53 @@ mod tests {
         assert!(out.contains(&path), "{out}");
         assert!(out.contains("43 132"), "{out}");
         assert!(out.contains("got hello"), "{out}");
+    }
+
+    /// Set for the one run of this test binary that is the command of
+    /// [`a_read_on_a_second_thread_is_seen`].
+    const ON_A_SECOND_THREAD: &str = "ATELIER_TEST_READS_ON_A_SECOND_THREAD";
+
+    /// That command: a line of the terminal, read on a thread that is not
+    /// the process's first, which waits for it. In an ordinary run of the
+    /// tests it does nothing.
+    #[test]
+    fn reads_its_terminal_on_a_second_thread() {
+        if std::env::var_os(ON_A_SECOND_THREAD).is_none() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The sandbox's helper is such a command: its first thread waits for
+    /// the machine while another one reads what the guest asked for.
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_read_on_a_second_thread_is_seen() {
+        let pair = open().unwrap();
+        let path = pair.path.clone();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("reads_its_terminal_on_a_second_thread")
+            .env(ON_A_SECOND_THREAD, "1");
+        let mut master = pair.attach(&mut cmd).unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut seen = reading(child.id(), &path);
+        while seen != Some(true) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seen = reading(child.id(), &path);
+        }
+        // Whatever was seen, the command gets its line and ends.
+        master.write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(seen, Some(true));
     }
 }

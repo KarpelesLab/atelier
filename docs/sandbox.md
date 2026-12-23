@@ -411,7 +411,7 @@ example covers Alpine's package mirror and the crates.io registry.
 | `*.crates.io` | Names below it at any depth, including `static.crates.io`. List `crates.io` separately for the domain itself. |
 | A public IPv4 or IPv6 address | TCP to that address on any port, including protocols without a hostname |
 
-**Upgrading from the 0.0.9 sandbox.** The embedded nixvm 0.0.16 blocks
+**Upgrading from the 0.0.9 sandbox.** The embedded nixvm 0.0.17 blocks
 private, loopback, link-local and reserved destinations even if you list
 an address explicitly. `atelier sandbox status` reports ignored entries.
 Names now require a visible TLS server name or plain HTTP/1 `Host`.
@@ -478,7 +478,7 @@ falling back to `1.1.1.1` if there are none.
 
 ## What works in the guest, and what doesn't
 
-Measured with nixvm 0.0.7 (the embedded library is now 0.0.16; the figures here and under [Speed](#speed) were not taken again) and Alpine 3.22
+Measured with nixvm 0.0.7 (the embedded library is now 0.0.17; the figures here and under [Speed](#speed) were not taken again) and Alpine 3.22
 x86-64 on KVM.
 
 | | |
@@ -542,7 +542,7 @@ for an image of the other architecture. atelier gives the guest one vCPU.
 The release workflow builds static fullrust binaries for Linux x86-64 and
 ARM64 with `--features sandbox`. Both run the version check and the sandbox
 probe before packaging. The ARM64 checks run under QEMU. The embedded
-library is nixvm 0.0.16. [Azusa workers](workers.md) use the separately
+library is nixvm 0.0.17. [Azusa workers](workers.md) use the separately
 installed nixvm executable.
 
 On Linux x86-64, nixvm can use KVM when the root architecture matches and
