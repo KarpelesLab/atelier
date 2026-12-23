@@ -1,5 +1,12 @@
 //! Live terminal dashboard. A single reader refreshes the board in the
 //! background. The keyboard always acts on the owner the user selected.
+//!
+//! The Manager agent (see `manager::agent`) has a row of its own above the
+//! project sessions, whether or not it is running: its state, and what it
+//! last said or what it asks. It is selected like a session (Enter opens
+//! its conversation), and `o` gives it an order on a prompt line, starting
+//! it the first time. An order is given on a thread of its own, so that a
+//! start does not hold the screen.
 
 use std::io::{self, Write};
 use std::sync::mpsc::{self, TryRecvError};
@@ -25,34 +32,58 @@ struct Saved {
     selected: usize,
 }
 
+/// What the line being typed is for.
+enum Purpose {
+    /// A directory to open a session in, or (`history`) to browse the
+    /// saved conversations of.
+    Project { history: bool },
+    /// Work for the session `target`: a prompt, or more for its turn.
+    Message { target: Live, turn: Option<u64> },
+    /// An order for the Manager agent.
+    Order,
+}
+
 struct Draft {
-    history: bool,
     label: String,
-    target: Option<Live>,
-    turn: Option<u64>,
+    purpose: Purpose,
     input: LineEditor,
 }
 
 #[derive(Default)]
 struct Panel {
+    /// The project sessions: every session but the Manager agent's.
     board: Board,
+    /// The Manager agent's session, when it is running.
+    agent: Option<Entry>,
+    /// The selection is on the Manager agent's row, not on `selected`.
+    on_agent: bool,
     saved: Option<Saved>,
     selected: usize,
     note: String,
     draft: Option<Draft>,
     confirm: Option<crate::own::Record>,
     launching: Option<mpsc::Receiver<Result<u32>>>,
+    /// An order on its way to the Manager agent: what to say of it.
+    ordering: Option<mpsc::Receiver<Result<String>>>,
     focus: Option<u32>,
 }
 
 impl Panel {
     fn current(&self) -> Option<&Entry> {
-        self.board.sessions.get(self.selected)
+        match self.on_agent {
+            true => self.agent.as_ref(),
+            false => self.board.sessions.get(self.selected),
+        }
     }
 
-    fn update(&mut self, board: Board) {
+    fn update(&mut self, mut board: Board) {
+        // The Manager agent is shown apart.
+        let at = board.sessions.iter().position(|e| e.agent);
+        let agent = at.map(|at| board.sessions.remove(at));
         self.selected = self
-            .current()
+            .board
+            .sessions
+            .get(self.selected)
             .and_then(|old| {
                 board.sessions.iter().position(|e| {
                     (e.pid, e.since, &e.project) == (old.pid, old.since, &old.project)
@@ -60,12 +91,14 @@ impl Panel {
                 })
             })
             .unwrap_or_else(|| self.selected.min(board.sessions.len().saturating_sub(1)));
+        self.agent = agent;
         if self.draft.is_none()
             && self.confirm.is_none()
             && let Some(pid) = self.focus
             && let Some(index) = board.sessions.iter().position(|e| e.pid == pid && e.remote)
         {
             self.selected = index;
+            self.on_agent = false;
             self.focus = None;
             self.note =
                 format!("Background session ready · pid {pid} · Enter to open or m to send work");
@@ -73,12 +106,25 @@ impl Panel {
         self.board = board;
     }
 
+    /// Move the selection round the rows: the Manager agent's, then the
+    /// sessions. With `waiting`, to the next one that needs an answer.
     fn select(&mut self, forward: bool, waiting: bool) {
-        let n = self.board.sessions.len();
-        for i in 1..=n {
-            let j = (self.selected + if forward { i } else { n - i }) % n;
-            if !waiting || self.board.sessions[j].waiting() {
-                self.selected = j;
+        let rows = self.board.sessions.len() + 1;
+        let at = match self.on_agent {
+            true => 0,
+            false => (self.selected + 1).min(rows - 1),
+        };
+        for i in 1..=rows {
+            let j = (at + if forward { i } else { rows - i }) % rows;
+            let waits = match j {
+                0 => self.agent.as_ref().is_some_and(Entry::waiting),
+                j => self.board.sessions[j - 1].waiting(),
+            };
+            if !waiting || waits {
+                self.on_agent = j == 0;
+                if j > 0 {
+                    self.selected = j - 1;
+                }
                 self.note.clear();
                 return;
             }
@@ -88,7 +134,36 @@ impl Panel {
         }
     }
 
+    /// A line for the Manager agent: an order, which starts it when it is
+    /// not running.
+    fn order(&mut self) {
+        if self.ordering.is_some() {
+            self.note = "An order is still on its way to the Manager agent".into();
+            return;
+        }
+        let label = match &self.agent {
+            Some(agent) if agent.waiting() => {
+                self.on_agent = true;
+                self.note = "The Manager agent asks something first · press Enter to answer".into();
+                return;
+            }
+            Some(agent) if agent.turn.is_some() => "Add to the Manager agent's turn",
+            Some(_) => "Order for the Manager agent",
+            None => "Order for the Manager agent · it starts now",
+        };
+        self.draft = Some(Draft {
+            label: label.into(),
+            purpose: Purpose::Order,
+            input: LineEditor::new(),
+        });
+        self.note.clear();
+    }
+
     fn compose(&mut self) {
+        // Work for the Manager agent is an order.
+        if self.on_agent {
+            return self.order();
+        }
         let Some(e) = self.current() else { return };
         let Some(live) = e.live.as_ref().filter(|_| e.remote) else {
             self.note = "View only · this session has its own controller".into();
@@ -104,10 +179,11 @@ impl Panel {
         }
         let verb = if e.turn.is_some() { "Steer" } else { "Prompt" };
         self.draft = Some(Draft {
-            history: false,
             label: format!("{verb} {} · pid {}", e.name, e.pid),
-            target: Some(live.clone()),
-            turn: e.turn,
+            purpose: Purpose::Message {
+                target: live.clone(),
+                turn: e.turn,
+            },
             input: LineEditor::new(),
         });
         self.note.clear();
@@ -125,16 +201,19 @@ impl Panel {
         }
         .into();
         self.draft = Some(Draft {
-            history,
             label: "Project directory".into(),
-            target: None,
-            turn: None,
+            purpose: Purpose::Project { history },
             input: LineEditor::new(),
         });
     }
 
     fn ask_close(&mut self) {
-        let Some(entry) = self.current() else { return };
+        let Some(entry) = self.current() else {
+            if self.on_agent {
+                self.note = "The Manager agent is not running".into();
+            }
+            return;
+        };
         if let Some(live) = &entry.live
             && live.record.kind == crate::own::Kind::Managed
             && entry.remote
@@ -167,11 +246,40 @@ impl Panel {
             Key::Home | Key::Ctrl('a') => draft.input.home(),
             Key::End | Key::Ctrl('e') => draft.input.end(),
             Key::Ctrl('u') => draft.input.clear(),
-            Key::Enter if draft.target.is_none() || !draft.input.text().trim().is_empty() => {
+            Key::Enter
+                if matches!(draft.purpose, Purpose::Project { .. })
+                    || !draft.input.text().trim().is_empty() =>
+            {
                 let draft = self.draft.take().unwrap();
                 let text = draft.input.text();
-                self.note = match draft.target {
-                    None if draft.history => {
+                self.note = match draft.purpose {
+                    Purpose::Order => {
+                        let (tx, rx) = mpsc::channel();
+                        let order = text.trim().to_string();
+                        std::thread::spawn(move || {
+                            let said = crate::manager::agent::give(&order).map(|given| {
+                                let said = match given.steered {
+                                    true => format!(
+                                        "Order added to the Manager agent's turn {}",
+                                        given.turn
+                                    ),
+                                    false => format!(
+                                        "Order given to the Manager agent · turn {}",
+                                        given.turn
+                                    ),
+                                };
+                                given.leave();
+                                said
+                            });
+                            let _ = tx.send(said);
+                        });
+                        self.ordering = Some(rx);
+                        match self.agent {
+                            Some(_) => "Giving the order to the Manager agent…".into(),
+                            None => "Starting the Manager agent…".into(),
+                        }
+                    }
+                    Purpose::Project { history: true } => {
                         let path = text.trim();
                         match crate::manager::directory(path)
                             .and_then(|dir| crate::session::archive::Archive::at(&dir)?.list())
@@ -188,17 +296,21 @@ impl Panel {
                             Err(e) => format!("Cannot open history · {e:#}"),
                         }
                     }
-                    None => match crate::manager::launch(text.trim(), None) {
-                        Ok(rx) => {
-                            self.launching = Some(rx);
-                            "Starting background session…".into()
+                    Purpose::Project { history: false } => {
+                        match crate::manager::launch(text.trim(), None) {
+                            Ok(rx) => {
+                                self.launching = Some(rx);
+                                "Starting background session…".into()
+                            }
+                            Err(e) => format!("Cannot start · {e:#}"),
                         }
-                        Err(e) => format!("Cannot start · {e:#}"),
-                    },
-                    Some(target) => match client::message(&target, draft.turn, text.trim()) {
-                        Ok(()) => format!("Sent to pid {}", target.record.pid),
-                        Err(e) => format!("Could not confirm delivery · {e:#}"),
-                    },
+                    }
+                    Purpose::Message { target, turn } => {
+                        match client::message(&target, turn, text.trim()) {
+                            Ok(()) => format!("Sent to pid {}", target.record.pid),
+                            Err(e) => format!("Could not confirm delivery · {e:#}"),
+                        }
+                    }
                 };
             }
             _ => {}
@@ -269,8 +381,10 @@ impl Panel {
             return buf;
         }
         let sessions = &self.board.sessions;
-        let waiting = sessions.iter().filter(|e| e.waiting()).count();
-        let running = sessions.iter().filter(|e| e.state == "working").count();
+        // What the Manager agent asks the operator waits like the rest.
+        let everyone = || sessions.iter().chain(&self.agent);
+        let waiting = everyone().filter(|e| e.waiting()).count();
+        let running = everyone().filter(|e| e.state == "working").count();
         let summary = format!(
             " Atelier Manager    {} sessions  ·  {waiting} waiting  ·  {running} working",
             sessions.len()
@@ -282,7 +396,7 @@ impl Panel {
         } else {
             bottom.saturating_sub(2)
         };
-        let capacity = usize::from(detail.saturating_sub(3)).max(1);
+        let capacity = usize::from(detail.saturating_sub(4)).max(1);
         let offset = self.selected.saturating_add(1).saturating_sub(capacity);
         let name_width = (width / 4).clamp(12, 30);
         let columns = |name: &str, state: &str, model: &str, project: &str| {
@@ -294,13 +408,46 @@ impl Panel {
                 format!(" {name}  {state:<12}  {model}  {project}")
             }
         };
+        // The Manager agent's row, apart from the sessions it directs:
+        // where they have a directory it has what it last said, or asks.
+        let mark = if self.on_agent { "›" } else { " " };
+        let title = format!("{mark} {}", crate::manager::agent::NAME);
+        let (style, row) = match &self.agent {
+            Some(agent) => {
+                let said = if agent.waiting() {
+                    format!("asks: {}", agent.preview)
+                } else if !agent.error.is_empty() {
+                    format!("error: {}", agent.error)
+                } else if !agent.reply.is_empty() {
+                    agent.reply.clone()
+                } else if agent.turn.is_some() {
+                    agent.preview.clone()
+                } else {
+                    "o gives it an order".to_string()
+                };
+                let style = if self.on_agent {
+                    SELECTED
+                } else if agent.waiting() {
+                    ATTENTION
+                } else {
+                    ""
+                };
+                (style, columns(&title, &agent.state, &agent.model, &said))
+            }
+            None => {
+                let style = if self.on_agent { SELECTED } else { term::DIM };
+                let hint = "o gives it an order, and starts it";
+                (style, columns(&title, "not running", "", hint))
+            }
+        };
+        line(1, style, &row);
         line(
-            1,
+            2,
             term::DIM,
             &columns("SESSION", "STATE", "MODEL", "DIRECTORY"),
         );
         for (i, entry) in sessions.iter().enumerate().skip(offset).take(capacity) {
-            let selected = self.selected == i;
+            let selected = !self.on_agent && self.selected == i;
             let style = if selected {
                 SELECTED
             } else if entry.waiting() {
@@ -312,7 +459,7 @@ impl Panel {
             };
             let title = format!("{} {}", if selected { "›" } else { " " }, entry.name);
             let row = columns(&title, &entry.state, &entry.model, &entry.project);
-            line(2 + (i - offset) as u16, style, &row);
+            line(3 + (i - offset) as u16, style, &row);
         }
         if let Some(entry) = self.current() {
             if rows >= 14 {
@@ -328,15 +475,14 @@ impl Panel {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let place = match self.on_agent {
+                    true => "directs your sessions · o to give it an order".to_string(),
+                    false => format!("{}/{}", self.selected + 1, sessions.len()),
+                };
                 line(
                     detail,
                     ACCENT,
-                    &format!(
-                        " {}   ·   {}/{}   ·   {access}",
-                        entry.name,
-                        self.selected + 1,
-                        sessions.len()
-                    ),
+                    &format!(" {}   ·   {place}   ·   {access}", entry.name),
                 );
                 line(
                     detail + 1,
@@ -388,13 +534,31 @@ impl Panel {
                     line(detail + 4, "", &format!(" {label}   {}", entry.reply));
                 }
             }
+        } else if self.on_agent {
+            if rows >= 14 {
+                line(
+                    detail,
+                    ACCENT,
+                    &format!(" {}   ·   not running", crate::manager::agent::NAME),
+                );
+                line(
+                    detail + 1,
+                    "",
+                    " Press o to give it an order: it directs your sessions for you, and reports.",
+                );
+                line(
+                    detail + 2,
+                    term::DIM,
+                    " It starts on the first order and keeps running when this dashboard is closed.",
+                );
+            }
         } else {
             let why = if self.board.connected {
                 "No running sessions"
             } else {
                 "Waiting for the coordinator"
             };
-            line(3, "", &format!(" {why} · press n to open a project"));
+            line(4, "", &format!(" {why} · press n to open a project"));
         }
         line(
             bottom.saturating_sub(1),
@@ -408,10 +572,9 @@ impl Panel {
                 &format!(
                     " {} · Enter {} · Esc cancel",
                     draft.label,
-                    if draft.target.is_some() {
-                        "send"
-                    } else {
-                        "open"
+                    match draft.purpose {
+                        Purpose::Project { .. } => "open",
+                        Purpose::Message { .. } | Purpose::Order => "send",
                     }
                 ),
             );
@@ -425,9 +588,9 @@ impl Panel {
             );
         } else {
             let help = if self.current().is_some_and(|entry| entry.request_only) {
-                " ↑↓ move  w waiting  Enter requests only  n new  h history  q quit"
+                " ↑↓  w waiting  Enter requests only  o order  n new  h history  q quit"
             } else {
-                " ↑↓ move  w waiting  Enter open  m message  n new  h history  x close  q quit"
+                " ↑↓  w waiting  Enter open  m send  o order  n new  h history  x close  q quit"
             };
             line(bottom, term::REVERSE, &pad_to(help, width));
         }
@@ -469,6 +632,20 @@ pub(crate) fn run() -> Result<()> {
                             _ => "Session ended before starting".into(),
                         };
                         panel.launching = None;
+                    }
+                }
+            }
+            if let Some(rx) = &panel.ordering {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    said => {
+                        panel.note = match said {
+                            Ok(Ok(said)) => said,
+                            Ok(Err(e)) => format!("Order not given · {e:#}"),
+                            Err(_) => "Order not given".into(),
+                        };
+                        panel.ordering = None;
+                        let _ = refresh.try_send(());
                     }
                 }
             }
@@ -518,6 +695,7 @@ pub(crate) fn run() -> Result<()> {
                         let _ = refresh.try_send(());
                     }
                     Key::Char('m') => panel.compose(),
+                    Key::Char('o') => panel.order(),
                     Key::Char('n') => panel.project(false),
                     Key::Char('h') => panel.project(true),
                     Key::Char('x') => panel.ask_close(),
@@ -529,7 +707,14 @@ pub(crate) fn run() -> Result<()> {
                         {
                             break live;
                         }
-                        panel.note = "This session is view only".into();
+                        panel.note = match panel.current() {
+                            None if panel.on_agent => {
+                                "The Manager agent is not running · press o to give it an order"
+                                    .into()
+                            }
+                            None => String::new(),
+                            Some(_) => "This session is view only".into(),
+                        };
                     }
                     _ => {}
                 }
