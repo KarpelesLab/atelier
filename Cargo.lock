@@ -1042,9 +1042,9 @@ checksum = "c664d12ad81df84bc688d2db838c696909f88c4503275043930d81fc37a13371"
 
 [[package]]
 name = "puressh"
-version = "0.2.9"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f01cf7f3c71453d6a4621225bea4633860aa7d94a23e420c4487e6b098e90eb5"
+checksum = "7c145b4dc74a9d0c671b7c6f2e5d5ed10b510eb3e026230b79b39dfbe0ad839f"
 dependencies = [
  "compcol 0.7.9",
  "libc",
@@ -1171,11 +1171,11 @@ dependencies = [
 
 [[package]]
 name = "rsurl"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2773f0e438b9d774d83cca63021d6b265b2a31b7e8eb2085d46a56648f2d888b"
+checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
 dependencies = [
- "compcol 0.7.9",
+ "compcol 0.8.3",
  "futures-channel",
  "futures-util",
  "intl 0.6.5",
