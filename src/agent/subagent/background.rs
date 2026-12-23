@@ -48,10 +48,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
 use super::Outcome;
-use super::rules::Own;
+use super::rules::{Own, Place};
 use crate::agent::approvals::Detached;
 use crate::agent::jobs::{Audience, Notice};
 use crate::permissions::reviewer::Record;
@@ -529,14 +527,16 @@ impl Seat {
 
 /// What decides a background agent's calls: the parent's permission rules
 /// and mode as they were when it started, over the agent's own tools and
-/// root. See the module docs for why nothing here asks.
+/// the place it works in. See the module docs for why nothing here asks.
 pub(super) struct Rules {
     /// The session's rules as they apply, with the agent's own added.
     pub(super) permissions: Permissions,
     /// The agent's own rules, whose denials are made in its name.
     pub(super) own: Option<Own>,
     pub(super) mode: Mode,
-    pub(super) root: PathBuf,
+    /// The project, and the agent's worktree when it has one: a call made
+    /// there is also read as the same call in the project (see `rules`).
+    pub(super) place: Place,
     pub(super) tools: ToolRegistry,
     /// The way to the approval reviewer, which — when the rules have one —
     /// judges the calls that would have asked: copies of the parent's
@@ -565,22 +565,23 @@ impl Rules {
         arguments: &str,
         show: &mut dyn FnMut(Shown),
     ) -> Result<(), String> {
-        if let Some(refusal) =
-            (self.own.as_ref()).and_then(|own| own.refusal(tool, arguments, &self.root))
-        {
+        let call = self.place.call(tool, arguments);
+        if let Some(refusal) = (self.own.as_ref()).and_then(|own| own.refusal(&call)) {
             return Err(refusal);
         }
-        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        // What the tool itself has to say is about the call as it runs.
         let known = self.tools.get(tool);
+        let (made, root) = (&call.made.args, self.place.root());
+        let (reading, _) = call.judged(policy);
         let req = permissions::Request {
             tool,
-            arguments,
-            needs_approval: known.is_some_and(|t| t.requires_approval_in(&args, &self.root)),
-            mutates: known.is_some_and(|t| t.mutates(&args)),
+            arguments: &reading.arguments,
+            needs_approval: known.is_some_and(|t| t.requires_approval_in(made, root)),
+            mutates: known.is_some_and(|t| t.mutates(made)),
             hook_allowed: false,
             hooks: None,
         };
-        let (root, mode) = (&self.root, self.mode);
+        let (root, mode) = (reading.root, self.mode);
         // Held for the review: this agent's calls are decided one at a time.
         let mut reviewer = self.reviewer.lock().unwrap_or_else(|e| e.into_inner());
         reviewer.host(|host| {
@@ -820,28 +821,35 @@ mod tests {
         assert_eq!(roster.take_reviews().len(), MAX_KEPT_REVIEWS);
     }
 
+    /// The rules of a background agent working at `place` in `mode`, with
+    /// these and no others (not the real user's).
+    fn rules(mode: Mode, place: Place, allow: &[&str], ask: &[&str], deny: &[&str]) -> Rules {
+        let list = |rules: &[&str]| rules.iter().map(|r| r.to_string()).collect();
+        Rules {
+            permissions: Permissions {
+                allow: list(allow),
+                ask: list(ask),
+                deny: list(deny),
+                reviewer: None,
+            },
+            own: None,
+            mode,
+            place,
+            tools: crate::tools::builtin_registry(),
+            reviewer: Mutex::new(Detached {
+                cfg: crate::config::Config::from_env(false),
+                chatgpt: None,
+                context: Default::default(),
+            }),
+        }
+    }
+
     #[test]
     fn rules_alone_decide_and_what_would_ask_is_denied() {
         let root = std::env::temp_dir().join(format!("atl-bg-rules-{}", std::process::id()));
         // Decided under the rules given and no others (not the real user's).
         let decide = |mode: Mode, allow: &[&str], deny: &[&str], tool: &str, arguments: &str| {
-            let rules = Rules {
-                permissions: Permissions {
-                    allow: allow.iter().map(|r| r.to_string()).collect(),
-                    ask: Vec::new(),
-                    deny: deny.iter().map(|r| r.to_string()).collect(),
-                    reviewer: None,
-                },
-                own: None,
-                mode,
-                root: root.clone(),
-                tools: crate::tools::builtin_registry(),
-                reviewer: Mutex::new(Detached {
-                    cfg: crate::config::Config::from_env(false),
-                    chatgpt: None,
-                    context: Default::default(),
-                }),
-            };
+            let rules = rules(mode, Place::new(&root, None), allow, &[], deny);
             let policy = Policy::new(&rules.permissions, &Permissions::default(), None);
             rules.decide_under(&policy, tool, arguments, &mut |_| {})
         };
@@ -874,5 +882,77 @@ mod tests {
         // ask-edits would ask before a write.
         let asks = decide(Mode::AskEdits, &[], &[], "write", write).unwrap_err();
         assert!(asks.contains("running in the background"), "{asks}");
+    }
+
+    /// A background agent in a worktree: the session's path rules hold for
+    /// the file where it works and for the project's copy, whichever way
+    /// the rule or the call spells the path — a deny refuses, an ask is a
+    /// refusal for want of somebody to ask, an allow lets the call run.
+    #[test]
+    fn in_a_worktree_the_rules_hold_for_the_file_there_and_for_the_projects() {
+        let base = std::env::temp_dir().join(format!("atl-bg-place-{}", std::process::id()));
+        let (project, worktree) = (base.join("project"), base.join("state/worktrees/agent-1"));
+        let (p, w) = (project.display(), worktree.display());
+        let decide = |allow: &[&str], ask: &[&str], deny: &[&str], tool: &str, path: &str| {
+            let place = Place::new(&project, Some(&worktree));
+            let rules = rules(Mode::AutoEdit, place, allow, ask, deny);
+            let policy = Policy::new(&rules.permissions, &Permissions::default(), None);
+            let arguments = serde_json::json!({ "path": path, "content": "x" }).to_string();
+            rules.decide_under(&policy, tool, &arguments, &mut |_| {})
+        };
+        let spelled = |path: &str| {
+            [
+                path.to_string(),
+                format!("{w}/{path}"),
+                format!("{p}/{path}"),
+            ]
+        };
+        let nobody = "you are running in the background";
+
+        // A rule written the usual way, relative to the project, and one
+        // that names the project in full.
+        for rule in [
+            "write(.github/**)".to_string(),
+            format!("write({p}/.github/**)"),
+        ] {
+            for path in spelled(".github/ci.yml") {
+                let refused = decide(&[], &[], &[&rule], "write", &path).unwrap_err();
+                assert!(
+                    refused.starts_with(&format!(
+                        "error: refused by the permission rule `{rule}` (project, "
+                    )),
+                    "{rule} on {path}: {refused}"
+                );
+                let asked = decide(&[], &[&rule], &[], "write", &path).unwrap_err();
+                assert!(asked.contains(nobody), "{rule} on {path}: {asked}");
+            }
+            // What the rule does not name runs.
+            for path in &spelled("src/a.rs")[..2] {
+                assert!(decide(&[], &[], &[&rule], "write", path).is_ok(), "{path}");
+            }
+        }
+
+        // The tool's default is that of the directory it works in: a file
+        // of its worktree is read unasked, the project's copy is not —
+        // unless a rule allows that file, where it is or in the project.
+        let [relative, there, here] = spelled("docs/a.md");
+        assert!(decide(&[], &[], &[], "read", &relative).is_ok());
+        assert!(decide(&[], &[], &[], "read", &there).is_ok());
+        let outside = decide(&[], &[], &[], "read", &here).unwrap_err();
+        assert!(outside.contains(nobody), "{outside}");
+        assert!(decide(&["read(docs/**)"], &[], &[], "read", &here).is_ok());
+        // Deny wins over allow across the two readings.
+        let both = decide(
+            &["read"],
+            &[],
+            &[&format!("read({p}/docs/**)")],
+            "read",
+            &there,
+        );
+        assert!(both.unwrap_err().contains("refused by the permission rule"));
+        // Another agent's worktree is not this one's.
+        let other = format!("{w}0/.github/ci.yml");
+        let far = decide(&[], &[], &["read(.github/**)"], "read", &other).unwrap_err();
+        assert!(far.contains(nobody), "{far}");
     }
 }

@@ -212,8 +212,9 @@ error: refused by the permission rule `bash(git push *)` of the agent test-fixer
 ```
 
 For an agent [isolated in a worktree](#worktree-isolation), a path pattern
-in one of its `deny` rules (`write(.github/**)`) names that file in its
-worktree and in the project directory alike.
+in a rule — one of the agent's own or one of the session's
+(`write(.github/**)`) — names that file in its worktree and in the project
+directory alike: see [the rules in a worktree](#the-rules-in-a-worktree).
 
 "Always" at a prompt for a subagent's call saves its rule where it always
 does, in the project's `atelier.toml`: nothing is ever written to an agent's
@@ -500,9 +501,55 @@ worktree, so it is never part of a change.
 - Project [hooks](hooks.md) are approved per project path, so they do not
   run in the worktree; your user-global hooks do.
 - Approvals are as for any subagent: in the foreground the parent decides
-  (and asks you); in the background the rules decide alone.
+  (and asks you); in the background the rules decide alone. Rules about
+  paths hold where the agent works — [below](#the-rules-in-a-worktree).
 - A `bash` background job the agent leaves running keeps its working
   directory in the worktree.
+
+### The rules in a worktree
+
+A worktree is a checkout of the project in another directory, and your path
+rules were written for the project. They hold for the agent all the same.
+Each of its calls is read twice: as it was made, against the worktree, and
+as the same call reads in the project — every path under the worktree being
+the same path under the project directory. A rule holds where it matches
+either reading:
+
+| The rule | Holds for |
+|---|---|
+| `write(.github/**)` — a pattern relative to the project | `.github/…` in the worktree, however the agent spells it (`.github/ci.yml`, or the worktree's path in full), and `.github/…` of the project itself |
+| `read(/home/me/proj/secrets/**)` — the project named in full | the project's `secrets/`, and the worktree's copy of it |
+| `bash(git push *)`, `web_fetch(domain:example.com)` — no path | the command or the address, as anywhere |
+
+This is so for `deny`, `ask` and `allow` rules, for the session's and for
+[an agent's own](#rules-of-its-own), and for every kind of subagent: one the
+turn waits for, one [in the background](#in-the-background), one [in a
+process of its own](#as-a-process). The [usual order](permissions.md#rules)
+holds across the two readings: a `deny` under either refuses the call, else
+an `ask` under either asks, else an `allow` under either runs it.
+
+- **The tool's own default is the worktree's.** The file tools are confined
+  to the worktree, and `read` asks before it reads outside of it — the
+  project's own copy of a file included, unless an allow rule covers that
+  file.
+- **A prompt shows the call as the agent made it**, whichever reading asks.
+- **"Always" saves the rule for the project's file**
+  (`edit(/home/me/proj/src/a.rs)`), not for the copy in a worktree that is
+  gone when the agent is. The saved rule then covers that file in every
+  worktree, and in the project.
+- **A refusal by a deny rule** names the project's `atelier.toml`, where the
+  rule is written.
+- **A `bash` rule matches the command's text**, as always: `cat .env` run in
+  the worktree is `cat .env`. A command — or a patch — that names the
+  worktree by its full path is also read with the project's path in its
+  place, so `bash(cat /home/me/proj/.env)` covers `cat` of the worktree's
+  copy spelled out.
+- When only the project's reading of a call asks — an `ask` rule naming the
+  project in full, met by the worktree's copy — that reading, with the
+  project's path, is what the [`permission_request`
+  hooks](hooks.md#events) and the [approval
+  reviewer](permissions.md#the-approval-reviewer) are given. In every other
+  case they get the call as it was made.
 
 ### Cleaning up
 

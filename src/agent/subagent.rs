@@ -104,7 +104,7 @@ mod worktree;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -126,7 +126,7 @@ pub(super) use background::{AgentInfo, Background, NOTICE_OPEN, Reviewed, Roster
 use background::{Rules, Seat};
 pub(super) use process::Handed;
 use process::{Process, Remote};
-use rules::Own;
+use rules::{Own, Place};
 use worktree::Worktree;
 
 /// Added to every agent's system prompt: what being a subagent means.
@@ -642,8 +642,10 @@ impl Session {
         // or ask first) and build its child. A refused or malformed call
         // gets its result here and never starts.
         let mut slots: Vec<Slot> = Vec::with_capacity(batch);
-        // The rules each child brings along, by its call's place.
+        // The rules each child brings along, by its call's place, and the
+        // worktree it works in.
         let mut owns: Vec<Option<Own>> = (0..batch).map(|_| None).collect();
+        let mut worktrees: Vec<Option<PathBuf>> = vec![None; batch];
         let mut jobs = Vec::new();
         for (index, call) in calls[..batch].iter().enumerate() {
             let checked = self
@@ -695,10 +697,8 @@ impl Session {
                     let root = worktree.as_ref().map(Worktree::root);
                     let session = self.child(&task.agent, link.clone(), root);
                     let process = task.process.then(|| self.process(false));
-                    // Judged against this session's root, wherever the
-                    // child works.
-                    owns[index] = Own::of(&task.agent, &self.trust, &self.root)
-                        .map(|own| own.working_in(root));
+                    owns[index] = Own::of(&task.agent, &self.trust, &self.root);
+                    worktrees[index] = root.map(Path::to_path_buf);
                     jobs.push((index, session, task, link, worktree, process, watch));
                     slots.push(Slot::Running);
                 }
@@ -772,10 +772,14 @@ impl Session {
                             inner: &mut *ui,
                             label: &labels[index],
                         };
-                        let own = owns[index].as_ref();
-                        let verdict =
-                            self.runner()
-                                .approve_for(own, &tool, &arguments, &mut asking);
+                        let (own, worktree) = (owns[index].as_ref(), worktrees[index].as_deref());
+                        let verdict = self.runner().approve_for(
+                            own,
+                            worktree,
+                            &tool,
+                            &arguments,
+                            &mut asking,
+                        );
                         let _ = reply.send(verdict);
                     }
                     Ok(Event::Done { index, outcome }) => {
@@ -868,7 +872,7 @@ impl Session {
             },
             own,
             mode: self.mode,
-            root: root.unwrap_or(&self.root).to_path_buf(),
+            place: Place::new(&self.root, root),
             tools: self.tools.filtered(|tool| task.agent.allows(tool)),
             reviewer: std::sync::Mutex::new(approvals::Detached {
                 cfg: self.cfg.clone(),
@@ -1578,7 +1582,7 @@ mod tests {
                 permissions: Default::default(),
                 own: None,
                 mode: parent.mode,
-                root: root.clone(),
+                place: Place::new(&root, None),
                 tools: builtin_registry(),
                 reviewer: std::sync::Mutex::new(approvals::Detached {
                     cfg: parent.cfg.clone(),

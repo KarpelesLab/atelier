@@ -45,16 +45,226 @@
 //! The agent's deny rules are also judged on their own, ahead of the rest
 //! ([`Own::refusal`]), so that the refusal names the agent's file rather
 //! than the project's.
+//!
+//! # In a worktree
+//!
+//! A child with a worktree of its own works in a checkout of the project
+//! that is somewhere else, and the rules were written for the project:
+//! `write(.github/**)` is a path in it, `read(/home/me/proj/secrets/**)`
+//! names it outright. Such a child's call is therefore read **twice**
+//! ([`Place`]): as it was made, against the worktree, and as the same call
+//! reads in the project — every path under the worktree being the same
+//! path under the project ([`transposed`]). A rule holds where it matches
+//! either reading, and the order holds across both: a `deny` under either
+//! refuses, else an `ask` under either asks, else an `allow` under either
+//! runs the call. So a rule keeps the agent off a file where it works and
+//! off the parent's copy alike, however the agent spells the path, and
+//! whether the rule's pattern is relative or names the project in full.
+//!
+//! The approval goes by **one** of the readings ([`Call::judged`]): the
+//! stricter, and of two that say the same the call as it was made — which
+//! is then what the hooks and the approval reviewer are shown, and always
+//! what the user is. Two things are in the project's terms regardless: a
+//! refusal by a deny rule, which names the file the rule is written in,
+//! and the rule an "always" saves, which would otherwise name a file in a
+//! directory that is gone when the agent is.
+//!
+//! The tool's own default — `read` asks outside the root, `bash` when it
+//! is not confined — is that of the directory the child works in.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::agent::{ToolRunner, Ui};
+use crate::agent::{Approval, ToolRunner, Ui};
 use crate::agents::{Agent, Source};
 use crate::permissions::{self, Decision, Policy};
 use crate::settings::Permissions;
+use crate::tools;
 use crate::trust::Trust;
+
+/// Where a child's calls are judged: the project its parent works in, and
+/// the worktree the child works in, when it was given one.
+pub(super) struct Place {
+    project: PathBuf,
+    worktree: Option<PathBuf>,
+}
+
+impl Place {
+    /// The place of a child of the session rooted at `project`, which works
+    /// in `worktree` or else there too.
+    pub(super) fn new(project: &Path, worktree: Option<&Path>) -> Self {
+        Self {
+            project: project.to_path_buf(),
+            worktree: worktree.map(Path::to_path_buf),
+        }
+    }
+
+    /// The directory the child works in: what its tools are confined to.
+    pub(super) fn root(&self) -> &Path {
+        self.worktree.as_deref().unwrap_or(&self.project)
+    }
+
+    /// The child's call of `tool`, as the rules are to read it.
+    pub(super) fn call<'a>(&'a self, tool: &'a str, arguments: &'a str) -> Call<'a> {
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let project = self.worktree.as_deref().map(|worktree| {
+            let there = transposed(&args, worktree, &self.project);
+            Reading {
+                // Word for word what the model sent, where nothing moved.
+                arguments: match there == args {
+                    true => Cow::Borrowed(arguments),
+                    false => Cow::Owned(there.to_string()),
+                },
+                args: there,
+                root: &self.project,
+            }
+        });
+        Call {
+            tool,
+            made: Reading {
+                arguments: Cow::Borrowed(arguments),
+                args,
+                root: self.root(),
+            },
+            project,
+        }
+    }
+}
+
+/// One way to read a call: its arguments, and the directory its paths and
+/// the rules' patterns are resolved against.
+pub(super) struct Reading<'a> {
+    /// The arguments as JSON text.
+    pub(super) arguments: Cow<'a, str>,
+    pub(super) args: Value,
+    pub(super) root: &'a Path,
+}
+
+/// A child's call as the rules read it (see the module docs).
+pub(super) struct Call<'a> {
+    tool: &'a str,
+    /// As the child made it, in the directory it works in.
+    pub(super) made: Reading<'a>,
+    /// As the same call reads in the project, for a child in a worktree.
+    project: Option<Reading<'a>>,
+}
+
+impl<'a> Call<'a> {
+    /// Every reading of the call.
+    fn readings(&self) -> impl Iterator<Item = &Reading<'a>> {
+        std::iter::once(&self.made).chain(&self.project)
+    }
+
+    /// The reading the approval under `policy` goes by: the one the rules
+    /// are stricter about, and the call as it was made when they say the
+    /// same of both — but for a deny, where the project's reading names
+    /// the file the rule is written in. With it, the reading an "always"
+    /// is to be saved under when that is not the one returned.
+    pub(super) fn judged(&self, policy: &Policy) -> (&Reading<'a>, Option<&Reading<'a>>) {
+        let Some(project) = &self.project else {
+            return (&self.made, None);
+        };
+        let rank = |decision| match decision {
+            Decision::Deny => 3,
+            Decision::Ask => 2,
+            Decision::Allow => 1,
+            Decision::Default => 0,
+        };
+        let decide = |reading: &Reading| {
+            let verdict = policy.decide(self.tool, &reading.args, reading.root);
+            rank(verdict.decision)
+        };
+        let (made, there) = (decide(&self.made), decide(project));
+        if there == rank(Decision::Deny) || there > made {
+            return (project, None);
+        }
+        // No rule is about the call, so the tool's default or the mode may
+        // put it to the user, whose "always" saves a rule: the project's,
+        // where the two readings would save different ones.
+        let propose = |reading: &Reading| policy.propose(self.tool, &reading.args, reading.root);
+        let saves = made == rank(Decision::Default) && propose(&self.made) != propose(project);
+        (&self.made, saves.then_some(project))
+    }
+}
+
+/// The argument names a tool's one path goes by (see [`tools::path_arg`]).
+const PATH_KEYS: &[&str] = &["path", "file_path", "notebook_path"];
+
+/// The arguments `args` of a call made in `worktree` as the same call reads
+/// in `project`, which the worktree is a checkout of: a path under the
+/// worktree is the same path under the project. A path argument given
+/// relative to the root says that already, in either place; one that leaves
+/// the worktree is spelled out, so that it leads to the same file from
+/// both. Elsewhere — a patch, a command — the worktree's own path is what
+/// can be recognized, and is replaced.
+fn transposed(args: &Value, worktree: &Path, project: &Path) -> Value {
+    let (from, to) = (worktree.to_string_lossy(), project.to_string_lossy());
+    let mut there = args.clone();
+    match &mut there {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                match value {
+                    Value::String(path) if PATH_KEYS.contains(&key.as_str()) => {
+                        *path = moved_path(path, worktree, project);
+                    }
+                    other => respell(other, &from, &to),
+                }
+            }
+        }
+        other => respell(other, &from, &to),
+    }
+    there
+}
+
+/// One path argument of a call made in `worktree`, for the project's
+/// reading of it.
+fn moved_path(path: &str, worktree: &Path, project: &Path) -> String {
+    let at = tools::normalize(&worktree.join(path));
+    match at.strip_prefix(worktree) {
+        Ok(_) if Path::new(path).is_relative() => path.to_string(),
+        Ok(inside) if inside.as_os_str().is_empty() => project.display().to_string(),
+        Ok(inside) => project.join(inside).display().to_string(),
+        Err(_) => at.display().to_string(),
+    }
+}
+
+/// Every string in `value` with the directory `from` made `to`.
+fn respell(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(text) => {
+            if let Some(moved) = moved_text(text, from, to) {
+                *text = moved;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| respell(item, from, to)),
+        Value::Object(map) => map.values_mut().for_each(|item| respell(item, from, to)),
+        _ => {}
+    }
+}
+
+/// `text` with every mention of the directory `from` — itself, or at the
+/// start of a path into it — made one of `to`; `None` when it has none. A
+/// longer path that only contains `from`, or a directory whose name merely
+/// starts like its, is another directory and stays.
+fn moved_text(text: &str, from: &str, to: &str) -> Option<String> {
+    let names = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::new();
+    let (mut copied, mut search) = (0, 0);
+    while let Some(found) = text[search..].find(from) {
+        let (at, end) = (search + found, search + found + from.len());
+        let opens = !text[..at].ends_with(|c: char| names(c) || c == '/');
+        let whole = !text[end..].starts_with(names);
+        if opens && whole {
+            out.push_str(&text[copied..at]);
+            out.push_str(to);
+            copied = end;
+        }
+        search = end;
+    }
+    (copied > 0).then(|| out + &text[copied..])
+}
 
 /// The rules of an agent's own, for one run of it.
 pub(super) struct Own {
@@ -66,9 +276,6 @@ pub(super) struct Own {
     rules: Permissions,
     /// The deny rules alone, ready to judge a call.
     deny: Policy,
-    /// The directory the agent works in, when that is not the one its
-    /// calls are judged against (see [`Own::working_in`]).
-    worktree: Option<PathBuf>,
     /// Why some of the file's allow rules are not in force, if so.
     withheld: Option<String>,
 }
@@ -126,29 +333,17 @@ impl Own {
                 reviewer: None,
             },
             deny: Policy::new(&deny, &Permissions::default(), home),
-            worktree: None,
             withheld,
         })
     }
 
-    /// These rules for an agent that works in `worktree`, a root of its
-    /// own, while its parent judges its calls against the parent's. A path
-    /// pattern of a deny rule (`write(.github/**)`) then names the file in
-    /// either directory: the agent is to keep off it where it works, and
-    /// is not let at the parent's copy instead.
-    pub(super) fn working_in(mut self, worktree: Option<&Path>) -> Self {
-        self.worktree = worktree.map(Path::to_path_buf);
-        self
-    }
-
     /// The tool result for a call one of the agent's own deny rules
-    /// refuses; `None` for a call none of them is about. `root` is the
-    /// directory the session's rules are read against for this agent.
-    pub(super) fn refusal(&self, tool: &str, arguments: &str, root: &Path) -> Option<String> {
-        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-        let roots = [Some(root), self.worktree.as_deref()];
-        let verdict = (roots.into_iter().flatten())
-            .map(|root| self.deny.decide(tool, &args, root))
+    /// refuses, under any reading of it; `None` for a call none of them is
+    /// about.
+    pub(super) fn refusal(&self, call: &Call) -> Option<String> {
+        let verdict = call
+            .readings()
+            .map(|reading| self.deny.decide(call.tool, &reading.args, reading.root))
             .find(|verdict| verdict.decision == Decision::Deny)?;
         let rule = verdict.by.map(|by| by.rule).unwrap_or_default();
         Some(format!(
@@ -179,20 +374,26 @@ impl ToolRunner<'_> {
     /// [`approve`](Self::approve) for a call of a child on a thread or in a
     /// process of its own, which this session — its parent — decides: by
     /// its own rules, with the child's `own` added (see the module docs),
-    /// asking its user where they say so.
+    /// asking its user where they say so. `worktree` is where the child
+    /// works, when that is not this session's directory.
     pub(super) fn approve_for(
         &mut self,
         own: Option<&Own>,
+        worktree: Option<&Path>,
         name: &str,
         arguments: &str,
         ui: &mut dyn Ui,
     ) -> Result<(), String> {
-        let Some(own) = own else {
+        if own.is_none() && worktree.is_none() {
             return self.approve(name, arguments, ui);
-        };
+        }
         let session = self.trust.permissions(&self.settings.permissions);
-        let policy = Policy::load(&own.over(&session));
-        self.approve_under(&policy, own, name, arguments, ui)
+        let policy = Policy::load(&match own {
+            Some(own) => own.over(&session),
+            None => session,
+        });
+        let place = Place::new(self.root, worktree);
+        self.approve_under(&policy, own, &place, name, arguments, ui)
     }
 
     /// [`approve_for`](Self::approve_for) under a given policy: the
@@ -200,33 +401,160 @@ impl ToolRunner<'_> {
     fn approve_under(
         &mut self,
         policy: &Policy,
-        own: &Own,
+        own: Option<&Own>,
+        place: &Place,
         name: &str,
         arguments: &str,
         ui: &mut dyn Ui,
     ) -> Result<(), String> {
-        if let Some(refusal) = own.refusal(name, arguments, self.root) {
+        let call = place.call(name, arguments);
+        if let Some(refusal) = own.and_then(|own| own.refusal(&call)) {
             return Err(refusal);
         }
-        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        // What the tool itself has to say is about the call as it runs.
         let tool = self.tools.get(name);
+        let (made, root) = (&call.made.args, place.root());
+        let needs_approval = tool.is_some_and(|t| t.requires_approval_in(made, root));
+        let mutates = tool.is_some_and(|t| t.mutates(made));
+        let (reading, saves) = call.judged(policy);
         let req = permissions::Request {
             tool: name,
-            arguments,
-            needs_approval: tool.is_some_and(|t| t.requires_approval_in(&args, self.root)),
-            mutates: tool.is_some_and(|t| t.mutates(&args)),
+            arguments: &reading.arguments,
+            needs_approval,
+            mutates,
             hook_allowed: false,
             hooks: Some(self.hooks),
         };
         // "Always" still saves to the session's own rules, never the
         // agent's: `settings` is the project's file, the policy is not.
-        let (settings, root, mode, trust) = (&mut *self.settings, self.root, self.mode, self.trust);
-        match &mut self.reach {
+        let (settings, mode, trust) = (&mut *self.settings, self.mode, self.trust);
+        let mut prompt = Prompt {
+            inner: &mut *ui,
+            // The user is shown what will run, whatever reading asks.
+            shown: (reading.arguments != arguments).then_some(arguments),
+            always: match saves {
+                Some(_) => Always::Held(false),
+                None => Always::Passed,
+            },
+        };
+        let root = reading.root;
+        let approved = match &mut self.reach {
             Some(reach) => reach.host(|host| {
-                permissions::approve_with(policy, settings, root, mode, req, trust, Some(host), ui)
+                let host = Some(host);
+                permissions::approve_with(
+                    policy,
+                    settings,
+                    root,
+                    mode,
+                    req,
+                    trust,
+                    host,
+                    &mut prompt,
+                )
             }),
-            None => permissions::approve_with(policy, settings, root, mode, req, trust, None, ui),
+            None => permissions::approve_with(
+                policy,
+                settings,
+                root,
+                mode,
+                req,
+                trust,
+                None,
+                &mut prompt,
+            ),
+        };
+        // The user said "always" to a call whose rule belongs to the
+        // project's reading: the same approval over again under that one,
+        // with the answer given — which saves the rule, and says so.
+        if let (Ok(()), Always::Held(true), Some(project)) = (&approved, &prompt.always, saves) {
+            let req = permissions::Request {
+                tool: name,
+                arguments: &project.arguments,
+                needs_approval: true,
+                mutates,
+                hook_allowed: false,
+                hooks: None,
+            };
+            let mut said = Prompt {
+                inner: &mut *ui,
+                shown: None,
+                always: Always::Said,
+            };
+            let root = project.root;
+            let _ = permissions::approve_with(
+                policy, settings, root, mode, req, trust, None, &mut said,
+            );
         }
+        approved
+    }
+}
+
+/// What becomes of the user's "always" at a [`Prompt`].
+enum Always {
+    /// It is the answer.
+    Passed,
+    /// The call runs once, and whether "always" was said is kept: the rule
+    /// is saved under another reading of the call.
+    Held(bool),
+    /// Nobody is asked: "always" is the answer, given before.
+    Said,
+}
+
+/// The [`Ui`] the approval of a worktree child's call goes through, between
+/// the rules and whoever answers.
+struct Prompt<'a> {
+    inner: &'a mut dyn Ui,
+    /// The arguments to ask about in place of those the rules were put to:
+    /// the call as the child made it.
+    shown: Option<&'a str>,
+    always: Always,
+}
+
+impl Ui for Prompt<'_> {
+    fn reasoning(&mut self, text: &str) {
+        self.inner.reasoning(text);
+    }
+    fn content(&mut self, text: &str) {
+        self.inner.content(text);
+    }
+    fn tool_start(&mut self, name: &str, arguments: &str) {
+        self.inner.tool_start(name, arguments);
+    }
+    fn tool_end(&mut self, name: &str, result: &str, ok: bool) {
+        self.inner.tool_end(name, result, ok);
+    }
+    fn info(&mut self, text: &str) {
+        self.inner.info(text);
+    }
+    fn activity(&mut self, text: &str) {
+        self.inner.activity(text);
+    }
+    fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
+        if let Always::Said = self.always {
+            return Approval::Always;
+        }
+        let answer = self
+            .inner
+            .ask_approval(tool, self.shown.unwrap_or(arguments));
+        match (&mut self.always, answer) {
+            (Always::Held(said), Approval::Always) => {
+                *said = true;
+                Approval::Once
+            }
+            (_, answer) => answer,
+        }
+    }
+    fn unattended(&mut self) -> bool {
+        self.inner.unattended()
+    }
+    fn approval_reviewed(&mut self, review: &permissions::reviewer::Record) {
+        self.inner.approval_reviewed(review);
+    }
+    fn notice(&mut self, text: &str) {
+        self.inner.notice(text);
+    }
+    fn interrupted(&mut self) -> bool {
+        self.inner.interrupted()
     }
 }
 
@@ -235,7 +563,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::agent::{Approval, Session};
+    use crate::agent::Session;
     use crate::agents;
     use crate::config::Config;
     use crate::permissions::Mode;
@@ -295,6 +623,10 @@ mod tests {
     struct Prompted {
         asked: Vec<String>,
         lines: Vec<String>,
+        /// Answers "always" instead of "once".
+        always: bool,
+        /// The session's allow rules after the last call.
+        saved: Vec<String>,
     }
 
     impl Ui for Prompted {
@@ -307,7 +639,10 @@ mod tests {
         }
         fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
             self.asked.push(format!("{tool} {arguments}"));
-            Approval::Once
+            match self.always {
+                true => Approval::Always,
+                false => Approval::Once,
+            }
         }
         fn notice(&mut self, _: &str) {}
     }
@@ -333,27 +668,60 @@ mod tests {
         tool: &str,
         arguments: &str,
     ) -> Came {
+        let own = Own::of(agent, trust, root).expect("the agent has rules");
+        let place = Place::new(root, None);
+        let mut ui = Prompted::default();
+        decide_at(
+            &place,
+            trust,
+            session,
+            mode,
+            Some(&own),
+            tool,
+            arguments,
+            &mut ui,
+        )
+    }
+
+    /// [`decide`] for a child at `place`, with rules of its `own` or none,
+    /// whose user is `ui`.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_at(
+        place: &Place,
+        trust: &Trust,
+        session: &Permissions,
+        mode: Mode,
+        own: Option<&Own>,
+        tool: &str,
+        arguments: &str,
+        ui: &mut Prompted,
+    ) -> Came {
         let settings = Settings {
             permissions: session.clone(),
             ..Settings::default()
         };
         let mut parent = Session::new(
             Config::from_env(false),
-            root.to_path_buf(),
+            place.project.clone(),
             builtin_registry(),
             Vec::new(),
             settings,
             trust.clone(),
         );
         parent.mode = mode;
-        let own = Own::of(agent, trust, root).expect("the agent has rules");
         let in_force = trust.permissions(session);
-        let policy = Policy::new(&own.over(&in_force), &Permissions::default(), None);
-        let mut ui = Prompted::default();
+        let rules = match own {
+            Some(own) => own.over(&in_force),
+            None => in_force,
+        };
+        let policy = Policy::new(&rules, &Permissions::default(), None);
+        let before = ui.asked.len();
         let verdict = parent
             .runner()
-            .approve_under(&policy, &own, tool, arguments, &mut ui);
-        match (verdict, ui.asked.is_empty()) {
+            .approve_under(&policy, own, place, tool, arguments, ui);
+        // What an "always" saved is the session's from then on.
+        ui.saved = parent.settings.permissions.allow.clone();
+        match (verdict, ui.asked.len() == before) {
             (Ok(()), true) => Came::Ran,
             (Ok(()), false) => Came::Asked,
             (Err(refusal), _) => Came::Refused(refusal),
@@ -547,23 +915,23 @@ mod tests {
             assert_eq!(came(mode, "write", WRITE), Came::Ran, "{mode}");
         }
 
-        // In a worktree of its own, judged by a parent whose root is the
-        // project: the rule's path is the file in either place, however
-        // the agent spells it.
+        // In a worktree of its own: the rule's path is the file in either
+        // place, however the agent spells it.
         let worktree = root.parent().unwrap().join("worktrees/agent-1");
         let own = Own::of(&fixer, &trust, &root).unwrap();
         let there = format!(r#"{{"path": "{}/.github/ci.yml"}}"#, worktree.display());
         let here = format!(r#"{{"path": "{}/.github/ci.yml"}}"#, root.display());
-        assert!(own.refusal("write", &there, &root).is_none());
-        let own = own.working_in(Some(&worktree));
+        let alone = Place::new(&root, None);
+        assert!(own.refusal(&alone.call("write", &there)).is_none());
+        let place = Place::new(&root, Some(&worktree));
         for arguments in [&there, &here, &r#"{"path": ".github/ci.yml"}"#.to_string()] {
             assert!(
-                own.refusal("write", arguments, &root).is_some(),
+                own.refusal(&place.call("write", arguments)).is_some(),
                 "{arguments}"
             );
         }
         let elsewhere = format!(r#"{{"path": "{}/src/a.rs"}}"#, worktree.display());
-        assert!(own.refusal("write", &elsewhere, &root).is_none());
+        assert!(own.refusal(&place.call("write", &elsewhere)).is_none());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -670,6 +1038,251 @@ mod tests {
         // Accepted, it does what it says.
         trust.accept(&settings).unwrap();
         assert_eq!(came("bash", CARGO_TEST), Came::Ran);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A call made in a worktree as it reads in the project: paths under
+    /// the worktree move, wherever they are written, and nothing else does.
+    #[test]
+    fn a_worktrees_paths_are_the_projects_in_the_other_reading() {
+        let (w, p) = (
+            Path::new("/state/worktrees/agent-1"),
+            Path::new("/home/me/proj"),
+        );
+        let moved = |args: Value| transposed(&args, w, p);
+        let path = |path: &str| serde_json::json!({ "path": path });
+        // Relative to the root, a path says the same in both places.
+        assert_eq!(moved(path("src/a.rs")), path("src/a.rs"));
+        assert_eq!(moved(path("./src/../a.rs")), path("./src/../a.rs"));
+        // Spelled out, it is the same file of the project.
+        assert_eq!(
+            moved(path("/state/worktrees/agent-1/src/a.rs")),
+            path("/home/me/proj/src/a.rs")
+        );
+        assert_eq!(
+            moved(path("/state/worktrees/agent-1")),
+            path("/home/me/proj")
+        );
+        // One that leaves the worktree leads where it leads.
+        assert_eq!(
+            moved(path("../agent-2/a.rs")),
+            path("/state/worktrees/agent-2/a.rs")
+        );
+        assert_eq!(moved(path("/etc/hosts")), path("/etc/hosts"));
+        assert_eq!(
+            moved(path("/home/me/proj/a.rs")),
+            path("/home/me/proj/a.rs")
+        );
+        // The other names a path argument goes by.
+        assert_eq!(
+            moved(serde_json::json!({ "file_path": "/state/worktrees/agent-1/a" })),
+            serde_json::json!({ "file_path": "/home/me/proj/a" })
+        );
+
+        // In other text the worktree's own path is what is recognized: as
+        // a directory, not as part of another's name or of a longer path.
+        let text = |from: &str| moved_text(from, "/state/worktrees/agent-1", "/home/me/proj");
+        assert_eq!(
+            text("cat /state/worktrees/agent-1/a '/state/worktrees/agent-1'").as_deref(),
+            Some("cat /home/me/proj/a '/home/me/proj'")
+        );
+        assert_eq!(text("ls /state/worktrees/agent-10/a"), None);
+        assert_eq!(text("ls /state/worktrees/agent-1.bak"), None);
+        assert_eq!(text("ls /mnt/state/worktrees/agent-1/a"), None);
+        assert_eq!(text("cargo test"), None);
+        let patch = "--- a//state/worktrees/agent-1/x\n+++ /state/worktrees/agent-1/x\n";
+        assert_eq!(
+            moved(
+                serde_json::json!({ "patch": patch, "n": 1, "list": ["/state/worktrees/agent-1/y"] })
+            ),
+            serde_json::json!({
+                "patch": "--- a//state/worktrees/agent-1/x\n+++ /home/me/proj/x\n",
+                "n": 1,
+                "list": ["/home/me/proj/y"],
+            })
+        );
+        // Arguments that are no object have nothing to move.
+        assert_eq!(moved(Value::Null), Value::Null);
+    }
+
+    /// A foreground child in a worktree, whose parent judges its calls:
+    /// the session's path rules and the agent's own hold for the file
+    /// where it works and for the project's copy — deny, ask and allow,
+    /// across both readings — and the user is asked about the call as it
+    /// was made.
+    #[test]
+    fn in_a_worktree_the_rules_hold_for_the_file_there_and_for_the_projects() {
+        let (root, global) = dirs("place");
+        let worktree = root.parent().unwrap().join("state/worktrees/agent-1");
+        let (p, w) = (root.display(), worktree.display());
+        let trust = crate::trust::testing::open(&root);
+        let place = Place::new(&root, Some(&worktree));
+        let came = |session: &Permissions, mode, own: Option<&Own>, tool: &str, path: &str| {
+            let arguments = serde_json::json!({ "path": path, "content": "x" }).to_string();
+            let mut ui = Prompted::default();
+            let came = decide_at(
+                &place, &trust, session, mode, own, tool, &arguments, &mut ui,
+            );
+            (came, ui, arguments)
+        };
+        let spelled = |path: &str| {
+            [
+                path.to_string(),
+                format!("{w}/{path}"),
+                format!("{p}/{path}"),
+            ]
+        };
+        let auto = Mode::AutoEdit;
+
+        // The session's rules, for an agent with none of its own: written
+        // relative to the project, or naming it in full.
+        for rule in [
+            "write(.github/**)".to_string(),
+            format!("write({p}/.github/**)"),
+        ] {
+            let denying = permissions(&["write"], &[], &[&rule]);
+            let asking = permissions(&["write"], &[&rule], &[]);
+            for path in spelled(".github/ci.yml") {
+                let (refused, ..) = came(&denying, auto, None, "write", &path);
+                let Came::Refused(why) = refused else {
+                    panic!("{rule} did not refuse {path}");
+                };
+                // In the project's name, whose file the rule is in.
+                assert!(
+                    why.starts_with(&format!(
+                        "error: refused by the permission rule `{rule}` (project, {p}/"
+                    )),
+                    "{why}"
+                );
+                // An ask rule asks past the session's allow — about the
+                // call the agent made, not the reading that matched.
+                let (asked, ui, arguments) = came(&asking, auto, None, "write", &path);
+                assert_eq!(asked, Came::Asked, "{rule} on {path}");
+                assert_eq!(ui.asked, [format!("write {arguments}")]);
+                assert_eq!(
+                    ui.lines,
+                    [format!("the rule `{rule}` asks before this runs")]
+                );
+            }
+            for path in &spelled("src/a.rs")[..2] {
+                let (ran, ..) = came(&denying, auto, None, "write", path);
+                assert_eq!(ran, Came::Ran, "{rule} on {path}");
+            }
+        }
+
+        // The agent's own ask rule, the same; its deny is `Own::refusal`.
+        define(
+            &global,
+            "careful",
+            "ask: read(.env*)\ndeny: read(secrets/**)",
+        );
+        let careful = agent(&root, &global, "careful");
+        let own = Own::of(&careful, &trust, &root).unwrap();
+        let none = permissions(&[], &[], &[]);
+        for path in spelled(".env.local") {
+            let (asked, ..) = came(&none, auto, Some(&own), "read", &path);
+            assert_eq!(asked, Came::Asked, "{path}");
+        }
+        for path in spelled("secrets/key") {
+            let (refused, ..) = came(&none, auto, Some(&own), "read", &path);
+            let Came::Refused(why) = refused else {
+                panic!("the agent's deny rule did not refuse {path}");
+            };
+            assert!(
+                why.contains("`read(secrets/**)` of the agent careful"),
+                "{why}"
+            );
+        }
+
+        // The tool's default is that of the directory the agent works in:
+        // its worktree's files are read unasked, the project's copy asks.
+        let [relative, there, here] = spelled("docs/a.md");
+        for path in [&relative, &there] {
+            assert_eq!(came(&none, auto, None, "read", path).0, Came::Ran, "{path}");
+        }
+        assert_eq!(came(&none, auto, None, "read", &here).0, Came::Asked);
+        // An allow rule holds either way round: the project's rule for the
+        // worktree's file, and a relative one for the project's own.
+        let edits = Mode::AskEdits;
+        assert_eq!(came(&none, edits, None, "write", &there).0, Came::Asked);
+        for rule in ["write(docs/**)".to_string(), format!("write({p}/docs/**)")] {
+            let allowing = permissions(&[&rule], &[], &[]);
+            for path in [&relative, &there] {
+                let (ran, ..) = came(&allowing, edits, None, "write", path);
+                assert_eq!(ran, Came::Ran, "{rule} on {path}");
+            }
+        }
+        let reading = permissions(&["read(docs/**)"], &[], &[]);
+        assert_eq!(came(&reading, auto, None, "read", &here).0, Came::Ran);
+        // Deny wins over allow across the two readings, and plan mode
+        // refuses what it refuses.
+        let split = permissions(&["write"], &[], &[&format!("write({p}/docs/**)")]);
+        assert!(matches!(
+            came(&split, auto, None, "write", &there).0,
+            Came::Refused(_)
+        ));
+        let (planned, ..) = came(&none, Mode::Plan, None, "write", &there);
+        let Came::Refused(why) = planned else {
+            panic!("plan mode let a write through");
+        };
+        assert!(why.starts_with("error: plan mode: write"), "{why}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// "Always" at the prompt for a call made in a worktree saves the rule
+    /// for the project's file, not for a file of a directory that goes
+    /// with the agent — and that rule then covers the worktree's copy. A
+    /// rule that names no place is saved as ever.
+    #[test]
+    fn always_in_a_worktree_saves_the_projects_rule() {
+        let (root, _) = dirs("always");
+        let worktree = root.parent().unwrap().join("state/worktrees/agent-1");
+        let trust = crate::trust::testing::open(&root);
+        let place = Place::new(&root, Some(&worktree));
+        let none = permissions(&[], &[], &[]);
+        let call = |session: &Permissions, tool: &str, arguments: &str| {
+            let mut ui = Prompted {
+                always: true,
+                ..Prompted::default()
+            };
+            let mode = Mode::AskEdits;
+            let came = decide_at(
+                &place, &trust, session, mode, None, tool, arguments, &mut ui,
+            );
+            (came, ui)
+        };
+        let there = format!(
+            r#"{{"path":"{}/src/a.rs","content":"x"}}"#,
+            worktree.display()
+        );
+        let (came, ui) = call(&none, "write", &there);
+        assert_eq!(came, Came::Asked);
+        // Asked once, about the call as it was made.
+        assert_eq!(ui.asked, [format!("write {there}")]);
+        let rule = format!("write({}/src/a.rs)", root.display());
+        assert_eq!(ui.saved, std::slice::from_ref(&rule), "{:?}", ui.lines);
+        assert!(
+            ui.lines
+                .iter()
+                .any(|l| l.starts_with(&format!("always allow: `{rule}`"))),
+            "{:?}",
+            ui.lines
+        );
+        // With that rule, the same call and its relative spelling run.
+        let saved = permissions(&[&rule], &[], &[]);
+        assert_eq!(call(&saved, "write", &there).0, Came::Ran);
+        let relative = r#"{"path":"src/a.rs","content":"x"}"#;
+        assert_eq!(call(&saved, "write", relative).0, Came::Ran);
+        // Spelled relative, the call saves the same rule.
+        let (came, ui) = call(&none, "write", relative);
+        assert_eq!(came, Came::Asked);
+        assert_eq!(ui.saved, [rule]);
+
+        // A command's rule is about the command, wherever it runs.
+        let (came, ui) = call(&none, "bash", CARGO_TEST);
+        assert_eq!(came, Came::Asked);
+        assert_eq!(ui.asked.len(), 1);
+        assert_eq!(ui.saved, ["bash(cargo test *)"]);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

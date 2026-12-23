@@ -8392,3 +8392,115 @@ fn a_damaged_saved_conversation_never_starts_a_context_free_turn() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("resuming the current conversation"));
     assert_eq!(mock.requests(), 1);
 }
+
+/// Worktree isolation — the rules hold where the agent works. An agent in
+/// a worktree of its own is somewhere else than the project the session's
+/// path rules were written for, and they hold all the same: for the file
+/// in its worktree and for the project's copy, whether the rule is
+/// relative or names the project in full, however the agent spells the
+/// path — and for every kind of subagent, on the parent's thread, in the
+/// background and in a process of its own. What no rule names runs.
+#[cfg(unix)]
+#[test]
+fn a_worktree_subagent_is_held_by_the_sessions_path_rules_wherever_it_runs() {
+    for kind in ["foreground", "background", "process"] {
+        let joined = Joined::new(&format!("worktree-rules-{kind}"));
+        let dir = joined.dir.clone();
+        git_out(&dir, &["init", "--quiet"]);
+        std::fs::write(dir.join("a.txt"), "committed\n").unwrap();
+        std::fs::write(dir.join("secret.txt"), "SECRET\n").unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("notes/plan.md"), "PLAN\n").unwrap();
+        git_out(&dir, &["add", "--all"]);
+        git_out(&dir, &["commit", "--quiet", "-m", "base"]);
+        std::fs::write(dir.join("busy.txt"), "busy\n").unwrap();
+        let project = dir.canonicalize().unwrap();
+        let worktree = state_dir(&dir).join("worktrees/agent-1");
+        let secret = format!("read({}/secret.txt)", project.display());
+        std::fs::write(
+            dir.join("atelier.toml"),
+            format!(
+                "[permissions]\ndeny = [\"write(.github/**)\", \"{secret}\", \"read(notes/**)\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let (there, here) = (worktree.clone(), project.clone());
+        let mock = Mock::by_body(Arc::new(move |body| {
+            let results = messages_of(&request(body), "tool").len();
+            if system_message(body).contains(GENERAL_MARKER) {
+                let call = |name: &str, args: serde_json::Value| json_tool_call("call", name, args);
+                let write = |path: String| serde_json::json!({"path": path, "content": "x\n"});
+                return match results {
+                    // The rule's own words, in the worktree.
+                    0 => call("write", write(".github/a.yml".to_string())),
+                    // The same file, spelled out.
+                    1 => call("write", write(format!("{}/.github/b.yml", there.display()))),
+                    // The worktree's copy of a file the rule names in the
+                    // project.
+                    2 => call("read", serde_json::json!({"path": "secret.txt"})),
+                    // The project's own file, under a relative rule.
+                    3 => call(
+                        "read",
+                        serde_json::json!({"path": format!("{}/notes/plan.md", here.display())}),
+                    ),
+                    4 => call("write", write("ok.txt".to_string())),
+                    _ => text_response("CHILD-REPORT"),
+                };
+            }
+            match results {
+                0 => json_tool_call(
+                    "call_task",
+                    "task",
+                    serde_json::json!({
+                        "agent": "general",
+                        "prompt": "CHILD-TASK",
+                        "isolation": "worktree",
+                        "background": kind == "background",
+                        "process": kind == "process",
+                    }),
+                ),
+                n if kind == "background" && !body.contains(AGENT_NOTICE) => busy_step(started, n),
+                _ => text_response("parent done"),
+            }
+        }));
+        let mut cmd = match kind {
+            "process" => joined.atelier(&mock.base_url()),
+            _ => atelier(&mock.base_url(), &dir),
+        };
+        cmd.args(["-p", "--output-format", "stream-json", "go"]);
+        let out = finish(cmd, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{kind}: {stderr}");
+
+        let child = requests_with_system(&mock, GENERAL_MARKER);
+        let results = messages_of(child.last().expect("the agent ran"), "tool");
+        assert_eq!(results.len(), 5, "{kind}: {results:?}");
+        let refused =
+            |rule: &str| format!("error: refused by the permission rule `{rule}` (project, ");
+        for (result, rule) in results.iter().zip([
+            "write(.github/**)",
+            "write(.github/**)",
+            &secret,
+            "read(notes/**)",
+        ]) {
+            assert!(
+                result.starts_with(&refused(rule)),
+                "{kind}: {rule}: {result}"
+            );
+        }
+        assert!(!worktree.join(".github").exists(), "{kind}");
+        assert!(
+            !results
+                .iter()
+                .any(|r| r.contains("SECRET") || r.contains("PLAN"))
+        );
+        // What no rule names was written, in the worktree.
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("ok.txt")).unwrap(),
+            "x\n",
+            "{kind}: {results:?}"
+        );
+    }
+}
