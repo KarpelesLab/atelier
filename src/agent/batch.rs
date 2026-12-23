@@ -67,6 +67,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -74,9 +75,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{Session, Ui};
+use crate::permissions::screen::Screen;
 use crate::provider::ToolCall;
 use crate::settings::Defaults;
-use crate::tools::{FileState, Tool, ToolCtx, ToolOutput};
+use crate::tools::{Escort, FileState, Tool, ToolCtx, ToolOutput};
 
 /// The tools whose calls may run at the same time, when the call changes
 /// nothing. A list of names rather than "whatever does not mutate": that
@@ -124,8 +126,10 @@ fn enabled(env: Option<&str>, defaults: &Defaults) -> bool {
 enum Plan {
     /// Refused by a hook, a rule or the user: its tool result. Already shown.
     Refused(String),
-    /// Approved, to run with the others, with these arguments.
-    Run(String),
+    /// Approved, to run with the others, with these arguments — and, a
+    /// search, without what the permission rules keep out of it (see
+    /// [`crate::permissions::screen`]).
+    Run(String, Option<Arc<Screen>>),
     /// Approved, but a hook rewrote it into a call that changes something:
     /// runs by itself after the others. Always the last of its batch.
     Alone(String),
@@ -137,9 +141,31 @@ enum Plan {
 /// succeeded, and what it read. `Err` when the tool panicked.
 type Outcome = std::thread::Result<(ToolOutput, bool, FileState)>;
 
+/// A call to run with the others: its place in the batch, its tool, its
+/// arguments and its screen.
+type Job<'a> = (usize, &'a dyn Tool, &'a str, Option<Arc<Screen>>);
+
+/// What a call that runs with the others has of the session (see
+/// [`Escort`]): what was worked out for it on the loop's thread before it
+/// started. It cannot be stopped, so it is never told to.
+struct Apart {
+    screen: Option<Arc<Screen>>,
+}
+
+impl Escort for Apart {
+    fn screen(&mut self) -> Option<Arc<Screen>> {
+        self.screen.clone()
+    }
+}
+
 /// Run one approved call, on a worker thread: [`super::ToolRunner`]'s
 /// `exec_json`, with a tracker of its own in place of the session's.
-fn run(tool: &dyn Tool, root: &Path, arguments: &str) -> (ToolOutput, bool, FileState) {
+fn run(
+    tool: &dyn Tool,
+    root: &Path,
+    arguments: &str,
+    screen: Option<Arc<Screen>>,
+) -> (ToolOutput, bool, FileState) {
     let mut reads = FileState::new();
     let args = if arguments.trim().is_empty() {
         Ok(Value::Null)
@@ -153,7 +179,7 @@ fn run(tool: &dyn Tool, root: &Path, arguments: &str) -> (ToolOutput, bool, File
                 fstate: &mut reads,
                 approved: true,
             };
-            tool.call_output(&mut ctx, args)
+            tool.call_escorted(&mut ctx, args, &mut Apart { screen })
                 .map_err(|e| format!("error: {e:#}"))
         }
         Err(e) => Err(format!("error: invalid arguments JSON: {e}")),
@@ -219,7 +245,9 @@ impl Session {
                 plans.push(Plan::Refused(msg));
             } else if self.runs_together(&call.name, &pre.arguments) {
                 ui.tool_start(&call.name, &pre.arguments);
-                plans.push(Plan::Run(pre.arguments));
+                let args = serde_json::from_str(&pre.arguments).unwrap_or(Value::Null);
+                let screen = self.runner().screen(&call.name, &args);
+                plans.push(Plan::Run(pre.arguments, screen));
             } else {
                 plans.push(Plan::Alone(pre.arguments));
                 break;
@@ -228,11 +256,14 @@ impl Session {
 
         // Step 2: the approved calls, at the same time.
         let (tools, root) = (&self.tools, self.root.as_path());
-        let jobs: Vec<(usize, &dyn Tool, &str)> = plans
+        let jobs: Vec<Job> = plans
             .iter()
             .enumerate()
             .filter_map(|(index, plan)| match plan {
-                Plan::Run(arguments) => Some((index, tools.get(&calls[index].name)?, &**arguments)),
+                Plan::Run(arguments, screen) => {
+                    let tool = tools.get(&calls[index].name)?;
+                    Some((index, tool, &**arguments, screen.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -244,9 +275,10 @@ impl Session {
                 let done = done.clone();
                 let (jobs, next, stop) = (&jobs, &next, &stop);
                 scope.spawn(move || {
-                    while let Some(&(index, tool, arguments)) =
+                    while let Some((index, tool, arguments, screen)) =
                         jobs.get(next.fetch_add(1, Ordering::Relaxed))
                     {
+                        let (index, screen) = (*index, screen.clone());
                         // Stopped: this call and the ones after it stay
                         // unstarted.
                         if stop.load(Ordering::Relaxed) {
@@ -254,7 +286,8 @@ impl Session {
                         }
                         // A tool that panics costs its own result, not the
                         // calls queued behind it on this thread.
-                        let outcome = catch_unwind(AssertUnwindSafe(|| run(tool, root, arguments)));
+                        let outcome =
+                            catch_unwind(AssertUnwindSafe(|| run(*tool, root, arguments, screen)));
                         let _ = done.send((index, outcome));
                     }
                 });
@@ -298,7 +331,7 @@ impl Session {
                     let (out, ok) = self.runner().exec_json(name, &arguments, ui);
                     (arguments, out, ok)
                 }
-                (Plan::Run(arguments), Some(Ok((mut out, ok, reads)))) => {
+                (Plan::Run(arguments, _), Some(Ok((mut out, ok, reads)))) => {
                     self.fstate.merge(reads);
                     // None, from tools that only read; said all the same.
                     for change in self.fstate.take_changes() {
@@ -319,13 +352,13 @@ impl Session {
                 }
                 // Announced, so it gets its end; no hooks for a call that
                 // did not happen.
-                (Plan::Run(_), Some(Err(_))) => {
+                (Plan::Run(..), Some(Err(_))) => {
                     let msg = format!("error: the {name} tool crashed");
                     ui.tool_end(name, &msg, false);
                     results.push_back(msg);
                     continue;
                 }
-                (Plan::Run(_), None) => {
+                (Plan::Run(..), None) => {
                     ui.tool_end(name, NOT_RUN, false);
                     results.push_back(NOT_RUN.to_string());
                     continue;
@@ -557,6 +590,55 @@ mod tests {
         let mut ui = Rec::default();
         assert!(run_batch(&mut session, &calls, &mut ui).is_empty());
         assert!(ui.events.is_empty(), "{:?}", ui.events);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Searches that run together are each kept from what the rules name,
+    /// as one that runs alone is.
+    #[test]
+    fn searches_of_a_batch_leave_out_what_the_rules_name() {
+        let (mut session, root) = session("screened", builtin_registry());
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+        std::fs::write(root.join("certs/key.pem"), "needle\n").unwrap();
+        std::fs::write(root.join(".env"), "needle\n").unwrap();
+        session.settings.permissions.deny = ["grep(*.pem)", "read(.env*)", "glob(certs)"]
+            .map(String::from)
+            .to_vec();
+        let calls = [
+            call(0, "grep", json!({"pattern": "needle"})),
+            call(1, "glob", json!({"pattern": "**/*"})),
+            // Pointed at what a rule names: refused, and the others run.
+            call(2, "grep", json!({"pattern": "needle", "path": ".env"})),
+            call(3, "read", json!({"path": "a.txt"})),
+        ];
+        let mut ui = Rec::default();
+        let results = run_batch(&mut session, &calls, &mut ui);
+        assert_eq!(results.len(), 4, "{results:?}");
+        let lines: Vec<&str> = results[0].lines().collect();
+        assert_eq!(lines[0], "a.txt:1:needle", "{}", results[0]);
+        assert!(
+            lines[1].starts_with("[1 path left out by the permission rule `grep(*.pem)`"),
+            "{}",
+            results[0]
+        );
+        assert!(
+            lines[2].starts_with("[1 path left out by the permission rule `read(.env*)`"),
+            "{}",
+            results[0]
+        );
+        assert!(
+            results[1]
+                .starts_with(".env\na.txt\n[1 path left out by the permission rule `glob(certs)`"),
+            "{}",
+            results[1]
+        );
+        assert!(
+            results[2].starts_with("error: refused by the permission rule `read(.env*)`"),
+            "{}",
+            results[2]
+        );
+        assert!(results[3].contains("needle"), "{}", results[3]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -262,24 +262,33 @@ and symlinks are not followed: a rule on `real/**` does not see a `link`
 that points there, for these tools as for `read`.
 
 `grep`, `glob` and `tree` also read what is below a directory, and `ls` its
-entries, so a call stands for all of those paths — as an `apply_patch` call
-stands for every file it touches:
+entries, so a rule can name the path a call starts from or paths the call
+would come to:
 
-- **deny / ask** fire when the pattern matches the starting path *or could
-  match something the call would come to*. With
-  `deny = ["grep(secrets/**)"]`, `grep` is refused in `secrets/` and from
-  every directory above it — the project root included, since a search from
-  there reads `secrets/` — and runs from `src/`. The refusal says when it
-  was the second, so that the model starts from a directory the rule does
-  not reach:
+- **deny** refuses a call that starts at a path the pattern matches. A
+  pattern that names paths *below* the start does not refuse the call: the
+  search runs **without them**. The files it names are not opened, listed or
+  matched and the directories not entered, and the result ends with a line
+  for each rule that kept something out, saying how many paths (a directory
+  that was not entered counts as one):
 
   ```text
-  error: refused by the permission rule `grep(secrets/**)` (project, /work/proj/atelier.toml): `grep` from `.` would reach paths the rule names. Start it from a directory the rule does not cover. The user has ruled those paths out: do not go after them another way.
+  src/tls.rs:41:    let key = load_key(path)?;
+  [3 paths left out by the permission rule `grep(*.pem)` (project, /work/proj/atelier.toml). The user has ruled them out: do not go after them another way.]
   ```
 
-  A pattern without `/` (`*.pem`) names a file in any directory, so every
-  search of a directory could come to one: under `deny = ["grep(*.pem)"]`
-  `grep` is left with single files that are not `.pem`.
+  With `deny = ["grep(secrets/keys)", "grep(*.pem)"]`, `grep` is refused
+  when pointed at `secrets/keys`, at anything under it, or at a `.pem` file;
+  a search of the project root, or of `secrets`, runs and shows nothing of
+  `secrets/keys` and no `.pem` file. (`secrets/keys/**` names what is *in*
+  the directory: a search started at `secrets/keys` itself then runs and
+  finds every entry left out. Name the directory to refuse it.)
+- **ask** fires when the pattern matches the starting path *or could match
+  something the call would come to*, and asks once for the whole call. The
+  prompt says which of the two it was (`` `tree` from `.` would reach paths
+  the rule names: approving the call lets it read them ``): a yes lets the
+  call read all it comes to, a no refuses it. Nothing is left out of a call
+  an ask rule let through.
 - **allow** needs the pattern to cover the starting path and everything
   below it. `grep(src/**)` — or `grep(src)`, a pattern naming a directory —
   allows a search of `src` and of `src/lib`, not one of the project root;
@@ -287,6 +296,57 @@ stands for every file it touches:
   (atelier's own four run without asking anyway; an allow rule decides for
   claude's `Grep`, `Glob` and `LS`, which
   [ask](#the-claude-backend).)
+
+**`grep` shows what files hold, so `read`'s rules hold for it too.** A
+`deny` or `ask` rule of `read` with a path pattern applies to `grep` as far
+as that path goes: under `deny = ["read(.env*)"]`, `grep` pointed at `.env`
+is refused as `read` would be, and a search from above runs without the
+`.env` files, saying so as above. Under `ask = ["read(*.key)"]`, `grep`
+pointed at `id.key` asks; a search from above leaves the `.key` files out
+rather than ask about each, and says how to get at one:
+
+```text
+[1 path left out: the permission rule `read(*.key)` (project, /work/proj/atelier.toml) asks before they are read, and a search asks nobody. Read one with `read` and the user is asked.]
+```
+
+`glob`, `ls` and `tree` show names, not contents: `read`'s rules do not
+reach them. A rule for all of `read` (no pattern) names no path and does not
+reach `grep` either; nor does an *allow* rule of `read` let `grep` run where
+it would ask. In `yolo` mode, where an ask rule is answered yes, the files
+`read` would ask about are searched. (Until this was so, `grep` was judged
+by `grep(…)` rules alone and printed matching lines of files `read` was
+denied.)
+
+Leaving paths out is what the session does for the searches **it runs
+itself**. A call somebody else runs is judged whole where nothing can be
+kept out of it: a deny rule that *could match something the call would come
+to* refuses it, as an ask rule asks. That is the case for
+
+- a [subagent](#subagents)'s searches, which its parent decides without
+  running them: under `deny = ["grep(*.pem)"]` a subagent is left with
+  searches of single files that are not `.pem`, and under
+  `deny = ["grep(secrets/**)"]` with those that start outside `secrets/`
+  and not above it. `read`'s rules are the exception: the subagent runs
+  atelier's `grep` with a copy of the session's rules, and leaves out what
+  their `read` rules name as the session would. (Not what the `read` rules
+  of its own [agent file](agents.md#rules-of-its-own) name below the start:
+  those hold for a `grep` pointed at such a path.)
+- the built-in tools of a CLI backend, which the CLI runs — claude's
+  `Grep`, `Glob` and `LS` on the [Claude backend](#the-claude-backend). For
+  its `Grep` that includes `read`'s rules: under `deny = ["read(.env*)"]`
+  it is refused in every directory, since nothing would keep it from the
+  `.env` files there. (atelier's own `grep`, which claude is given by
+  default, leaves them out.)
+
+The refusal says so, so that the model starts from a directory the rule
+does not reach:
+
+```text
+error: refused by the permission rule `grep(secrets/**)` (project, /work/proj/atelier.toml): `grep` from `.` would reach paths the rule names. Start it from a directory the rule does not cover. The user has ruled those paths out: do not go after them another way.
+```
+
+A rule for the whole tool (`deny = ["tree"]`) names no path: it refuses
+every call, whoever runs it.
 
 A call pointed at a file reads that file and nothing else. `ls` lists one
 directory: `ls(build/**)` catches listing `build` and anything under it, not
@@ -519,6 +579,17 @@ rule:     bash(git log *) (project, /work/proj/atelier.toml)
 mode:     plan — read-only: `bash` runs only what an allow rule with a pattern covers and is known to only read
   `git log --output=x` is allowed by `bash(git log *)`
   `git log --output=x` is not known to only read: `--output=x` makes `git log` write or run something
+```
+
+For a [directory tool](#directory-tools) it answers for a call the session
+runs itself, and names the rules that would leave paths out of it:
+
+```console
+$ atelier permissions check --tool grep --args '{"pattern": "key"}'
+decision: allow
+rule:     none — `grep` runs without asking by default
+  leaves out the paths `grep(*.pem)` (project, /work/proj/atelier.toml) names
+  leaves out the paths `read(.env*)` (project, /work/proj/atelier.toml) names
 ```
 
 `/permissions` in a session lists the rules in force, by source, and says

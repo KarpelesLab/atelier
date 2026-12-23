@@ -4,7 +4,10 @@ use anyhow::{Result, bail};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 
-use super::{Tool, ToolCtx, ToolSpec, spill};
+use std::sync::Arc;
+
+use super::{Escort, Tool, ToolCtx, ToolOutput, ToolSpec, walk_filter, with_left_out};
+use crate::permissions::screen::Screen;
 
 /// Cap on the number of entries printed, so a huge tree doesn't blow up the
 /// context window.
@@ -54,67 +57,83 @@ impl Tool for TreeTool {
     }
 
     fn call(&self, ctx: &mut ToolCtx, args: Value) -> Result<String> {
-        let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let depth = args
-            .get("depth")
-            .and_then(Value::as_u64)
-            .map(|d| d as usize)
-            .unwrap_or(DEFAULT_DEPTH);
-
-        let root = ctx.resolve(path)?;
-        if !root.exists() {
-            bail!("path {path:?} does not exist");
-        }
-        if !root.is_dir() {
-            bail!("path {path:?} is not a directory");
-        }
-
-        let mut lines = Vec::new();
-        lines.push(format!("{path}/"));
-
-        let mut count = 0usize;
-        let mut truncated = false;
-
-        let walker = WalkBuilder::new(&root)
-            .hidden(false)
-            .max_depth(Some(depth))
-            .sort_by_file_name(|a, b| a.cmp(b))
-            // Respect a .gitignore file even when the tree isn't rooted in an
-            // actual git repository (e.g. under a project subdirectory).
-            .require_git(false)
-            .filter_entry(spill::keep_in_walk(ctx.project_root))
-            .build();
-
-        for entry in walker {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            // Skip the root itself; it's already printed above.
-            if entry.depth() == 0 {
-                continue;
-            }
-            if count >= MAX_ENTRIES {
-                truncated = true;
-                break;
-            }
-            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            let name = entry.file_name().to_string_lossy();
-            let indent = "  ".repeat(entry.depth() - 1);
-            if is_dir {
-                lines.push(format!("{indent}{name}/"));
-            } else {
-                lines.push(format!("{indent}{name}"));
-            }
-            count += 1;
-        }
-
-        if truncated {
-            lines.push(format!("[truncated at {MAX_ENTRIES} entries]"));
-        }
-
-        Ok(lines.join("\n"))
+        tree(ctx, &args, None)
     }
+
+    fn call_escorted(
+        &self,
+        ctx: &mut ToolCtx,
+        args: Value,
+        escort: &mut dyn Escort,
+    ) -> Result<ToolOutput> {
+        let screen = escort.screen();
+        tree(ctx, &args, screen).map(ToolOutput::text)
+    }
+}
+
+/// The tree. What `screen` hides is neither listed nor entered, and the
+/// result says how much that was.
+fn tree(ctx: &mut ToolCtx, args: &Value, screen: Option<Arc<Screen>>) -> Result<String> {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_u64)
+        .map(|d| d as usize)
+        .unwrap_or(DEFAULT_DEPTH);
+
+    let root = ctx.resolve(path)?;
+    if !root.exists() {
+        bail!("path {path:?} does not exist");
+    }
+    if !root.is_dir() {
+        bail!("path {path:?} is not a directory");
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!("{path}/"));
+
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    let walker = WalkBuilder::new(&root)
+        .hidden(false)
+        .max_depth(Some(depth))
+        .sort_by_file_name(|a, b| a.cmp(b))
+        // Respect a .gitignore file even when the tree isn't rooted in an
+        // actual git repository (e.g. under a project subdirectory).
+        .require_git(false)
+        .filter_entry(walk_filter(ctx.project_root, screen.clone()))
+        .build();
+
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        // Skip the root itself; it's already printed above.
+        if entry.depth() == 0 {
+            continue;
+        }
+        if count >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        let name = entry.file_name().to_string_lossy();
+        let indent = "  ".repeat(entry.depth() - 1);
+        if is_dir {
+            lines.push(format!("{indent}{name}/"));
+        } else {
+            lines.push(format!("{indent}{name}"));
+        }
+        count += 1;
+    }
+
+    if truncated {
+        lines.push(format!("[truncated at {MAX_ENTRIES} entries]"));
+    }
+
+    Ok(with_left_out(lines.join("\n"), screen.as_deref()))
 }
 
 #[cfg(test)]
@@ -135,6 +154,39 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// What the rules name is neither listed nor entered, and the result
+    /// says how much was left out.
+    #[test]
+    fn a_tree_leaves_out_what_the_rules_name() {
+        use crate::permissions::screen::testing::Project;
+        let project = Project::with(
+            "tree",
+            &[
+                ("a.txt", ""),
+                ("src/b.txt", ""),
+                ("src/gen/c.txt", ""),
+                ("src/gen/d.txt", ""),
+                ("vendor/lib/e.txt", ""),
+                ("vendor/f.txt", ""),
+            ],
+        );
+        let deny = ["tree(vendor)", "tree(src/gen/**)"];
+        let out = project.run(&TreeTool, json!({}), &[], &deny);
+        let file = project.0.join("atelier.toml");
+        let file = file.display();
+        assert_eq!(
+            out,
+            format!(
+                // `src/gen/**` is what is in `src/gen`: the directory shows.
+                "./\na.txt\nsrc/\n  b.txt\n  gen/\n\
+                 [1 path left out by the permission rule `tree(vendor)` (project, {file}). \
+                 The user has ruled them out: do not go after them another way.]\n\
+                 [2 paths left out by the permission rule `tree(src/gen/**)` (project, \
+                 {file}). The user has ruled them out: do not go after them another way.]"
+            )
+        );
     }
 
     #[test]

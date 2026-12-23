@@ -39,6 +39,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -51,7 +52,8 @@ use crate::context::{ContextItem, ContextProvider};
 use crate::coord;
 use crate::hooks::{self, Hooks};
 use crate::mcp::{self, HttpServer, StdioServer};
-use crate::permissions::Mode;
+use crate::permissions::screen::Screen;
+use crate::permissions::{Mode, Runs};
 use crate::provider::{self, Completion, Message, StreamEvent};
 use crate::settings::{HttpServerConfig, McpOptions, McpServerConfig, Settings};
 use crate::tools::ask::{self, Answer, Question};
@@ -3275,22 +3277,43 @@ impl ToolRunner<'_> {
         }
     }
 
-    /// Whether the call may run under the permission rules, asking the user
+    /// Whether a call may run under the permission rules, asking the user
     /// when they — or, failing a rule, the tool's own default (unconfined
     /// tools ask: `bash`, MCP tools) — say so. `Err` is the tool result for a
     /// refused call. See [`crate::permissions`].
+    ///
+    /// This is the decision for a call that a child of this session runs,
+    /// and so it is judged whole ([`Runs::Child`]): a search is refused for
+    /// what a deny rule names below its start. A call this runner goes on
+    /// to run itself is [`approve_hooked`](Self::approve_hooked)'s.
     fn approve(&mut self, name: &str, arguments: &str, ui: &mut dyn Ui) -> Result<(), String> {
-        self.approve_hooked(name, arguments, false, ui)
+        self.approve_as(name, arguments, false, Runs::Child, ui)
     }
 
-    /// [`approve`](Self::approve) for a call the `pre_tool` hooks have seen:
-    /// `hook_allowed` when one of them approved it, which spares the user
-    /// the prompt but never overrides a deny rule.
+    /// The decision for a call this runner then runs ([`exec`](Self::exec)),
+    /// after the `pre_tool` hooks have seen it: `hook_allowed` when one of
+    /// them approved it, which spares the user the prompt but never
+    /// overrides a deny rule. A search is not refused for the paths below
+    /// its start that a deny rule names: running it here leaves them out
+    /// ([`Runs::Here`], [`crate::permissions::screen`]).
     fn approve_hooked(
         &mut self,
         name: &str,
         arguments: &str,
         hook_allowed: bool,
+        ui: &mut dyn Ui,
+    ) -> Result<(), String> {
+        self.approve_as(name, arguments, hook_allowed, Runs::Here, ui)
+    }
+
+    /// The decision for a call of one of the session's tools that `runs`
+    /// as said.
+    fn approve_as(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        hook_allowed: bool,
+        runs: Runs,
         ui: &mut dyn Ui,
     ) -> Result<(), String> {
         // A subagent's calls are decided by its parent — its rules, its
@@ -3313,19 +3336,41 @@ impl ToolRunner<'_> {
             hook_allowed,
             hooks: Some(self.hooks),
         };
-        self.decide(req, ui)
+        self.decide(req, runs, ui)
     }
 
     /// Put `req` to the permission rules, the mode and — where they come
-    /// to a prompt — the approval reviewer and the user.
-    fn decide(&mut self, req: crate::permissions::Request, ui: &mut dyn Ui) -> Result<(), String> {
+    /// to a prompt — the approval reviewer and the user, for a call that
+    /// `runs` as said.
+    fn decide(
+        &mut self,
+        req: crate::permissions::Request,
+        runs: Runs,
+        ui: &mut dyn Ui,
+    ) -> Result<(), String> {
+        use crate::permissions::approve;
         let (settings, root, mode, trust) = (&mut *self.settings, self.root, self.mode, self.trust);
         match &mut self.reach {
-            Some(reach) => reach.host(|host| {
-                crate::permissions::approve(settings, root, mode, req, trust, Some(host), ui)
-            }),
-            None => crate::permissions::approve(settings, root, mode, req, trust, None, ui),
+            Some(reach) => {
+                reach.host(|host| approve(settings, root, mode, req, runs, trust, Some(host), ui))
+            }
+            None => approve(settings, root, mode, req, runs, trust, None, ui),
         }
+    }
+
+    /// What the permission rules keep out of a call of `name` this runner
+    /// is about to run: for a directory tool, the paths below its start
+    /// that they name (see [`crate::permissions::screen`]). From the rules
+    /// this session holds — in a subagent, its copy of its parent's.
+    fn screen(&self, name: &str, args: &Value) -> Option<Arc<Screen>> {
+        if !crate::permissions::screen::applies(name) {
+            return None;
+        }
+        let rules = self.trust.permissions(&self.settings.permissions);
+        let policy = crate::permissions::Policy::load(&rules);
+        policy
+            .screen(name, args, self.root, self.mode)
+            .map(Arc::new)
     }
 
     /// Execute a call whose arguments are a JSON string (as models send).
@@ -3388,6 +3433,10 @@ impl ToolRunner<'_> {
             .coord
             .and_then(|c| coord::locks::edit_note(c, name, &args, self.root));
         let observe = self.observe_call(name, &args);
+        let mut escort = Lent {
+            screen: self.screen(name, &args),
+            ui: &mut *ui,
+        };
         let mut ctx = ToolCtx {
             project_root: self.root,
             fstate: self.fstate,
@@ -3396,13 +3445,13 @@ impl ToolRunner<'_> {
         // `bash` is the other tool that needs the interface, when it is one
         // the user can type to a command through: the command then runs
         // on a terminal they can be handed (see `tools::terminal`).
-        let result = if name == crate::tools::bash::NAME && ui.command_console() {
-            let mut console = UiConsole(&mut *ui);
+        let result = if name == crate::tools::bash::NAME && escort.ui.command_console() {
+            let mut console = UiConsole(&mut *escort.ui);
             crate::tools::bash::BashTool
                 .call_on(&mut ctx, args, Some(&mut console))
                 .map(ToolOutput::text)
         } else {
-            tool.call_interruptible(&mut ctx, args, &mut || ui.interrupted())
+            tool.call_escorted(&mut ctx, args, &mut escort)
         };
         // Whatever the call wrote, it wrote — also when it failed after
         // (a patch that could not write its second file).
@@ -3445,6 +3494,23 @@ impl ToolRunner<'_> {
     }
 }
 
+/// What a call this runner runs has of the session (see
+/// [`Escort`](crate::tools::Escort)).
+struct Lent<'a> {
+    ui: &'a mut dyn Ui,
+    /// What the rules keep out of the call, worked out as it started.
+    screen: Option<Arc<Screen>>,
+}
+
+impl crate::tools::Escort for Lent<'_> {
+    fn stopped(&mut self) -> bool {
+        self.ui.interrupted()
+    }
+    fn screen(&mut self) -> Option<Arc<Screen>> {
+        self.screen.clone()
+    }
+}
+
 impl claude::ToolHost for ToolRunner<'_> {
     fn permit(&mut self, req: crate::permissions::Request, ui: &mut dyn Ui) -> Result<(), String> {
         if self.review {
@@ -3458,7 +3524,8 @@ impl claude::ToolHost for ToolRunner<'_> {
             hooks: Some(self.hooks),
             ..req
         };
-        self.decide(req, ui)
+        // The CLI runs the call, and leaves nothing out of a search.
+        self.decide(req, Runs::Elsewhere, ui)
     }
 
     fn call(&mut self, name: &str, arguments: Value, ui: &mut dyn Ui) -> (ToolOutput, bool) {
@@ -4330,6 +4397,68 @@ mod tests {
             trust::testing::open(&root),
         );
         (session, root)
+    }
+
+    /// A search the session runs is not refused for what a deny rule names
+    /// below its start: it runs without those paths. One it decides for
+    /// somebody else to run is judged whole, as it cannot hand the screen
+    /// over.
+    #[test]
+    fn a_search_runs_without_what_the_rules_name() {
+        let (mut session, root) = scratch_session("screened");
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+        std::fs::write(root.join("certs/key.pem"), "needle\n").unwrap();
+        std::fs::write(root.join(".env"), "needle\n").unwrap();
+        session.settings.permissions.deny =
+            vec!["grep(*.pem)".to_string(), "read(.env*)".to_string()];
+        let mut ui = Quiet::default();
+        let search = r#"{"pattern": "needle"}"#;
+        let approved = session
+            .runner()
+            .approve_hooked("grep", search, false, &mut ui);
+        assert_eq!(approved, Ok(()));
+        let (out, ok) = session.runner().exec_json("grep", search, &mut ui);
+        assert!(ok, "{}", out.text);
+        let lines: Vec<&str> = out.text.lines().collect();
+        assert_eq!(lines.len(), 3, "{}", out.text);
+        assert_eq!(lines[0], "a.txt:1:needle");
+        assert!(lines[1].starts_with("[1 path left out by the permission rule `grep(*.pem)`"));
+        assert!(lines[2].starts_with("[1 path left out by the permission rule `read(.env*)`"));
+        // Pointed at what a rule names, it is refused.
+        let at = r#"{"pattern": "needle", "path": "certs/key.pem"}"#;
+        let refused = session.runner().approve_hooked("grep", at, false, &mut ui);
+        assert!(refused.unwrap_err().contains("`grep(*.pem)`"));
+        // Decided for a call that runs elsewhere — a child's — the search
+        // is refused for what it would come to.
+        let refused = session.runner().approve("grep", search, &mut ui);
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("`grep` from `.` would reach paths the rule names"),
+            "{refused}"
+        );
+        // A CLI backend's own search leaves nothing out: it is refused for
+        // what `read` may not open below its start, too.
+        session.settings.permissions.deny = vec!["read(.env*)".to_string()];
+        assert_eq!(session.runner().approve("grep", search, &mut ui), Ok(()));
+        let theirs = |tool: &'static str| crate::permissions::Request {
+            tool,
+            arguments: search,
+            needs_approval: false,
+            mutates: false,
+            hook_allowed: false,
+            hooks: None,
+        };
+        let refused = claude::ToolHost::permit(&mut session.runner(), theirs("grep"), &mut ui);
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("`read(.env*)`") && refused.contains("would reach paths"),
+            "{refused}"
+        );
+        let listed = claude::ToolHost::permit(&mut session.runner(), theirs("glob"), &mut ui);
+        assert_eq!(listed, Ok(()));
+        assert_eq!(ui.asked, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

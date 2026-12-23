@@ -1,0 +1,423 @@
+//! What a directory tool leaves out of a search.
+//!
+//! `grep`, `glob`, `ls` and `tree` are judged on the path they start from,
+//! and what they come to below it is not known until they run. A deny rule
+//! that names paths below the start — `grep(*.pem)` names a file in any
+//! directory — used to refuse the whole call for that. Here is the other
+//! half of the answer: the call runs, and a [`Screen`] stands between the
+//! tool and the paths the rules keep from it. A path it hides is not
+//! opened, not listed and not matched, a directory it hides is not entered,
+//! and the result says how many paths were left out and by which rule
+//! ([`Screen::note`]).
+//!
+//! What a screen holds, for a call of a tool from a starting path
+//! ([`Policy::screen`]):
+//!
+//! - the tool's own **deny** rules with a path pattern;
+//! - for `grep`, which shows what files hold, the **deny** and **ask**
+//!   rules of `read` with a path pattern: a file `read` may not open — or
+//!   may open only once the user has said so — is not shown line by line
+//!   by a search either.
+//!
+//! A rule that matches the starting path itself is not on the screen: it
+//! decided the call ([`Policy::decide`]) — a deny refused it, and an ask
+//! was put to the user, whose yes covers what the call was pointed at.
+//!
+//! The tool's own **ask** rules are not on it either. One that reaches
+//! below the start asks once for the call, saying so; approved, the call
+//! reads what the rule names. And in `yolo` mode, where an ask rule stands
+//! for a yes, `read`'s are not on it.
+//!
+//! # Who applies it
+//!
+//! Whoever runs the tool, from the rules in its own hands at that moment
+//! (`ToolRunner::exec_only`, the calls of `agent::batch`). The decision
+//! that goes with it — a deny rule that only reaches below the start does
+//! not refuse — is [`Runs::Here`](super::Runs::Here), and is taken only by
+//! a caller that runs the call itself under the screen of the same rules.
+//! A call decided for somebody else (a subagent's, by its parent; a tool of
+//! a CLI backend's own) is judged whole, as before: the one who decides
+//! cannot hand the screen over.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use globset::{GlobBuilder, GlobMatcher};
+
+use super::{Entry, Mode, Policy, Reach, Subject, WALK_TOOLS, json_pattern, path_glob};
+
+/// Why a rule keeps a path out of a walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// A deny rule of the tool, or of `read`.
+    Denied,
+    /// An ask rule of `read`: reading the file asks first, and a search
+    /// asks nobody.
+    Asks,
+}
+
+/// One rule on a [`Screen`].
+struct Hidden {
+    /// The paths the rule names: its glob, and — a pattern naming a
+    /// directory covers what is under it — everything below a match.
+    matchers: Vec<GlobMatcher>,
+    /// The rule and where it is from, as a refusal names it.
+    rule: String,
+    why: Why,
+    /// How many paths it kept out of this walk.
+    count: AtomicUsize,
+}
+
+/// The paths the permission rules keep out of one call of a directory tool
+/// (see the module docs). Shared with the walk's filter, which runs where
+/// the walk does.
+pub struct Screen {
+    rules: Vec<Hidden>,
+}
+
+impl Screen {
+    /// Whether `path` — absolute, as the walk came to it — is left out.
+    /// Counts it against the rule that says so.
+    pub fn hides(&self, path: &Path) -> bool {
+        let hit = (self.rules.iter()).find(|rule| rule.matchers.iter().any(|m| m.is_match(path)));
+        if let Some(rule) = hit {
+            rule.count.fetch_add(1, Ordering::Relaxed);
+        }
+        hit.is_some()
+    }
+
+    /// What to add to the tool's result: one line for each rule that kept
+    /// something out, saying how much and what to make of it. `None` when
+    /// the walk came to nothing the rules name.
+    pub fn note(&self) -> Option<String> {
+        let lines: Vec<String> = (self.rules.iter())
+            .filter_map(|rule| {
+                let paths = match rule.count.load(Ordering::Relaxed) {
+                    0 => return None,
+                    1 => "1 path".to_string(),
+                    n => format!("{n} paths"),
+                };
+                Some(match rule.why {
+                    Why::Denied => format!(
+                        "[{paths} left out by the permission rule {}. The user has ruled them \
+                         out: do not go after them another way.]",
+                        rule.rule
+                    ),
+                    Why::Asks => format!(
+                        "[{paths} left out: the permission rule {} asks before they are read, \
+                         and a search asks nobody. Read one with `read` and the user is asked.]",
+                        rule.rule
+                    ),
+                })
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The rules on the screen, for `permissions check`.
+    pub(super) fn rules(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(|rule| rule.rule.as_str())
+    }
+}
+
+/// Whether `tool` is one whose calls may have a screen: a directory tool.
+pub fn applies(tool: &str) -> bool {
+    WALK_TOOLS.contains(&tool)
+}
+
+impl Policy {
+    /// What a call of the directory tool `tool` with `args` must leave out
+    /// when it runs in `mode` (see the module docs); `None` for another
+    /// tool, a call pointed at a file, and where no rule names a path.
+    pub fn screen(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        root: &Path,
+        mode: Mode,
+    ) -> Option<Screen> {
+        if !applies(tool) {
+            return None;
+        }
+        let Subject::Walk { start, reach, .. } = Subject::of(tool, args, root) else {
+            return None;
+        };
+        if reach == Reach::Itself {
+            return None;
+        }
+        let mut rules = Vec::new();
+        let mut add = |list: &[Entry], named: &str, why: Why| {
+            for entry in list.iter().filter(|e| e.rule.names(named)) {
+                let Some(pattern) = entry.rule.pattern.as_deref() else {
+                    continue;
+                };
+                // One written for the JSON arguments names no path, and one
+                // that matches the start has decided the call.
+                if json_pattern(pattern) || self.path_match(pattern, &start, root) {
+                    continue;
+                }
+                let Some(glob) = path_glob(pattern, root, self.home.as_deref()) else {
+                    continue;
+                };
+                let matchers: Vec<GlobMatcher> = [glob.clone(), format!("{glob}/**")]
+                    .iter()
+                    .filter_map(|g| GlobBuilder::new(g).literal_separator(true).build().ok())
+                    .map(|g| g.compile_matcher())
+                    .collect();
+                if matchers.is_empty() {
+                    continue;
+                }
+                rules.push(Hidden {
+                    matchers,
+                    rule: format!("`{}` ({})", entry.rule.text, entry.source.describe(root)),
+                    why,
+                    count: AtomicUsize::new(0),
+                });
+            }
+        };
+        add(&self.deny, tool, Why::Denied);
+        // `grep` shows what files hold: what `read` may not open, or only
+        // after asking, it does not show either.
+        if tool == "grep" {
+            add(&self.deny, "read", Why::Denied);
+            // In `yolo` an ask rule is a yes, here as for `read` itself.
+            if mode != Mode::Yolo {
+                add(&self.ask, "read", Why::Asks);
+            }
+        }
+        (!rules.is_empty()).then_some(Screen { rules })
+    }
+}
+
+/// Screens for the tests of the tools.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::settings::Permissions;
+    use crate::tools::{Escort, FileState, Tool, ToolCtx};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// The project's `ask` and `deny` rules, as a policy.
+    pub(crate) fn policy(ask: &[&str], deny: &[&str]) -> Policy {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        let rules = Permissions {
+            allow: Vec::new(),
+            ask: list(ask),
+            deny: list(deny),
+            reviewer: None,
+        };
+        Policy::new(
+            &rules,
+            &Permissions::default(),
+            Some(PathBuf::from("/home/me")),
+        )
+    }
+
+    /// A project of the test's own holding `files` (a path and its text),
+    /// removed when dropped.
+    pub(crate) struct Project(pub(crate) PathBuf);
+
+    impl Project {
+        pub(crate) fn with(name: &str, files: &[(&str, &str)]) -> Project {
+            let dir = std::env::temp_dir()
+                .join(format!("atelier-screened-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for (path, text) in files {
+                let file = dir.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            Project(dir)
+        }
+
+        /// What `tool` returns for `args` when a session whose project has
+        /// these rules runs it: under their screen.
+        pub(crate) fn run(
+            &self,
+            tool: &dyn Tool,
+            args: serde_json::Value,
+            ask: &[&str],
+            deny: &[&str],
+        ) -> String {
+            struct Screened(Option<Arc<Screen>>);
+            impl Escort for Screened {
+                fn screen(&mut self) -> Option<Arc<Screen>> {
+                    self.0.clone()
+                }
+            }
+            let screen = policy(ask, deny).screen(tool.name(), &args, &self.0, Mode::AutoEdit);
+            let mut fstate = FileState::new();
+            let mut ctx = ToolCtx {
+                project_root: &self.0,
+                fstate: &mut fstate,
+                approved: true,
+            };
+            let out = tool.call_escorted(&mut ctx, args, &mut Screened(screen.map(Arc::new)));
+            out.expect("the tool runs").text
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::policy;
+    use super::*;
+    use serde_json::json;
+
+    const ROOT: &str = "/work/proj";
+
+    fn screen(policy: &Policy, tool: &str, path: Option<&str>) -> Option<Screen> {
+        let mut args = json!({ "pattern": "x" });
+        if let Some(path) = path {
+            args["path"] = json!(path);
+        }
+        policy.screen(tool, &args, Path::new(ROOT), Mode::AutoEdit)
+    }
+
+    /// Which of `paths` (relative to the project) the screen hides.
+    fn hidden<'a>(screen: &Screen, paths: &[&'a str]) -> Vec<&'a str> {
+        let root = Path::new(ROOT);
+        (paths.iter().copied())
+            .filter(|path| screen.hides(&root.join(path)))
+            .collect()
+    }
+
+    #[test]
+    fn a_screen_hides_what_the_tools_deny_rules_name() {
+        let p = policy(&[], &["grep(*.pem)", "grep(secrets/**)", "tree(build)"]);
+        let s = screen(&p, "grep", None).expect("two rules reach below the root");
+        assert_eq!(
+            hidden(
+                &s,
+                &[
+                    "a.pem",
+                    "src/deep/b.pem",
+                    "src/a.rs",
+                    "secrets",
+                    "secrets/keys",
+                    "secrets/keys/id",
+                    "src/secrets/x",
+                    "build",
+                ]
+            ),
+            ["a.pem", "src/deep/b.pem", "secrets/keys", "secrets/keys/id"]
+        );
+        // A pattern naming a directory covers the directory and what is
+        // under it; another tool's rule is another tool's.
+        let s = screen(&p, "tree", None).unwrap();
+        assert_eq!(
+            hidden(&s, &["build", "build/out/a.o", "a.pem", "builder"]),
+            ["build", "build/out/a.o"]
+        );
+        assert!(screen(&p, "ls", None).is_none());
+        assert!(screen(&p, "read", None).is_none());
+        assert!(screen(&p, "bash", None).is_none());
+        // No rule, no screen.
+        assert!(screen(&policy(&[], &[]), "grep", None).is_none());
+    }
+
+    #[test]
+    fn a_rule_that_matches_the_start_is_not_on_the_screen() {
+        // Denied at the start: the call is refused, and never gets here. An
+        // ask rule there was answered for all the call is pointed at.
+        let p = policy(&["read(vault/**)"], &["grep(*.pem)"]);
+        let s = screen(&p, "grep", Some("vault/inner")).expect("the deny rule still reaches");
+        assert_eq!(
+            hidden(&s, &["vault/inner/a.txt", "vault/inner/k.pem"]),
+            ["vault/inner/k.pem"]
+        );
+        // From above it, the ask rule keeps its files out.
+        let s = screen(&p, "grep", None).unwrap();
+        assert_eq!(
+            hidden(&s, &["vault/inner/a.txt", "src/a.rs", "vault"]),
+            ["vault/inner/a.txt"]
+        );
+    }
+
+    #[test]
+    fn grep_leaves_out_what_read_may_not_open_and_the_others_do_not() {
+        let p = policy(&["read(*.key)"], &["read(.env*)", "read(~/.ssh/**)"]);
+        let s = screen(&p, "grep", None).unwrap();
+        assert_eq!(
+            hidden(
+                &s,
+                &[
+                    ".env",
+                    "web/.env.local",
+                    "id.key",
+                    "src/env.rs",
+                    ".environment"
+                ]
+            ),
+            [".env", "web/.env.local", "id.key", ".environment"]
+        );
+        assert!(s.hides(Path::new("/home/me/.ssh/id_rsa")));
+        // Names are not contents: `read` rules say nothing of a listing.
+        for tool in ["glob", "ls", "tree"] {
+            assert!(screen(&p, tool, None).is_none(), "{tool}");
+        }
+        // A whole-tool rule names no path, and a pattern written for the
+        // JSON arguments names none either.
+        let p = policy(&["read"], &["read", "grep(*\"path\":\"vendor*)"]);
+        assert!(screen(&p, "grep", Some("src")).is_none());
+    }
+
+    #[test]
+    fn the_note_says_how_many_paths_which_rule_left_out() {
+        let p = policy(&["read(*.key)"], &["grep(*.pem)", "read(.env*)"]);
+        let s = screen(&p, "grep", None).unwrap();
+        assert_eq!(s.note(), None);
+        hidden(&s, &["a.pem", "b/c.pem", ".env", "id.key", "src/a.rs"]);
+        assert_eq!(
+            s.note().unwrap(),
+            "[2 paths left out by the permission rule `grep(*.pem)` (project, \
+             /work/proj/atelier.toml). The user has ruled them out: do not go after them \
+             another way.]\n\
+             [1 path left out by the permission rule `read(.env*)` (project, \
+             /work/proj/atelier.toml). The user has ruled them out: do not go after them \
+             another way.]\n\
+             [1 path left out: the permission rule `read(*.key)` (project, \
+             /work/proj/atelier.toml) asks before they are read, and a search asks nobody. \
+             Read one with `read` and the user is asked.]"
+        );
+    }
+
+    #[test]
+    fn a_call_pointed_at_a_file_has_no_screen() {
+        let dir = std::env::temp_dir().join(format!("atelier-screen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let p = policy(&[], &["grep(*.pem)"]);
+        let at_file = json!({"path": "notes.txt"});
+        assert!(p.screen("grep", &at_file, &dir, Mode::AutoEdit).is_none());
+        assert!(p.screen("grep", &json!({}), &dir, Mode::AutoEdit).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `yolo` answers every ask with a yes: what `read` would only ask
+    /// about is searched. What a rule denies is left out in every mode.
+    #[test]
+    fn in_yolo_mode_what_read_asks_about_is_not_left_out() {
+        let p = policy(&["read(*.key)"], &["read(.env*)"]);
+        let root = Path::new(ROOT);
+        for mode in [Mode::Plan, Mode::AskEdits, Mode::AutoEdit, Mode::Yolo] {
+            let s = p
+                .screen("grep", &json!({}), root, mode)
+                .expect("a deny rule");
+            let hidden = hidden(&s, &["id.key", ".env", "a.txt"]);
+            if mode == Mode::Yolo {
+                assert_eq!(hidden, [".env"]);
+            } else {
+                assert_eq!(hidden, ["id.key", ".env"], "{mode}");
+            }
+        }
+    }
+}

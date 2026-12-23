@@ -10,7 +10,7 @@
 use serde_json::Value;
 
 use super::{Session, Ui};
-use crate::permissions::{Decision, Policy};
+use crate::permissions::{Decision, Policy, Runs};
 use crate::tools::{ToolOutput, ToolRegistry};
 
 /// Why a call would be put to the user, for a caller that has nobody to
@@ -50,7 +50,9 @@ impl Session {
     pub fn why_asked(&self, tool: &str, arguments: &str) -> WhyAsked {
         let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
         let policy = Policy::load(&self.trust.permissions(&self.settings.permissions));
-        let verdict = policy.decide(tool, &args, &self.root);
+        // A prompt is for a call the rules did not refuse, and they refuse
+        // none of the session's own for what they leave out of it.
+        let verdict = policy.decide_as(tool, &args, &self.root, Runs::Here);
         let ask_rule = match verdict.decision {
             Decision::Ask => verdict.by.map(|by| by.rule),
             _ => None,

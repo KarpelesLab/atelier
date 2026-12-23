@@ -493,6 +493,13 @@ Matches are returned as `path:line:text`, one per line, capped at 100 with a
 `[truncated at 100 matches]` note. Binary/unreadable files are silently
 skipped. Returns `"no matches found"` if nothing hits.
 
+Files and directories a [permission rule](permissions.md#directory-tools)
+denies — a `deny` rule of `grep`, or a `deny` or `ask` rule of `read`, whose
+pattern names paths below the one the search starts from — are not opened or
+entered, and the result ends with a line per rule saying how many paths it
+left out (`[2 paths left out by the permission rule `read(.env*)` …]`). A
+search started *at* a path such a rule names is refused, or asks.
+
 ## `glob`
 
 List files matching a glob pattern, respecting `.gitignore`.
@@ -505,6 +512,11 @@ List files matching a glob pattern, respecting `.gitignore`.
 Returns sorted, project-relative paths, one per line, capped at 200 with a
 `[truncated at 200 results]` note, or `"no files matched"`.
 
+What a `deny` rule of `glob` names below the starting path is not listed —
+nor is a directory it names entered — and the result ends with a line per
+rule saying how many paths it left out; see
+[directory tools](permissions.md#directory-tools).
+
 ## `ls`
 
 List one directory's entries (not recursive).
@@ -515,6 +527,10 @@ List one directory's entries (not recursive).
 
 Entries are sorted; directories get a trailing `/`. Errors if the path
 doesn't exist or isn't a directory. Returns `"(empty directory)"` if empty.
+
+An entry a `deny` rule of `ls` names is not listed, and the result ends with
+a line per rule saying how many it left out; see
+[directory tools](permissions.md#directory-tools).
 
 ## `node`
 
@@ -540,6 +556,10 @@ Print an indented directory tree, respecting `.gitignore`.
 
 Directories get a trailing `/`; capped at 200 entries with a truncation note.
 Confined to the project root and auto-approved.
+
+What a `deny` rule of `tree` names below the starting path is neither listed
+nor entered, and the result ends with a line per rule saying how many paths
+it left out; see [directory tools](permissions.md#directory-tools).
 
 ## `symbols`
 

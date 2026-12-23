@@ -28,6 +28,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use crate::permissions::screen::Screen;
 pub use crate::provider::ToolSpec;
 
 pub mod apply_patch;
@@ -102,6 +103,49 @@ pub fn path_arg(args: &Value) -> Result<&str> {
         .iter()
         .find_map(|k| args.get(*k).and_then(Value::as_str))
         .ok_or_else(|| anyhow::anyhow!("missing required argument 'path'"))
+}
+
+/// What a running call has of the session that runs it, beyond its
+/// [`ToolCtx`]: the things a tool can neither know nor do alone. The
+/// session lends one to each call it runs ([`Tool::call_escorted`]); a tool
+/// called without one ([`Tool::call`]) gets the defaults, which are the
+/// careful answers.
+pub trait Escort {
+    /// Whether the user asked to stop the turn.
+    fn stopped(&mut self) -> bool {
+        false
+    }
+    /// What the permission rules keep out of this call, when it is a
+    /// directory tool's and some rule names a path (see
+    /// [`crate::permissions::screen`]).
+    fn screen(&mut self) -> Option<Arc<Screen>> {
+        None
+    }
+}
+
+/// A `filter_entry` predicate for a directory tool's walk of the project:
+/// what [`spill::keep_in_walk`] keeps, less what `screen` hides. The walk's
+/// own starting point is never filtered: the rules decided the call on it.
+pub(crate) fn walk_filter(
+    project_root: &Path,
+    screen: Option<Arc<Screen>>,
+) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+    let keep = spill::keep_in_walk(project_root);
+    move |entry| {
+        keep(entry)
+            && (entry.depth() == 0 || screen.as_ref().is_none_or(|s| !s.hides(entry.path())))
+    }
+}
+
+/// `text` with what `screen` left out of the walk said after it.
+pub(crate) fn with_left_out(mut text: String, screen: Option<&Screen>) -> String {
+    if let Some(note) = screen.and_then(Screen::note) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&note);
+    }
+    text
 }
 
 /// What a tool call produced: text for the model, plus any images it should
@@ -205,9 +249,20 @@ pub trait Tool: Send + Sync {
         self.call_output(ctx, args)
     }
     /// [`call`](Tool::call), for tools that can also return images. The
-    /// agent uses this; the default wraps `call`'s text.
+    /// default wraps `call`'s text.
     fn call_output(&self, ctx: &mut ToolCtx, args: Value) -> Result<ToolOutput> {
         self.call(ctx, args).map(ToolOutput::text)
+    }
+    /// The call as a session runs it: with an [`Escort`] to turn to. The
+    /// agent uses this; the default needs nothing of the escort but to know
+    /// when to stop.
+    fn call_escorted(
+        &self,
+        ctx: &mut ToolCtx,
+        args: Value,
+        escort: &mut dyn Escort,
+    ) -> Result<ToolOutput> {
+        self.call_interruptible(ctx, args, &mut || escort.stopped())
     }
 }
 

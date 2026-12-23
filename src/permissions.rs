@@ -132,6 +132,7 @@
 pub(crate) mod readonly;
 pub(crate) mod redirect;
 pub mod reviewer;
+pub mod screen;
 pub(crate) mod shell;
 
 use std::path::{Path, PathBuf};
@@ -715,13 +716,31 @@ impl Policy {
         policy
     }
 
-    /// What the rules say about calling `tool` with `args`.
+    /// What the rules say about calling `tool` with `args`, for a call
+    /// that is judged whole ([`Runs::Child`]): a directory tool's stands for
+    /// every path it would come to, so a deny rule that names something
+    /// below its start refuses it.
     pub fn decide(&self, tool: &str, args: &Value, root: &Path) -> Verdict {
+        self.decide_as(tool, args, root, Runs::Child)
+    }
+
+    /// [`decide`](Self::decide), given who `runs` the call once it is let
+    /// through — which is what says how much of a directory tool's call the
+    /// rules can keep paths out of, rather than refuse it (see [`Runs`]).
+    /// Everything else is the same for all three: a deny rule that matches
+    /// the path the call starts from refuses it, and an ask rule asks for
+    /// what it matches or reaches.
+    pub fn decide_as(&self, tool: &str, args: &Value, root: &Path, runs: Runs) -> Verdict {
         let subject = Subject::of(tool, args, root);
         for (list, decision) in [(&self.deny, Decision::Deny), (&self.ask, Decision::Ask)] {
-            let hit = list
-                .iter()
-                .find(|e| e.rule.names(tool) && self.restricts(&e.rule, &subject, root));
+            // What a screen leaves out need not refuse the call.
+            let start_only = runs == Runs::Here && decision == Decision::Deny;
+            // What nothing leaves out must.
+            let below = runs == Runs::Elsewhere;
+            let hit = list.iter().find(|e| {
+                (e.rule.names(tool) && self.restricts(&e.rule, &subject, root, start_only))
+                    || self.keeps_from_grep(&e.rule, tool, &subject, root, below)
+            });
             if let Some(entry) = hit {
                 return Verdict {
                     decision,
@@ -733,6 +752,31 @@ impl Policy {
         self.allowed(tool, &subject, root)
     }
 
+    /// Whether `rule` is one of `read`'s that keeps a `grep` call from
+    /// running unasked. `grep` shows what files hold, so a file `read` may
+    /// not open — or only after asking — is not searched either: the rule
+    /// catches a `grep` pointed at the very path it names. What it names
+    /// *below* the start is left out of the search by whoever runs it (see
+    /// [`screen`]) — unless nothing is (`below`), and then the rule catches
+    /// the call for that too.
+    fn keeps_from_grep(
+        &self,
+        rule: &Rule,
+        tool: &str,
+        subject: &Subject,
+        root: &Path,
+        below: bool,
+    ) -> bool {
+        let (Some(pattern), Subject::Walk { start, reach, .. }) = (&rule.pattern, subject) else {
+            return false;
+        };
+        tool == "grep"
+            && rule.names("read")
+            && !json_pattern(pattern)
+            && (self.path_match(pattern, start, root)
+                || (below && self.reaches(pattern, start, *reach, root)))
+    }
+
     /// For a directory tool's call that a deny or ask `rule` catches only
     /// through what is below its start: a note saying so — the call is not
     /// itself what the rule names, and one started elsewhere may be fine.
@@ -740,6 +784,7 @@ impl Policy {
         let (Some(pattern), Subject::Walk { start, .. }) = (&rule.pattern, subject) else {
             return Vec::new();
         };
+        // The start itself: by this tool's rule, or by one of `read`'s.
         if json_pattern(pattern) || self.path_match(pattern, start, root) {
             return Vec::new();
         }
@@ -754,7 +799,9 @@ impl Policy {
     }
 
     /// Whether a deny/ask `rule` catches the subject: any reading, any path.
-    fn restricts(&self, rule: &Rule, subject: &Subject, root: &Path) -> bool {
+    /// With `start_only`, a directory tool's call is caught only where the
+    /// rule matches the path it starts from, not for what it would come to.
+    fn restricts(&self, rule: &Rule, subject: &Subject, root: &Path, start_only: bool) -> bool {
         let Some(pattern) = &rule.pattern else {
             return true;
         };
@@ -764,7 +811,8 @@ impl Policy {
             Subject::Walk { json, .. } if json_pattern(pattern) => wild(pattern, json),
             // The start, or anything the call would come to.
             Subject::Walk { start, reach, .. } => {
-                self.path_match(pattern, start, root) || self.reaches(pattern, start, *reach, root)
+                self.path_match(pattern, start, root)
+                    || (!start_only && self.reaches(pattern, start, *reach, root))
             }
             Subject::Url { url, host } => url_match(pattern, url, host.as_deref()),
             Subject::Json(json) => wild(pattern, json),
@@ -1262,6 +1310,32 @@ pub struct Request<'a> {
     pub mutates: bool,
 }
 
+/// Who runs a call once the rules let it through. It matters for the
+/// directory tools (`grep`, `glob`, `ls`, `tree`), whose calls come to
+/// paths below the one they start from: a rule that names some of those
+/// can have them left out of the search only by a runner that does that.
+/// Where none does, the call stands for all it would come to and is
+/// refused whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// The session that decides the call, with its own tools: it leaves
+    /// out what the rules name below the start — the tool's own deny
+    /// rules, and for `grep` the deny and ask rules of `read` (see
+    /// [`screen`]). Only a rule that matches the start itself refuses.
+    Here,
+    /// A subagent, whose calls this session decides and does not run. The
+    /// decision cannot hand the screen over, so a deny rule of the tool
+    /// that names something below the start refuses the call. (The child
+    /// runs atelier's tools with a copy of the session's rules: its `grep`
+    /// leaves out what their `read` rules name, as [`Here`](Runs::Here).)
+    Child,
+    /// Something that leaves nothing out: a CLI backend's own tool, which
+    /// only asks whether it may run. A deny rule that names something
+    /// below the start refuses the call — the tool's own, and for `grep`
+    /// those of `read`, whose ask rules ask.
+    Elsewhere,
+}
+
 /// What happens to a call: the rules and the mode, combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ruling {
@@ -1277,6 +1351,7 @@ pub enum Ruling {
 
 /// Decide a call under `policy` and `mode`, without side effects: the one
 /// place rules and modes meet. The [`Verdict`] is what the rules alone said.
+/// The call is judged whole ([`Policy::decide`]).
 pub fn judge(
     policy: &Policy,
     mode: Mode,
@@ -1284,7 +1359,19 @@ pub fn judge(
     args: &Value,
     root: &Path,
 ) -> (Ruling, Verdict) {
-    let verdict = policy.decide(req.tool, args, root);
+    judge_as(policy, mode, req, args, root, Runs::Child)
+}
+
+/// [`judge`], given who `runs` the call ([`Policy::decide_as`]).
+fn judge_as(
+    policy: &Policy,
+    mode: Mode,
+    req: &Request,
+    args: &Value,
+    root: &Path,
+    runs: Runs,
+) -> (Ruling, Verdict) {
+    let verdict = policy.decide_as(req.tool, args, root, runs);
     let ruling = match verdict.decision {
         Decision::Deny => Ruling::Denied,
         _ if mode == Mode::Delegate
@@ -1417,27 +1504,40 @@ fn deny_refusal(verdict: &Verdict, root: &Path) -> String {
 /// `trust` says whether the project's own allow rules count. `host` is the
 /// way to the approval reviewer's model (see [`reviewer`]); without one,
 /// nothing is reviewed.
+///
+/// `runs` says who runs the call if it may: a directory tool's is refused
+/// for what a deny rule names below its start unless its runner leaves that
+/// out ([`Runs`]).
+#[allow(clippy::too_many_arguments)]
 pub fn approve(
     settings: &mut Settings,
     root: &Path,
     mode: Mode,
     req: Request,
+    runs: Runs,
     trust: &Trust,
     host: Option<&mut reviewer::Host>,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
+    let policy = loaded(settings, trust, ui);
+    approve_under(&policy, settings, root, mode, req, trust, host, ui, runs)
+}
+
+/// The rules in force for a session's own calls. Trouble with the rule
+/// files is said once, not at every call.
+fn loaded(settings: &Settings, trust: &Trust, ui: &mut dyn Ui) -> Policy {
     let policy = Policy::load(&trust.permissions(&settings.permissions));
-    // Trouble with the rule files is said once, not at every call.
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !policy.problems.is_empty() && !WARNED.swap(true, Ordering::Relaxed) {
         for problem in &policy.problems {
             ui.info(&format!("⚠ {problem}"));
         }
     }
-    approve_with(&policy, settings, root, mode, req, trust, host, ui)
+    policy
 }
 
-/// [`approve`] under a given policy.
+/// [`approve`] under a given policy, for a call that is judged whole
+/// ([`Runs::Child`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn approve_with(
     policy: &Policy,
@@ -1449,12 +1549,38 @@ pub(crate) fn approve_with(
     host: Option<&mut reviewer::Host>,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
+    approve_under(
+        policy,
+        settings,
+        root,
+        mode,
+        req,
+        trust,
+        host,
+        ui,
+        Runs::Child,
+    )
+}
+
+/// [`approve_with`], given who `runs` the call.
+#[allow(clippy::too_many_arguments)]
+fn approve_under(
+    policy: &Policy,
+    settings: &mut Settings,
+    root: &Path,
+    mode: Mode,
+    req: Request,
+    trust: &Trust,
+    host: Option<&mut reviewer::Host>,
+    ui: &mut dyn Ui,
+    runs: Runs,
+) -> Result<(), String> {
     // An approved fetch leaves what it was approved under for the tool,
     // which judges the redirects it meets by it (see [`redirect`]).
     let fetch = redirect::subject(&req);
     let mut saved = Vec::new();
     let approved = approve_call(
-        policy, settings, root, mode, req, trust, host, ui, &mut saved,
+        policy, settings, root, mode, req, trust, host, ui, &mut saved, runs,
     );
     if let (Ok(()), Some(fetch)) = (&approved, fetch) {
         // "Always" saved a rule: it is in force for this very call too.
@@ -1476,9 +1602,10 @@ fn approve_call(
     host: Option<&mut reviewer::Host>,
     ui: &mut dyn Ui,
     saved: &mut Vec<String>,
+    runs: Runs,
 ) -> Result<(), String> {
     let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
-    let (ruling, verdict) = judge(policy, mode, &req, &args, root);
+    let (ruling, verdict) = judge_as(policy, mode, &req, &args, root, runs);
     match ruling {
         Ruling::Run => return Ok(()),
         Ruling::Denied => return Err(deny_refusal(&verdict, root)),
@@ -1489,8 +1616,10 @@ fn approve_call(
     }
     if let Some(by) = &verdict.by {
         ui.info(&format!("the rule `{}` asks before this runs", by.rule));
+        // A directory tool that would come to what the rule names: a yes
+        // is a yes to all of the call.
         for note in &verdict.notes {
-            ui.info(note);
+            ui.info(&format!("{note}: approving the call lets it read them"));
         }
     } else if verdict.decision == Decision::Ask {
         for note in &verdict.notes {
@@ -1612,7 +1741,13 @@ fn reviewed(
 fn why_asked(req: &Request, verdict: &Verdict, mode: Mode) -> String {
     let tool = req.tool;
     match &verdict.by {
-        Some(by) => format!("the permission rule `{}` asks before this runs", by.rule),
+        Some(by) => {
+            let mut why = format!("the permission rule `{}` asks before this runs", by.rule);
+            for note in &verdict.notes {
+                why.push_str(&format!(" ({note})"));
+            }
+            why
+        }
         None if verdict.decision == Decision::Ask => verdict.notes.join("; "),
         None if !req.needs_approval && mode == Mode::AskEdits => {
             format!("`{tool}` can modify files, and the ask-edits mode asks before every change")
@@ -1815,10 +1950,12 @@ pub fn run_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The lines `permissions check` prints.
+/// The lines `permissions check` prints: what comes of the call when the
+/// session makes it itself — so with what its rules leave out of a
+/// directory tool's search ([`screen`]) rather than a refusal for it.
 fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path) -> Vec<String> {
     let tool = req.tool;
-    let (ruling, verdict) = judge(policy, mode, req, args, root);
+    let (ruling, verdict) = judge_as(policy, mode, req, args, root, Runs::Here);
     let decision = match ruling {
         Ruling::Denied | Ruling::Planning => "deny",
         Ruling::Ask => "ask",
@@ -1834,7 +1971,7 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
         None => format!("rule:     none — `{tool}` runs without asking by default"),
     });
     // The mode is only worth a line when it is what decided.
-    let (unmoded, _) = judge(policy, Mode::default(), req, args, root);
+    let (unmoded, _) = judge_as(policy, Mode::default(), req, args, root, Runs::Here);
     if ruling != unmoded {
         out.push(format!(
             "mode:     {mode} — {}",
@@ -1850,6 +1987,16 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
         ));
     }
     out.extend(verdict.notes.iter().map(|n| format!("  {n}")));
+    // What a search that runs is kept from.
+    if matches!(ruling, Ruling::Run | Ruling::Ask)
+        && let Some(screen) = policy.screen(tool, args, root, mode)
+    {
+        out.extend(
+            screen
+                .rules()
+                .map(|rule| format!("  leaves out the paths {rule} names")),
+        );
+    }
     // What plan mode holds against a command the rules cover.
     if mode == Mode::Plan
         && tool == "bash"
@@ -2556,6 +2703,127 @@ mod tests {
         );
     }
 
+    /// What the rules say to a session that runs the call itself, under
+    /// their screen.
+    fn screened(policy: &Policy, tool: &str, path: Option<&str>) -> Decision {
+        let mut args = json!({ "pattern": "x" });
+        if let Some(path) = path {
+            args["path"] = json!(path);
+        }
+        let root = Path::new(ROOT);
+        policy.decide_as(tool, &args, root, Runs::Here).decision
+    }
+
+    #[test]
+    fn a_search_its_session_runs_is_refused_only_where_it_starts() {
+        let p = policy(
+            &[],
+            &["tree(docs/internal)"],
+            &[
+                "grep(secrets/**)",
+                "grep(*.pem)",
+                "ls(.env*)",
+                "glob(/etc/**)",
+            ],
+        );
+        // Judged whole — for somebody else to run — a search is refused for
+        // what it would come to: every search of a directory, under a rule
+        // that names a file in any.
+        for start in [None, Some("src"), Some("src/deep")] {
+            assert_eq!(walk(&p, "grep", start), Deny, "{start:?}");
+            // Run under the screen of the same rules, it is not: the screen
+            // leaves those paths out.
+            assert_eq!(screened(&p, "grep", start), NoRule, "{start:?}");
+        }
+        assert_eq!(screened(&p, "ls", Some("src")), NoRule);
+        assert_eq!(screened(&p, "glob", Some("/")), NoRule);
+        // `secrets/**` is what is in `secrets`: a search of the directory
+        // itself runs, and finds all of it left out.
+        assert_eq!(screened(&p, "grep", Some("secrets")), NoRule);
+        // Pointed at what a rule names, it is refused either way.
+        for decide in [walk, screened] {
+            assert_eq!(decide(&p, "grep", Some("secrets/keys")), Deny);
+            assert_eq!(decide(&p, "grep", Some("certs/server.pem")), Deny);
+            assert_eq!(decide(&p, "ls", Some(".env.d")), Deny);
+            assert_eq!(decide(&p, "glob", Some("/etc/ssl")), Deny);
+            // An ask rule asks for what the call would come to, once.
+            assert_eq!(decide(&p, "tree", None), Ask);
+            assert_eq!(decide(&p, "tree", Some("docs")), Ask);
+            assert_eq!(decide(&p, "tree", Some("src")), NoRule);
+        }
+        // A rule for the whole tool, or one written for the arguments,
+        // names no path to leave out: it refuses the call.
+        let p = policy(&[], &[], &["tree", "grep(*\"path\":\"vendor*)"]);
+        assert_eq!(screened(&p, "tree", None), Deny);
+        let args = json!({"pattern": "x", "path": "vendor/a"});
+        let root = Path::new(ROOT);
+        assert_eq!(p.decide_as("grep", &args, root, Runs::Here).decision, Deny);
+        // Allow rules are read as ever, and deny still comes first.
+        let p = policy(&["grep(src/**)"], &["grep(src/gen/**)"], &["grep(*.pem)"]);
+        assert_eq!(screened(&p, "grep", Some("src/lib")), Allow);
+        assert_eq!(screened(&p, "grep", Some("src")), Ask);
+        assert_eq!(screened(&p, "grep", Some("src/a.pem")), Deny);
+    }
+
+    /// `grep` shows what files hold: `read`'s rules hold for the path it is
+    /// pointed at, whoever runs it. (Below that path, the screen of whoever
+    /// runs it leaves the files out — see `screen`.)
+    #[test]
+    fn grep_is_not_pointed_at_what_read_may_not_open() {
+        let p = policy(&[], &["read(*.key)"], &["read(.env*)", "read(vault/**)"]);
+        for decide in [walk, screened] {
+            assert_eq!(decide(&p, "grep", Some(".env")), Deny);
+            assert_eq!(decide(&p, "grep", Some("web/.env.local")), Deny);
+            assert_eq!(decide(&p, "grep", Some("vault/a")), Deny);
+            assert_eq!(decide(&p, "grep", Some("id.key")), Ask);
+            // From above, the search is not refused for it: under
+            // `deny = ["read(.env*)"]` that would be every search.
+            assert_eq!(decide(&p, "grep", None), NoRule);
+            assert_eq!(decide(&p, "grep", Some("vault")), NoRule);
+            assert_eq!(decide(&p, "grep", Some("src")), NoRule);
+            // Names are not contents.
+            for tool in ["glob", "ls", "tree"] {
+                assert_eq!(decide(&p, tool, Some("vault/a")), NoRule, "{tool}");
+            }
+        }
+        // The refusal names `read`'s rule, as a refused `read` would.
+        let root = Path::new(ROOT);
+        let verdict = p.decide("grep", &json!({"pattern": "x", "path": ".env"}), root);
+        assert_eq!(verdict.by.as_ref().unwrap().rule, "read(.env*)");
+        assert!(verdict.notes.is_empty(), "{:?}", verdict.notes);
+        let refusal = deny_refusal(&verdict, root);
+        assert!(refusal.contains("`read(.env*)`"), "{refusal}");
+        assert!(refusal.contains("do not retry it in another form"));
+        // Run by something that leaves nothing out, the search is refused —
+        // or asks — for what it would come to as well.
+        let p = policy(&[], &["read(*.key)"], &["read(vault/**)"]);
+        let outside = |path: Option<&str>| {
+            let mut args = json!({ "pattern": "x" });
+            if let Some(path) = path {
+                args["path"] = json!(path);
+            }
+            p.decide_as("grep", &args, root, Runs::Elsewhere)
+        };
+        assert_eq!(outside(None).decision, Deny);
+        assert_eq!(
+            outside(Some("vault")).notes,
+            ["`grep` from `vault` would reach paths the rule names"]
+        );
+        assert_eq!(outside(Some("src")).decision, Ask);
+        assert_eq!(outside(Some("src/a.key")).decision, Ask);
+        for tool in ["glob", "ls", "tree"] {
+            let verdict = p.decide_as(tool, &json!({"pattern": "x"}), root, Runs::Elsewhere);
+            assert_eq!(verdict.decision, NoRule, "{tool}");
+        }
+        // A rule for all of `read` names no path.
+        let p = policy(&[], &["read"], &["read"]);
+        assert_eq!(walk(&p, "grep", Some(".env")), NoRule);
+        // `grep`'s own allow rule does not lift `read`'s deny.
+        let p = policy(&["grep"], &[], &["read(.env*)"]);
+        assert_eq!(walk(&p, "grep", Some(".env")), Deny);
+        assert_eq!(walk(&p, "grep", Some("src")), Allow);
+    }
+
     #[test]
     fn a_walk_is_allowed_when_all_it_reads_is_covered() {
         let p = policy(
@@ -3025,6 +3293,38 @@ mod tests {
         fn bash(&mut self, command: &str, ui: &mut Scripted) -> Result<(), String> {
             self.call("bash", json!({ "command": command }), true, ui)
         }
+
+        /// A call of a tool that runs unasked, decided as for a session
+        /// that then runs it itself: under the screen of its rules.
+        fn own(&mut self, tool: &str, args: Value, ui: &mut Scripted) -> Result<(), String> {
+            let policy = Policy::new(
+                &self.trust.permissions(&self.settings.permissions),
+                &Permissions::default(),
+                Some(PathBuf::from(HOME)),
+            );
+            let arguments = args.to_string();
+            let req = Request {
+                tool,
+                arguments: &arguments,
+                needs_approval: false,
+                hook_allowed: false,
+                hooks: None,
+                mutates: modifies(tool, &args),
+            };
+            let (dir, mode, trust) = (&self.dir, self.mode, &self.trust);
+            let settings = &mut self.settings;
+            approve_under(
+                &policy,
+                settings,
+                dir,
+                mode,
+                req,
+                trust,
+                None,
+                ui,
+                Runs::Here,
+            )
+        }
     }
 
     impl Drop for Gate {
@@ -3045,6 +3345,52 @@ mod tests {
         assert!(gate.bash("rm x", &mut ui).is_err());
         assert!(gate.bash("ls", &mut ui).is_ok());
         assert_eq!(ui.asked, 0);
+    }
+
+    #[test]
+    fn a_search_is_refused_whole_only_for_somebody_else_to_run() {
+        let rules = perms(&[], &["tree(docs/**)"], &["grep(*.pem)", "read(.env*)"]);
+        let mut gate = Gate::new("screened", rules);
+        let mut ui = Scripted::new(|| Approval::Once);
+        let search = json!({"pattern": "x"});
+        // Decided for a call that runs elsewhere (a subagent's, a CLI
+        // backend's own tool): refused for what it would come to.
+        let err = gate
+            .call("grep", search.clone(), false, &mut ui)
+            .unwrap_err();
+        assert!(
+            err.contains("`grep` from `.` would reach paths the rule names"),
+            "{err}"
+        );
+        // Decided for the session that runs it: it runs, and the screen
+        // leaves the paths out. In every mode that runs a search.
+        for mode in [Mode::Plan, Mode::AskEdits, Mode::AutoEdit, Mode::Yolo] {
+            gate.mode = mode;
+            assert_eq!(gate.own("grep", search.clone(), &mut ui), Ok(()), "{mode}");
+        }
+        gate.mode = Mode::AutoEdit;
+        // Pointed at what a rule names — `grep`'s or `read`'s — it is
+        // refused, and nobody is asked.
+        for path in ["certs/a.pem", ".env"] {
+            let at = json!({"pattern": "x", "path": path});
+            let err = gate.own("grep", at, &mut ui).unwrap_err();
+            assert!(
+                err.starts_with("error: refused by the permission rule"),
+                "{err}"
+            );
+        }
+        assert_eq!(ui.asked, 0);
+        // An ask rule asks once for the call, and says what a yes covers.
+        assert_eq!(gate.own("tree", json!({}), &mut ui), Ok(()));
+        assert_eq!(ui.asked, 1);
+        assert_eq!(
+            ui.infos,
+            [
+                "the rule `tree(docs/**)` asks before this runs",
+                "`tree` from `.` would reach paths the rule names: approving the call lets it \
+                 read them",
+            ]
+        );
     }
 
     #[test]
@@ -4149,6 +4495,49 @@ mod tests {
                 "rule:     none — `write` runs without asking by default"
             ]
         );
+    }
+
+    #[test]
+    fn check_says_what_a_search_leaves_out() {
+        let p = policy(
+            &[],
+            &["read(*.key)", "tree(docs/**)"],
+            &["grep(*.pem)", "read(.env*)", "ls(build)"],
+        );
+        let root = Path::new(ROOT);
+        let run = |tool: &str, args: Value| {
+            let arguments = args.to_string();
+            let req = Request {
+                tool,
+                arguments: &arguments,
+                needs_approval: false,
+                mutates: false,
+                hook_allowed: false,
+                hooks: None,
+            };
+            explain(&p, Mode::AutoEdit, &req, &args, root)
+        };
+        // The search runs, and the rules it is kept from are named.
+        assert_eq!(
+            run("grep", json!({"pattern": "x"})),
+            [
+                "decision: allow",
+                "rule:     none — `grep` runs without asking by default",
+                "  leaves out the paths `grep(*.pem)` (project, /work/proj/atelier.toml) names",
+                "  leaves out the paths `read(.env*)` (project, /work/proj/atelier.toml) names",
+                "  leaves out the paths `read(*.key)` (project, /work/proj/atelier.toml) names",
+            ]
+        );
+        assert_eq!(run("ls", json!({})).len(), 3);
+        assert_eq!(run("glob", json!({"pattern": "*"})).len(), 2);
+        // An ask rule that reaches below the start asks, and says so.
+        let out = run("tree", json!({}));
+        assert_eq!(out[0], "decision: ask");
+        assert_eq!(out[2], "  `tree` from `.` would reach paths the rule names");
+        // Pointed at what a rule names: refused, with nothing to leave out.
+        let out = run("grep", json!({"pattern": "x", "path": "a.pem"}));
+        assert_eq!(out[0], "decision: deny");
+        assert_eq!(out.len(), 2, "{out:?}");
     }
 
     #[test]
