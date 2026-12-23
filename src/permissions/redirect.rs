@@ -25,6 +25,22 @@
 //! a session's loop) follows nothing: it stops at the first redirect and
 //! says where it leads, which is always sound.
 //!
+//! # The same resource
+//!
+//! One kind of redirect names no new address in any sense that matters: the
+//! one that sends a fetch to the *same resource* — the same host, path and
+//! query — over `https` where it was asked over `http` (both on their
+//! default ports), or with one `/` more or less at the end of the path
+//! ([`same_resource`]). The approval the fetch has was for that resource,
+//! and such a hop is followed under it without asking again
+//! (`follows_unasked` in the parent module, which is where the rules have
+//! their say: a deny rule that names the new address refuses it, and an ask
+//! rule that names it asks unless it asked about the address before).
+//!
+//! A `www.` more or less is *not* that: `example.com` and `www.example.com`
+//! are two hosts, which may be two servers. (`domain:example.com` in a rule
+//! covers both; an answer at the prompt covers the one that was shown.)
+//!
 //! # The call a hop amounts to
 //!
 //! [`hop`] builds its arguments: the call's own, with `url` the address the
@@ -120,6 +136,84 @@ pub const FORGED: &str = "error: `redirected_from` is not an argument of web_fet
 /// is not a call the model made.
 pub fn told(from: &str, to: &str) -> String {
     format!("a redirect met by a fetch that was approved: {from} redirects to {to}")
+}
+
+/// Whether a redirect from `from` to `to` — absolute `http(s)` URLs — stays
+/// with the same resource (see the module docs): the same host, path and
+/// query, reached over `https` instead of `http` on the default ports, or
+/// with one trailing `/` more or less in the path, or both. Credentials in
+/// either address are not part of the comparison. Never `https` to `http`,
+/// never another host or port, never another query.
+pub fn same_resource(from: &str, to: &str) -> bool {
+    let (Some(a), Some(b)) = (Address::of(from), Address::of(to)) else {
+        return false;
+    };
+    if a.host != b.host || a.query != b.query {
+        return false;
+    }
+    let upgraded = a.scheme == "http" && b.scheme == "https";
+    let same_port = match upgraded {
+        // Another port is another service: the defaults, or nothing.
+        true => a.port.is_none() && b.port.is_none(),
+        false => a.scheme == b.scheme && a.port == b.port,
+    };
+    let slashed = a.path != b.path;
+    let one_slash =
+        |short: &str, long: &str| long.strip_suffix('/').is_some_and(|rest| rest == short);
+    same_port
+        && (!slashed || one_slash(a.path, b.path) || one_slash(b.path, a.path))
+        && (upgraded || slashed)
+}
+
+/// An `http(s)` URL in the pieces [`same_resource`] compares.
+struct Address<'a> {
+    /// Lower case.
+    scheme: String,
+    /// Lower case, without credentials or port.
+    host: String,
+    /// The port, when it is not the scheme's default.
+    port: Option<&'a str>,
+    /// Never empty: no path is `/`.
+    path: &'a str,
+    /// With its `?`, or empty.
+    query: &'a str,
+}
+
+impl<'a> Address<'a> {
+    fn of(url: &'a str) -> Option<Self> {
+        let (scheme, after) = url.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        let default = match scheme.as_str() {
+            "http" => "80",
+            "https" => "443",
+            _ => return None,
+        };
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let (authority, rest) = after.split_at(end);
+        let rest = rest.split('#').next().unwrap_or("");
+        let (path, query) = match rest.find('?') {
+            Some(at) => rest.split_at(at),
+            None => (rest, ""),
+        };
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        // A colon inside the brackets of an IPv6 address is no port.
+        let (host, port) = match host.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => (host, Some(port)),
+            _ => (host, None),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(Address {
+            scheme,
+            host: host.to_ascii_lowercase(),
+            port: port.filter(|port| !port.is_empty() && *port != default),
+            path: if path.is_empty() { "/" } else { path },
+            query,
+        })
+    }
 }
 
 /// Whether the rules and the HTTP client read the same host off `target`:
@@ -224,6 +318,66 @@ mod tests {
         let odd = json!({"url": "https://a.test/", "redirected_from": 1});
         assert!(marked("web_fetch", &odd));
         assert_eq!(of("web_fetch", &odd), None);
+    }
+
+    #[test]
+    fn the_same_resource_is_an_upgrade_or_a_trailing_slash() {
+        for (from, to) in [
+            // `http` to `https`, on the default ports.
+            ("http://example.com/docs", "https://example.com/docs"),
+            ("http://example.com", "https://example.com/"),
+            (
+                "http://example.com:80/a?b=1",
+                "https://example.com:443/a?b=1",
+            ),
+            ("http://Example.COM/a", "https://example.com/a"),
+            ("http://[::1]/a", "https://[::1]/a"),
+            // One trailing slash, either way; the port stays what it was.
+            ("https://example.com/docs", "https://example.com/docs/"),
+            ("https://example.com/docs/", "https://example.com/docs"),
+            ("http://127.0.0.1:8080/docs", "http://127.0.0.1:8080/docs/"),
+            (
+                "http://example.com/docs?x=1",
+                "http://example.com/docs/?x=1",
+            ),
+            // Both at once.
+            ("http://example.com/docs", "https://example.com/docs/"),
+            // Credentials are not part of the address.
+            ("http://example.com/a", "https://me:pw@example.com/a"),
+            ("http://example.com/a#top", "https://example.com/a"),
+        ] {
+            assert!(same_resource(from, to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            // Not a redirect at all.
+            ("https://example.com/a", "https://example.com/a"),
+            // Down to `http`.
+            ("https://example.com/a", "http://example.com/a"),
+            // Another host — `www.` included — or another port.
+            ("http://example.com/a", "https://www.example.com/a"),
+            ("https://www.example.com/a", "https://example.com/a"),
+            ("http://example.com/a", "https://example.org/a"),
+            ("http://example.com/a", "https://example.com.evil.test/a"),
+            ("http://example.com:8080/a", "https://example.com:8443/a"),
+            ("http://example.com:8080/a", "https://example.com/a"),
+            ("http://example.com/a", "https://example.com:8443/a"),
+            ("http://example.com:8080/a", "http://example.com:8081/a/"),
+            ("http://[::1]:8080/a", "https://[::1]/a"),
+            // Another path, or another query.
+            ("http://example.com/a", "https://example.com/b"),
+            ("http://example.com/a", "https://example.com/a//"),
+            ("http://example.com/a", "https://example.com/a/b"),
+            ("http://example.com/a", "https://example.com/A"),
+            ("http://example.com/a?x=1", "https://example.com/a?x=2"),
+            ("http://example.com/a", "https://example.com/a?x=1"),
+            ("http://example.com/a?x=1", "http://example.com/a?x=1/"),
+            // Not addresses this tool fetches.
+            ("http://example.com/a", "ftp://example.com/a"),
+            ("example.com/a", "https://example.com/a"),
+            ("http:///a", "https:///a"),
+        ] {
+            assert!(!same_resource(from, to), "{from} -> {to}");
+        }
     }
 
     #[test]

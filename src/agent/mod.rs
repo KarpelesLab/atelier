@@ -4714,6 +4714,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A redirect that keeps the fetch with the resource it was approved
+    /// for — here, one trailing slash more — is followed under that
+    /// approval: one prompt, and none where nobody could answer a second.
+    #[test]
+    fn a_redirect_to_the_same_resource_follows_under_the_first_approval() {
+        let (base, asked) = redirecting("/start/");
+        let start = format!("{base}/start");
+        let landed = format!("HTTP 200 OK [redirected to {start}/]\n\nlanded on /start/");
+        let (mut session, root) = scratch_session("same-resource");
+        session.set_mode(Mode::AutoEdit);
+        let mut ui = Prompted::answering("y");
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        assert_eq!(
+            ui.prompts,
+            [("web_fetch".to_string(), json!({ "url": start }))]
+        );
+        assert_eq!(*asked.lock().unwrap(), ["/start", "/start/"]);
+        // With a rule for the first address alone and nobody to ask.
+        session.settings.permissions.allow = vec!["web_fetch(*/start)".to_string()];
+        let mut ui = Prompted {
+            absent: true,
+            ..Prompted::default()
+        };
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        assert!(ui.prompts.is_empty());
+        // A deny rule on the new address still refuses it.
+        session.settings.permissions.deny = vec!["web_fetch(*/start/)".to_string()];
+        let out = fetch(&mut session, &start, &mut ui);
+        assert!(
+            out.contains("was not followed: refused by the permission rule `web_fetch(*/start/)`"),
+            "{out}"
+        );
+
+        // `https` for `http` is the same resource on the default ports
+        // only: on another port it is another service, and asked about.
+        let (base, asked) = redirecting("https://{me}/start");
+        let start = format!("{base}/start");
+        session.settings.permissions = Default::default();
+        let mut ui = Prompted::answering("yn");
+        let out = fetch(&mut session, &start, &mut ui);
+        assert!(
+            out.contains("was not followed: the user refused it"),
+            "{out}"
+        );
+        assert_eq!(ui.prompts.len(), 2);
+        assert_eq!(
+            ui.prompts[1].1,
+            json!({ "url": start.replace("http://", "https://"), "redirected_from": start })
+        );
+        assert_eq!(*asked.lock().unwrap(), ["/start"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The session's hooks, as a trusted project's `[[hooks]]` would be.
     #[cfg(unixlike)]
     fn set_hooks(session: &mut Session, root: &std::path::Path, hooks: &[(&str, &str)]) {

@@ -415,10 +415,30 @@ Who is asked, in the third case, is who would be asked about a call:
   the reviewer does), and the error says that nobody could be asked.
 
 So answering *once* at a prompt approves the URL you were shown and no
-other: `http://example.com/docs` redirecting to `https://example.com/docs`
-brings a second prompt, for that address. An allow rule
-(`web_fetch(domain:example.com)`, `web_fetch(https://docs.rs/*)`) covers
-redirects exactly as far as it covers URLs.
+other: `https://example.com/docs` redirecting to
+`https://cdn.example.net/docs` brings a second prompt, for that address. An
+allow rule (`web_fetch(domain:example.com)`, `web_fetch(https://docs.rs/*)`)
+covers redirects exactly as far as it covers URLs.
+
+**The same resource.** Two kinds of redirect are followed under the approval
+the fetch already has, without asking again, because they name the resource
+that was approved and not another:
+
+- **`http` to `https`** on the same host, path and query, both on their
+  default ports: `http://example.com/docs` to `https://example.com/docs`.
+- **A trailing slash** more or less on the same scheme, host, port and
+  query: `https://example.com/docs` to `https://example.com/docs/`.
+
+(Or both at once.) The rules keep their say on the new address: a **deny**
+rule that names it refuses the redirect, and an **ask** rule that names it
+asks — unless it is the rule that already named the address the redirect
+comes from, which was decided under it. `pre_tool` hooks are run for it as
+for any redirect. Nothing else counts as the same resource: not `https` to
+`http`, not another port (`http://example.com:8080/` to
+`https://example.com:8443/` is another service), not another path or query,
+and not a `www.` more or less — `example.com` and `www.example.com` are two
+hosts. A `domain:example.com` rule covers both; an answer at the prompt
+covers the one you were shown.
 
 `redirected_from` is written by the fetch, never by a model: a `web_fetch`
 call that carries it is refused, so a call cannot pass itself off as a
@@ -434,7 +454,9 @@ What is judged is where the redirect leads, not what the server wrote:
   redirecting to `http://example.com/a` is judged as the `http://` URL:
   `web_fetch(domain:example.com)` allows it (a `domain:` rule says nothing
   of the scheme), `web_fetch(https://example.com/*)` does not, and
-  `deny = ["web_fetch(http://*)"]` refuses it.
+  `deny = ["web_fetch(http://*)"]` refuses it. (The other way — `http` to
+  `https` — is [the same resource](#redirects) unless a rule says
+  otherwise.)
 - An address that is not `http(s)` (`ftp:`, `file:`, `javascript:`), or
   that is not one at all (no host, a space or a backslash in it), ends the
   fetch with an error, as do an address the fetch has already been through
@@ -607,6 +629,16 @@ decision: allow
 rule:     none — `grep` runs without asking by default
   leaves out the paths `grep(*.pem)` (project, /work/proj/atelier.toml) names
   leaves out the paths `read(.env*)` (project, /work/proj/atelier.toml) names
+```
+
+A [redirect](#redirects) is checked as the call it amounts to, with
+`redirected_from`:
+
+```console
+$ atelier permissions check --tool web_fetch --args '{"url": "https://example.com/docs", "redirected_from": "http://example.com/docs"}'
+decision: allow
+rule:     none — `web_fetch` asks by default
+  a redirect to the same resource (`https` for `http`, or a trailing `/`): followed under the approval of the address it comes from
 ```
 
 `/permissions` in a session lists the rules in force, by source, and says

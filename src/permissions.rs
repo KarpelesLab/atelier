@@ -1388,6 +1388,11 @@ fn judge_as(
         }
         Decision::Allow => Ruling::Run,
         Decision::Ask if mode == Mode::Yolo => Ruling::Run,
+        // A redirect that stays with the resource its fetch was approved
+        // for goes ahead under that approval.
+        Decision::Ask | Decision::Default if follows_unasked(policy, req, args, root, &verdict) => {
+            Ruling::Run
+        }
         Decision::Ask => Ruling::Ask,
         Decision::Default => {
             // `ask-edits`: a modifying tool asks even where confinement
@@ -1401,6 +1406,34 @@ fn judge_as(
         }
     };
     (ruling, verdict)
+}
+
+/// Whether a call the rules do not allow outright is a redirect that needs
+/// no asking about: one that keeps its fetch with the same resource (see
+/// [`redirect::same_resource`]), where the rules have nothing new to say of
+/// the address — no rule names it, or the ask rule that does is the one
+/// that named the address it comes from, under which that one was decided.
+/// (A deny rule has refused the call before this is asked.)
+fn follows_unasked(
+    policy: &Policy,
+    req: &Request,
+    args: &Value,
+    root: &Path,
+    verdict: &Verdict,
+) -> bool {
+    let Some((from, to)) = redirect::of(req.tool, args) else {
+        return false;
+    };
+    if !redirect::same_resource(from, to) {
+        return false;
+    }
+    let Some(asks) = &verdict.by else {
+        return true;
+    };
+    let mut origin = args.clone();
+    origin["url"] = Value::from(from);
+    let before = policy.decide(req.tool, &origin, root);
+    before.decision == Decision::Ask && before.by.as_ref() == Some(asks)
 }
 
 /// What plan mode makes of a `bash` call.
@@ -1967,6 +2000,14 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
         ));
     }
     out.extend(verdict.notes.iter().map(|n| format!("  {n}")));
+    // A redirect that is followed for where it comes from.
+    if ruling == Ruling::Run && follows_unasked(policy, req, args, root, &verdict) {
+        out.push(
+            "  a redirect to the same resource (`https` for `http`, or a trailing `/`): followed \
+             under the approval of the address it comes from"
+                .to_string(),
+        );
+    }
     // What a search that runs is kept from.
     if matches!(ruling, Ruling::Run | Ruling::Ask)
         && let Some(screen) = policy.screen(tool, args, root, mode)
@@ -4113,6 +4154,130 @@ mod tests {
         );
         assert_eq!(gate.call("web_fetch", elsewhere, true, &mut no), Ok(()));
         assert_eq!(no.asked, 1);
+    }
+
+    /// A redirect that only moves the fetch to the same resource — `https`
+    /// for `http`, a trailing slash — is followed under the approval the
+    /// address it comes from got. The rules keep their say on the new
+    /// address.
+    #[test]
+    fn a_redirect_to_the_same_resource_is_not_asked_about() {
+        let hop = |from: &str, to: &str| -> Value {
+            let hop = redirect::hop(&json!({ "url": from }), from, to, "GET");
+            serde_json::from_str(&hop).unwrap()
+        };
+        let upgrade = hop("http://example.com/docs", "https://example.com/docs");
+        let slash = hop("https://example.com/docs", "https://example.com/docs/");
+        let www = hop("http://example.com/docs", "https://www.example.com/docs");
+
+        // No rule at all: nobody is asked, in any mode — and nobody need
+        // be there.
+        let mut gate = Gate::new("same-resource", Permissions::default());
+        let mut ui = Scripted::new(|| Approval::Deny);
+        for mode in [Mode::Plan, Mode::AskEdits, Mode::AutoEdit, Mode::Yolo] {
+            gate.mode = mode;
+            assert_eq!(
+                gate.call("web_fetch", upgrade.clone(), true, &mut ui),
+                Ok(())
+            );
+            assert_eq!(gate.call("web_fetch", slash.clone(), true, &mut ui), Ok(()));
+        }
+        assert_eq!(ui.asked, 0);
+        gate.mode = Mode::AutoEdit;
+        let none = policy(&[], &[], &[]);
+        let unattended = |policy: &Policy, args: &Value| {
+            let arguments = args.to_string();
+            let req = Request {
+                tool: "web_fetch",
+                arguments: &arguments,
+                needs_approval: true,
+                mutates: false,
+                hook_allowed: false,
+                hooks: None,
+            };
+            let (root, mode) = (Path::new(ROOT), Mode::AutoEdit);
+            approve_unattended(policy, root, mode, &req, "error: nobody", None, &mut |_| {})
+        };
+        assert_eq!(unattended(&none, &upgrade), Ok(()));
+        assert_eq!(unattended(&none, &slash), Ok(()));
+        // Another host is another address — `www.` included.
+        assert_eq!(
+            gate.call("web_fetch", www.clone(), true, &mut ui)
+                .unwrap_err(),
+            DENIED
+        );
+        assert_eq!(ui.asked, 1);
+        assert_eq!(unattended(&none, &www).unwrap_err(), "error: nobody");
+        // So is the same address without the mark: a call.
+        let call = json!({"url": "https://example.com/docs"});
+        assert_eq!(
+            gate.call("web_fetch", call, true, &mut ui).unwrap_err(),
+            DENIED
+        );
+        assert_eq!(ui.asked, 2);
+
+        // A deny rule that names the new address refuses it.
+        let denying = perms(&[], &[], &["web_fetch(https://example.com/*)"]);
+        let mut gate = Gate::new("same-resource-deny", denying);
+        let err = gate
+            .call("web_fetch", upgrade.clone(), true, &mut ui)
+            .unwrap_err();
+        assert!(err.contains("`web_fetch(https://example.com/*)`"), "{err}");
+
+        // An ask rule that named the address the redirect comes from has
+        // asked already, about this resource: it does not ask again.
+        let asking = perms(&[], &["web_fetch(domain:example.com)"], &[]);
+        let mut gate = Gate::new("same-resource-ask", asking);
+        let mut ui = Scripted::new(|| Approval::Deny);
+        assert_eq!(
+            gate.call("web_fetch", upgrade.clone(), true, &mut ui),
+            Ok(())
+        );
+        assert_eq!(gate.call("web_fetch", slash.clone(), true, &mut ui), Ok(()));
+        assert_eq!(ui.asked, 0);
+        // One that names the new address alone asks.
+        for rule in ["web_fetch(https://*)", "web_fetch(*/docs/)"] {
+            let mut gate = Gate::new("same-resource-news", perms(&[], &[rule], &[]));
+            let mut ui = Scripted::new(|| Approval::Once);
+            let hop = if rule.contains("https") {
+                &upgrade
+            } else {
+                &slash
+            };
+            assert_eq!(gate.call("web_fetch", hop.clone(), true, &mut ui), Ok(()));
+            assert_eq!(ui.asked, 1, "{rule}");
+            assert_eq!(
+                ui.infos[0],
+                format!("the rule `{rule}` asks before this runs")
+            );
+        }
+    }
+
+    #[test]
+    fn check_says_when_a_redirect_is_followed_for_where_it_comes_from() {
+        let p = policy(&[], &[], &[]);
+        let args = json!({
+            "url": "https://example.com/docs",
+            "redirected_from": "http://example.com/docs",
+        });
+        let arguments = args.to_string();
+        let req = Request {
+            tool: "web_fetch",
+            arguments: &arguments,
+            needs_approval: true,
+            mutates: false,
+            hook_allowed: false,
+            hooks: None,
+        };
+        assert_eq!(
+            explain(&p, Mode::AutoEdit, &req, &args, Path::new(ROOT)),
+            [
+                "decision: allow",
+                "rule:     none — `web_fetch` asks by default",
+                "  a redirect to the same resource (`https` for `http`, or a trailing `/`): \
+                 followed under the approval of the address it comes from",
+            ]
+        );
     }
 
     #[test]

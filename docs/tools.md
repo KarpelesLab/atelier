@@ -747,6 +747,10 @@ is sent there:
 - A hop an allow rule covers (in `yolo`: any hop no deny rule matches) is
   followed. The status line then says where the body came from:
   `HTTP 200 OK [redirected to https://example.com/docs/]`.
+- So is a hop to [the same resource](permissions.md#redirects) — `https`
+  for `http` on the default ports, or a trailing slash more or less —
+  unless a deny rule names the new address, or an ask rule that did not
+  name the old one.
 - A hop a deny rule matches ends the call with an error naming both
   addresses and the rule.
 - Any other hop is asked about while the fetch waits — at the approval
