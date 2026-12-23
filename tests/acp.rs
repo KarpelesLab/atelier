@@ -2050,6 +2050,20 @@ fn a_saved_session_in_another_directory_is_loaded_beside_the_first() {
         SESSION_LIMIT,
     );
     assert_eq!(again["data"]["sessionId"], id);
+    // And not deleted while it is open, by either of its ids.
+    let listed = client.sessions(&second);
+    let conversation = listed[0]["_meta"]["atelier"]["conversation"].clone();
+    assert_ne!(conversation, json!(id));
+    for held in [json!(id), conversation] {
+        let refused = client.err(
+            "session/delete",
+            json!({"sessionId": held}),
+            INVALID_REQUEST,
+        );
+        let why = refused["message"].as_str().unwrap();
+        assert!(why.contains("close it before deleting it"), "{refused}");
+    }
+    assert_eq!(client.sessions(&second).len(), 1);
 
     assert_eq!(
         client.ok("session/close", json!({"sessionId": id})),

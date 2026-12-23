@@ -553,8 +553,10 @@ impl Shared {
     /// `session/delete`: forget a saved conversation, looked for in
     /// [`known_dirs`](Self::known_dirs) — the request names no directory.
     /// One that is not there is as gone as the client wants it; one that a
-    /// session of this connection holds is not deleted (it would be saved
-    /// again at its next prompt): it is closed first.
+    /// session of this connection holds — this process's, or a child's
+    /// asked for by atelier's id (by the session's own, the child is asked)
+    /// — is not deleted (it would be saved again at its next prompt): it is
+    /// closed first.
     fn delete(&self, id: &Id, params: &Value) -> Result<Accepted, Failure> {
         let Some(asked) = params["sessionId"].as_str() else {
             return Err(Failure::params("\"sessionId\" must be a string"));
@@ -565,19 +567,25 @@ impl Shared {
             );
             Failure::new(rpc::code::INVALID_REQUEST, why)
         };
-        let (open, conversation) = {
+        // What the sessions of this connection hold: by their ids, and for
+        // this process's by the conversation's too (a session that was
+        // never prompted has none, and is open all the same).
+        let mut open = self.relay.sessions();
+        {
             let state = lock(&self.state);
-            let open = matches!(&state.session, Opened::Yes(open) if open == asked);
-            (open, state.conversation.clone())
-        };
-        if open {
-            return Err(in_use(asked));
+            if let Opened::Yes(session) = &state.session {
+                if session == asked {
+                    return Err(in_use(asked));
+                }
+                open.push(session.clone());
+            }
+            open.extend(state.conversation.clone());
         }
         let dirs = self.known_dirs();
         let (wire, id, asked) = (Arc::clone(&self.wire), id.clone(), asked.to_string());
         std::thread::spawn(move || {
             for dir in &dirs {
-                match saved::delete(dir, &asked, conversation.as_deref()) {
+                match saved::delete(dir, &asked, &open) {
                     Ok(saved::Deleted::Unknown) => {}
                     Ok(saved::Deleted::Gone) => break,
                     Ok(saved::Deleted::Open) => return wire.fail(&id, in_use(&asked)),

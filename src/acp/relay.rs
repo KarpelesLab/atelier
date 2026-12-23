@@ -145,6 +145,13 @@ impl Relay {
         Some(lock(&child.session).clone())
     }
 
+    /// The ids of the sessions the children have open.
+    pub(super) fn sessions(&self) -> Vec<String> {
+        let children = lock(&self.children);
+        let open = children.iter().filter_map(|c| lock(&c.session).clone());
+        open.collect()
+    }
+
     /// Start a child for the request `method` — `session/new`, or
     /// `session/load` or `session/resume` — (`id`, `params` as the client
     /// sent them) in `dir`, and hand it `initialize` (the client's, as it

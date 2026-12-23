@@ -167,14 +167,17 @@ pub(super) enum Deleted {
     Open,
 }
 
-/// Forget the conversation of `dir` a client means by `session`, unless it
-/// is `open` — the one a session of this connection holds, which would save
-/// it again at its next prompt.
-pub(super) fn delete(dir: &Path, session: &str, open: Option<&str>) -> anyhow::Result<Deleted> {
+/// Forget the conversation of `dir` a client means by `session`, unless a
+/// session of this connection holds it — one of `open`, each by either of
+/// its ids — which would save it again at its next prompt.
+pub(super) fn delete(dir: &Path, session: &str, open: &[String]) -> anyhow::Result<Deleted> {
     let Some(id) = find(dir, session) else {
         return Ok(Deleted::Unknown);
     };
-    if open == Some(id.as_str()) {
+    if open
+        .iter()
+        .any(|held| find(dir, held).as_ref() == Some(&id))
+    {
         return Ok(Deleted::Open);
     }
     Archive::at(dir)?.remove(&id)?;
