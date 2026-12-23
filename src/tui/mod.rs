@@ -1425,7 +1425,21 @@ impl Renderer {
 
     fn poll(&mut self, wait: Duration) -> io::Result<Option<Event>> {
         match self.front {
-            Front::Terminal => return term::poll(wait),
+            Front::Terminal => {
+                return Ok(match term::poll(wait)? {
+                    // A question asked between turns is answered on the
+                    // input line by whoever asked it (see `host`), who
+                    // looks at keys only: what is pasted meanwhile is part
+                    // of the answer, and goes into it here.
+                    Some(Event::Paste(text))
+                        if self.question.is_some() && self.working.is_none() =>
+                    {
+                        self.editor.paste(&text);
+                        None
+                    }
+                    event => event,
+                });
+            }
             Front::Managed => {}
             Front::Repl if self.reserve_lines => {}
             // Consume a piped line during a turn only when asked for input.

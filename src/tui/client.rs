@@ -1014,7 +1014,9 @@ fn tab(r: &mut Renderer, link: &mut Link) -> bool {
 /// The owner listed the commands.
 fn listed(r: &mut Renderer, result: &Value) {
     r.aids.commands = complete::commands(result);
-    if std::mem::take(&mut r.aids.tab_waits) && line::at_command_name(r) {
+    // (Not if the line has become an answer's meanwhile.)
+    let prompt = !r.approval_pending && r.question.is_none();
+    if std::mem::take(&mut r.aids.tab_waits) && prompt && line::at_command_name(r) {
         line::key(r, Key::Tab);
     }
 }

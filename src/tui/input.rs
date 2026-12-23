@@ -1188,6 +1188,40 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_that_edit_a_line_anywhere() {
+        let mut ed = editor("alpha beta");
+        assert!(ed.key(Key::Alt('b')));
+        assert!(ed.key(Key::Ctrl('k')));
+        assert_eq!(ed.text(), "alpha ");
+        assert!(ed.key(Key::Ctrl('y')));
+        assert!(ed.key(Key::Char('!')));
+        assert_eq!(ed.text(), "alpha beta!");
+        assert!(ed.key(Key::WordLeft));
+        assert!(ed.key(Key::AltBackspace));
+        assert_eq!(ed.text(), "beta!");
+        assert!(ed.key(Key::Ctrl('e')));
+        assert!(ed.key(Key::Ctrl('u')));
+        assert!(ed.is_empty());
+        assert!(ed.key(Key::Ctrl('y')));
+        // What is not a line's is for whoever has the line to decide.
+        let others = [
+            Key::Enter,
+            Key::AltEnter,
+            Key::Ctrl('j'),
+            Key::Ctrl('c'),
+            Key::Ctrl('r'),
+            Key::Up,
+            Key::Down,
+            Key::Tab,
+            Key::Esc,
+        ];
+        for k in others {
+            assert!(!ed.key(k), "{k:?}");
+        }
+        assert_eq!(ed.text(), "beta!");
+    }
+
+    #[test]
     fn words_are_moved_over_and_cut() {
         let mut ed = editor("fix src/main.rs now");
         ed.word_left();
