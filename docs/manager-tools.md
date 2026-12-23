@@ -152,8 +152,8 @@ No parameters. Every session on this machine as the dashboard shows it:
 name, pid, project directory, kind, state (`idle`, `working`, `question`,
 `approval`, `unavailable`), access, model, backend, permission mode, the
 running turn's number, background workers, shell jobs and subagents, the
-saved conversation's id, the last prompt and the first 240 characters of the
-last reply or error.
+saved conversation's id, the last prompt and the start of the last reply or
+error.
 
 Sessions that need attention come first, each with its pending request in
 full: a question with its options, or a tool call with its arguments, risk
@@ -409,8 +409,8 @@ answered in time, whoever was meant to answer it.
 
 A build without the terminal interface (`--no-default-features`) serves the
 tools without `session_start` and `session_close`: managed sessions are
-hosted by the terminal interface. Sessions run by such a build take
-answers only (`--manager-requests`), never work.
+hosted by the terminal interface, and so are the remotes that sessions take
+work from ([Answering a request](manager.md#answering-a-request)).
 
 ## The protocol
 
