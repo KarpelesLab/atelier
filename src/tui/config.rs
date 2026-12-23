@@ -143,8 +143,10 @@ impl State {
     }
 
     /// The same from what the session's owner answered: `settings` is
-    /// `settings/get`'s result, `session` what `session/status` says the
-    /// session is. A value the answer lacks shows as the built-in one.
+    /// `settings/get`'s result, `session` what the owner says the session
+    /// is (its backend, and the model a CLI names). The owner answers with
+    /// every row; one an answer lacked would show off, the smallest limit
+    /// or the built-in model, and is saved only if the user changes it.
     fn from_settings(settings: &Value, session: &Value) -> Self {
         let entries = settings["settings"].as_array();
         let entry = |row: Row| {

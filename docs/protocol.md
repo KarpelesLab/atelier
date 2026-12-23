@@ -1507,9 +1507,9 @@ atelier's own remote terminal uses to do what the owner's does.
 - **`session/typing` keeps the session from starting anything of its own**
   — a loop's run, a wake-up — while it is `true` for any attached remote,
   as text on the input line of the owner's own terminal does (see [When a
-  loop runs](loops.md)). A turn somebody asks for starts as ever. It may be
-  sent as a notification. A remote that detaches takes its word back;
-  `-32602` when `typing` is not a boolean.
+  loop runs](loops.md#when-a-loop-runs)). A turn somebody asks for starts
+  as ever. It may be sent as a notification. A remote that detaches takes
+  its word back; `-32602` when `typing` is not a boolean.
 
 ### Requests are put to everybody
 
