@@ -30,7 +30,9 @@ mcp`.
 | r | Refresh now |
 | q or Esc | Leave the dashboard and keep the sessions running |
 
-In the prompt or directory field, Enter submits and Esc cancels. Manager
+In the prompt or directory field, Enter submits and Esc cancels; the field
+is edited with the [keys of a session's prompt](keys.md#the-managers-prompt-line)
+and takes a paste as text. Manager
 keeps the target of a message fixed while you type. If the turn you were
 steering ends, delivery fails. Check the session before resending.
 

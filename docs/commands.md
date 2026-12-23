@@ -22,7 +22,9 @@ the repository apply to whoever opens it.
 - File and directory names may use letters, digits, `-`, `_` and `.`; others
   are skipped.
 - Files are re-read each time, so an edit applies to the next use. `/help`
-  lists the custom commands after the built-in ones.
+  lists the custom commands after the built-in ones, and in the terminal
+  interface **Tab** [completes](keys.md#completion) their names like
+  those of the built-in ones.
 - Plugin templates that run shell commands appear only after you
   [enable that installation](plugins.md#enabling-code). Their shell
   commands still go through the session's approval policy.

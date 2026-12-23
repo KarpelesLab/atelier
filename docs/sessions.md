@@ -126,6 +126,7 @@ $XDG_STATE_HOME/atelier/projects/<project>/     (else ~/.local/state/atelier/pro
 ├─ claude-session    the Claude backend's session id
 ├─ codex-thread      the Codex backend's thread id
 ├─ todos.json        the todo tool's list
+├─ input-history.jsonl  the lines entered at the prompt (see keys.md)
 ├─ memory/           the project's memory notes
 ├─ tool-output/      output a tool cut short, kept whole
 ├─ embeddings/       semantic_search's vectors, one file per model (see oxinfer.md)

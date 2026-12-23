@@ -76,7 +76,8 @@ URL, and stages it (the MIME type is guessed from the extension — jpg/jpeg,
 gif, webp, bmp, else PNG). Staged images are attached to your **next**
 message (as OpenAI multimodal `image_url` content parts) and then cleared;
 call `/image` more than once before sending to attach several at once. The
-path is your own — unlike file tools, it isn't confined to the project root.
+path is your own — unlike file tools, it isn't confined to the project root —
+and Tab [completes](keys.md#completion) it in the terminal interface.
 Vision support depends on the model behind your endpoint.
 
 ## Review mode: `/review`
@@ -156,6 +157,11 @@ agent loop:
   redrawn. Ctrl-C clears the current input; Ctrl-D on an empty line leaves
   (the session [keeps running](sessions.md#a-session-in-the-background)
   unless it was started with `--foreground`; `/stop` ends it).
+  The input line edits like a shell's: Up brings back what you entered
+  before in this project and Ctrl-R searches it, Ctrl-J or Alt-Enter starts
+  a new line in the draft, a paste is taken as text and never sent by its
+  own newlines, and Tab completes command names and file paths.
+  [Keys](keys.md) lists every key.
   While the model is working the strip shows a spinner and elapsed time
   (`⠋ working 12s`) and the input line stays live: press Enter to **queue**
   a message (echoed as `(queued)`, counted in the strip) instead of sending
