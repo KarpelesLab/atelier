@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 
 use pty::{Reflow, Screen, Term};
 use sessions::{
-    Mock, after_tool, alive, answer, atelier, gated_bash, last_user, owner_status, project, record,
-    tool_call, wait_until,
+    Mock, Project, after_tool, agent_dir, alive, answer, atelier, ateliers_in, gated_bash,
+    last_user, owner_status, record, tool_call, wait_until,
 };
 
 const UP: &[u8] = b"\x1b[A";
@@ -113,6 +113,42 @@ both!(
     prompts_keep_to_themselves,
     screens_and_commands,
 );
+
+/// A project directory of a test's own, in the system's directory for
+/// temporary files. Removed when the test ends, passed or not, with the
+/// directories beside it that stand for the user's — once what ran there
+/// has ended, which is [`Project`]'s doing.
+struct Place {
+    project: Option<Project>,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for Place {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // (A test that failed leaves its directories, as far as `Project`
+        // goes: its sessions and its coordinator are ended all the same.)
+        drop(self.project.take());
+        let _ = std::fs::remove_dir_all(&self.path);
+        for beside in ["run", "state", "data", "home", "config"] {
+            let _ = std::fs::remove_dir_all(self.path.with_extension(beside));
+        }
+    }
+}
+
+fn project(name: &str) -> Place {
+    let project = sessions::project(name);
+    Place {
+        path: project.to_path_buf(),
+        project: Some(project),
+    }
+}
 
 /// What the user typed for the request `body`: the last thing said, less
 /// what atelier tells the model about the project in front of it.
@@ -241,17 +277,20 @@ fn end(front: Front, mut term: Term, dir: &Path) {
     assert!(!screen.alternate());
 }
 
-/// Where atelier keeps what it writes for the project at `dir`.
-fn state_dir(dir: &Path) -> PathBuf {
-    let base = dir.with_extension("state").join("atelier");
+/// Where atelier keeps what it writes for the directory `dir`, in the
+/// state of the test whose project is `home`.
+fn state_dir(home: &Path, dir: &Path) -> PathBuf {
+    let base = home.with_extension("state").join("atelier");
     let base = base.canonicalize().unwrap_or(base);
+    let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
     base.join("projects")
         .join(dir.to_string_lossy().replace('/', "-"))
 }
 
-/// The lines of the project's input history, oldest first.
-fn history_file(dir: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(state_dir(dir).join("input-history.jsonl"));
+/// The lines of the input history kept for the sessions in `dir`, oldest
+/// first.
+fn history_of(home: &Path, dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(state_dir(home, dir).join("input-history.jsonl"));
     let lines = text.unwrap_or_default();
     lines
         .lines()
@@ -260,6 +299,11 @@ fn history_file(dir: &Path) -> Vec<String> {
             entry["text"].as_str().expect("its text").to_string()
         })
         .collect()
+}
+
+/// The lines of the project's input history, oldest first.
+fn history_file(dir: &Path) -> Vec<String> {
+    history_of(dir, dir)
 }
 
 /// The rows of the draft as the screen shows them: from the row of the
@@ -379,7 +423,7 @@ fn history(front: Front) {
         history_file(&dir),
         ["say one", "say two", "say two again", "say one"]
     );
-    let file = state_dir(&dir).join("input-history.jsonl");
+    let file = state_dir(&dir, &dir).join("input-history.jsonl");
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     end(front, term, &dir);
@@ -1037,7 +1081,9 @@ fn screens_and_commands(front: Front) {
 }
 
 /// The Manager's dashboard acts on single keys: what is pasted there
-/// presses none of them.
+/// presses none of them. On its prompt line a paste is text for the line,
+/// newlines and all, and the line is edited with the keys of a session's
+/// prompt.
 #[test]
 fn a_paste_presses_no_key_of_the_dashboard() {
     let mock = model();
@@ -1046,14 +1092,156 @@ fn a_paste_presses_no_key_of_the_dashboard() {
     let cmd = atelier(&mock, &dir, &dir, &["manager"]);
     let mut term = Term::spawn(cmd, 100, 30, Reflow::Wraps);
     term.wait_for("Atelier Manager");
-    // `n` then Enter starts a session there; `q` leaves. Pasted, they do
-    // neither: the dashboard is still up for the `q` that is typed.
+    term.wait_for("o order");
+    assert!(term.screen().paste_marks);
+    // `n` then Enter starts a session there, `o` starts an order, `q`
+    // leaves. Pasted, they do nothing: the dashboard is still up, and as
+    // it was, for the `o` that is typed.
     term.paste("q");
     term.paste("n\n");
+    term.paste("o");
+    term.keys(b"o");
+    term.wait_for("Order for the Manager agent");
+    let prompt_line = |screen: &Screen| -> String {
+        let lines = screen.lines();
+        let line = lines.iter().rfind(|line| line.starts_with(" ›"));
+        line.cloned().unwrap_or_default()
+    };
+    let screen = term.wait_screen("the order's line", |screen| prompt_line(screen) == " ›");
+    assert!(
+        !screen.text().contains("Project directory"),
+        "{}",
+        screen.text()
+    );
+
+    // A paste goes into the line, and gives no order by its newline.
+    term.type_text("tell them: ");
+    term.paste("stop q\nand wait");
+    let screen = term.wait_screen("the pasted order", |screen| {
+        prompt_line(screen) == " › tell them: stop q⏎and wait"
+    });
+    assert_eq!(screen.before_cursor(), " › tell them: stop q⏎and wait");
+    // Cut the last word and put it back; cut to the start of the line and
+    // to its end; move by words.
+    term.keys(CTRL_W);
+    term.wait_screen("a word less", |screen| {
+        prompt_line(screen) == " › tell them: stop q⏎and"
+    });
+    term.keys(CTRL_Y);
+    term.wait_screen("the word again", |screen| {
+        prompt_line(screen) == " › tell them: stop q⏎and wait"
+    });
+    term.keys(ALT_B);
+    term.keys(CTRL_K);
+    term.wait_screen("cut to the end", |screen| {
+        prompt_line(screen) == " › tell them: stop q⏎and"
+    });
+    term.keys(CTRL_LEFT);
+    term.keys(ALT_BACKSPACE);
+    term.keys(CTRL_U);
+    let screen = term.wait_screen("cut to the start", |screen| prompt_line(screen) == " › and");
+    assert_eq!(screen.before_cursor(), " › ");
+    // Keys that are the prompt's alone do nothing here: no line is
+    // started, nothing is completed, and no history is gone through.
+    term.keys(CTRL_J);
+    term.keys(b"\t");
+    term.keys(UP);
+    term.keys(CTRL_R);
+    term.type_text("!");
+    term.wait_screen("the line as it was", |screen| {
+        prompt_line(screen) == " › !and"
+    });
+    // Esc gives the order up: nothing was given, nothing started.
+    term.keys(ESC);
+    term.wait_screen("the dashboard's keys again", |screen| {
+        prompt_line(screen).is_empty() && screen.text().contains("o order")
+    });
     term.keys(b"q");
     assert_eq!(term.exit(), 0);
     assert!(!term.screen().paste_marks);
-    assert!(!term.text().contains("Background session ready"));
+    let text = term.text();
+    assert!(!text.contains("Background session ready"), "{text}");
+    assert!(!text.contains("Starting"), "{text}");
     assert!(record(&dir, &dir).is_none(), "a pasted n started a session");
-    assert!(sessions::ateliers_in(&dir).is_empty());
+    assert!(
+        record(&dir, &agent_dir(&dir)).is_none(),
+        "an order was given"
+    );
+    assert!(ateliers_in(&dir).is_empty());
+    assert!(ateliers_in(&agent_dir(&dir)).is_empty());
+}
+
+/// The Manager agent's conversation, opened from the dashboard, is a
+/// session's like any other: what is entered there is its own history,
+/// kept with its own state — not the history of a project, and not what
+/// was typed on the dashboard's prompt line, which keeps none.
+#[test]
+fn the_manager_agent_s_conversation_has_a_history_of_its_own() {
+    let mock = model();
+    let dir = project("in-agent");
+    // A project with a history.
+    let mut term = start(Front::Own, &mock, &dir);
+    say(&mut term, &dir, "for the project", "re: for the project");
+    end(Front::Own, term, &dir);
+    assert_eq!(history_file(&dir), ["for the project", "/quit"]);
+
+    let agent = agent_dir(&dir);
+    let cmd = atelier(&mock, &dir, &dir, &["manager"]);
+    let mut term = Term::spawn(cmd, 100, 30, Reflow::Wraps);
+    term.wait_for("o order");
+    term.keys(b"o");
+    term.wait_for("Order for the Manager agent");
+    term.paste("an order\nof two lines");
+    term.wait_screen("the order on the line", |screen| {
+        screen.text().contains(" › an order⏎of two lines")
+    });
+    term.keys(b"\r");
+    term.wait_for("Order given to the Manager agent");
+    assert_eq!(prompt(&mock, 2), "an order\nof two lines");
+    let idle = || {
+        wait_until("the Manager agent to be idle", || {
+            record(&dir, &agent)
+                .and_then(|owner| owner_status(&owner))
+                .is_some_and(|status| status["busy"] == false)
+        });
+    };
+    idle();
+    let host = record(&dir, &agent).unwrap()["pid"].as_u64().unwrap() as u32;
+
+    // Its conversation: Enter on its row.
+    term.keys(UP);
+    term.wait_for("directs your sessions");
+    term.keys(b"\r");
+    term.wait_for("remote control of the session");
+    term.wait_screen("its prompt", |screen| {
+        !screen.alternate() && screen.cursor_line() == "›"
+    });
+    term.line("to the agent");
+    assert_eq!(prompt(&mock, 3), "to the agent");
+    term.wait_for("re: to the agent");
+    idle();
+    // Up brings back what was entered here, and nothing else.
+    term.keys(UP);
+    term.wait_line("› to the agent");
+    term.keys(UP);
+    term.type_text("!");
+    term.wait_line("› to the agent!");
+    term.keys(CTRL_C);
+    term.wait_line("›");
+    assert_eq!(history_of(&dir, &agent), ["to the agent"]);
+    assert_eq!(history_file(&dir), ["for the project", "/quit"]);
+
+    // Back on the dashboard, where the agent is closed.
+    term.keys(b"\x04");
+    term.wait_for("Back in Manager");
+    term.keys(b"xy");
+    term.wait_for("Closing background session");
+    wait_until("the Manager agent to be gone", || {
+        record(&dir, &agent).is_none() && !alive(host)
+    });
+    term.keys(b"q");
+    assert_eq!(term.exit(), 0);
+    assert!(!term.screen().paste_marks);
+    assert!(ateliers_in(&dir).is_empty());
+    assert!(ateliers_in(&agent).is_empty());
 }
