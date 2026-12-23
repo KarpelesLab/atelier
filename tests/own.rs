@@ -241,7 +241,9 @@ fn echo() -> Mock {
 // ------------------------------------------------------------ the project
 
 /// A project directory of a test's own, removed — with the directories
-/// beside it that stand for the user's — when the test has passed.
+/// beside it that stand for the user's, where the session's state and what
+/// its background process wrote are — when the test ends, passed or not.
+/// (`ATELIER_TEST_KEEP=1` leaves them, to look at what a failed test left.)
 struct Project(PathBuf);
 
 impl std::ops::Deref for Project {
@@ -258,13 +260,15 @@ impl Drop for Project {
         end_ateliers_in(&self.0);
         // The test's coordinator goes with it, passed or not.
         stop_coordinator(&self.0);
-        if thread::panicking() {
+        if std::env::var_os("ATELIER_TEST_KEEP").is_some() {
             return;
         }
         let _ = std::fs::remove_dir_all(&self.0);
         for beside in ["run", "state", "data", "home"] {
             let _ = std::fs::remove_dir_all(self.0.with_extension(beside));
         }
+        // (A file a test put where a directory was wanted.)
+        let _ = std::fs::remove_file(self.0.with_extension("file"));
     }
 }
 

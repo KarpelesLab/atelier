@@ -210,8 +210,41 @@ fn tool_call(id: &str, tool: &str, arguments: Value) -> Vec<u8> {
 
 // -------------------------------------------------------------- the client
 
+/// A temp directory of a test's own, used as the served project: removed,
+/// with the directories beside it that stand for the user's, when the test
+/// ends — passed or not. (`ATELIER_TEST_KEEP=1` leaves them, to look at
+/// what a failed test left.)
+struct Dir(PathBuf);
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Dir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if std::env::var_os("ATELIER_TEST_KEEP").is_some() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+        for beside in ["run", "state", "data", "home"] {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(beside));
+        }
+        // (What a test had the server trace.)
+        let _ = std::fs::remove_file(self.0.with_extension("trace"));
+    }
+}
+
 /// A unique temp directory to use as the served project.
-fn unique_dir(name: &str) -> PathBuf {
+fn unique_dir(name: &str) -> Dir {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -221,7 +254,7 @@ fn unique_dir(name: &str) -> PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    Dir(dir)
 }
 
 /// The client end of an `atelier serve` process.
@@ -2481,20 +2514,6 @@ fn the_user_backend_changes_only_for_new_sessions() {
     assert_eq!(client.ok("session/status", json!({}))["backend"], "codex");
 }
 
-/// A directory of a test's own and what atelier kept next to it (see
-/// [`Client::spawn_env`]), removed when the test ends — passed or not.
-/// Declared before the client that works in it, so that it goes last.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for kept in ["state", "run", "data", "home"] {
-            let _ = std::fs::remove_dir_all(self.0.with_extension(kept));
-        }
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// A client that leaves is first told what it would otherwise never hear.
 /// A background subagent's call is with the approval reviewer when
 /// `shutdown` arrives: the session stops the agent, and the reviewer's
@@ -2537,8 +2556,8 @@ fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
             }
         }
     });
-    let scratch = Scratch(unique_dir("shutdown-verdict"));
-    let dir = scratch.0.clone();
+    // Declared before the client that works in it, so that it goes last.
+    let dir = unique_dir("shutdown-verdict");
     let user = dir.join(".no-user-config/atelier");
     std::fs::create_dir_all(&user).unwrap();
     std::fs::write(

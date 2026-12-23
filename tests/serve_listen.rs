@@ -153,8 +153,39 @@ fn answer(text: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------ the listener
 
+/// A temp directory of a test's own, used as the served project: removed,
+/// with the directories beside it that stand for the user's, when the test
+/// ends — passed or not. (`ATELIER_TEST_KEEP=1` leaves them, to look at
+/// what a failed test left.)
+struct Dir(PathBuf);
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Dir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if std::env::var_os("ATELIER_TEST_KEEP").is_some() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+        for beside in ["run", "state", "data", "home"] {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(beside));
+        }
+    }
+}
+
 /// A unique temp directory to use as the served project.
-fn unique_dir(name: &str) -> PathBuf {
+fn unique_dir(name: &str) -> Dir {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -164,7 +195,7 @@ fn unique_dir(name: &str) -> PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    Dir(dir)
 }
 
 /// `atelier serve <args>` in `cwd` against the mock, with nothing of the
@@ -663,11 +694,13 @@ fn a_unix_socket_session_runs_a_turn() {
 
     let mock = Mock::scripted(|_, _| answer("hello over the socket"));
     let dir = unique_dir("unix");
-    // Short, whatever the temp directory is: a socket's path has to fit in
-    // its address.
+    // Short, in the temp directory (which `TMPDIR` names): a socket's path
+    // has to fit in its address. The directory is the listener's to make,
+    // and goes with the test.
     let name = dir.file_name().unwrap().to_str().unwrap();
     let tag = &name[name.len() - 12..];
-    let socket = PathBuf::from(format!("/tmp/atl-{tag}")).join("serve.sock");
+    let beside = Dir(std::env::temp_dir().join(format!("atl-{tag}")));
+    let socket = beside.join("serve.sock");
     let arg = format!("unix:{}", socket.display());
     let mut listener = Listener::start(&mock, &dir, &["--listen", &arg], None);
     assert_eq!(listener.listening["transport"], "unix");

@@ -401,8 +401,9 @@ impl Drop for Bench {
                 kill(pid);
             }
         }
-        // (Left in place when the test failed: the logs say why.)
-        if !std::thread::panicking() {
+        // Passed or not. (`ATELIER_TEST_KEEP=1` leaves it: the logs say
+        // why a test failed.)
+        if std::env::var_os("ATELIER_TEST_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
