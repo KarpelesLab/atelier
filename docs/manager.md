@@ -127,8 +127,9 @@ given at the same moment reach the same one.
 
 It runs on your normal [backend and model](configuration.md), from your
 user-global `atelier.toml` and the environment of the command that started
-it. [`[manager] model`](configuration.md#manager) gives it a model of its
-own. No project's file is read. Your MCP servers are not connected, it
+it — which the sessions it starts inherit.
+[`[manager] model`](configuration.md#manager) gives it a model of its own.
+No project's file is read. Your MCP servers are not connected, it
 starts no subagents, and it takes no messages from other sessions' agents:
 the only orders it follows are yours. Your instruction files and
 [memory](memory.md) notes are in its context as in any session.

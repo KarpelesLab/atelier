@@ -736,9 +736,9 @@ What an agent may decide in your place through the
 
 ```toml
 [manager]
-approvals = false     # keep tool approvals to yourself (default: true)
-model = "gpt-5.5"     # the Manager agent's model (default: your main model)
-wake_max = 5          # turns it starts by itself between two orders (default: 20)
+approvals = false           # keep tool approvals to yourself (default: true)
+model = "qwen3-coder:30b"   # the Manager agent's model (default: your main model)
+wake_max = 5                # turns it starts by itself between two orders (default: 20)
 ```
 
 | Field       | Type    | Meaning |
