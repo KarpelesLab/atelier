@@ -5,8 +5,9 @@
 //! confined to, the read-tracking that guards edits, the approval prompt and
 //! the "always allow" list. So the server the CLI launches is only a relay:
 //! `atelier mcp-serve <socket>` ([`relay`]) connects back to the atelier
-//! process that started it, over a Unix socket in a private directory,
-//! and pipes MCP's stdio JSON-RPC through it. The protocol is answered here,
+//! process that started it, over a Unix socket in a private directory
+//! (a [`Scratch`] in the user's runtime directory, never one in the
+//! temporary directory), and pipes MCP's stdio JSON-RPC through it. The protocol is answered here,
 //! in the original process: `initialize` and `tools/list` directly, and
 //! `tools/call` by handing the call to the bridge's event loop
 //! ([`super::Incoming::Call`]), which runs it with the session's tools and
@@ -17,7 +18,6 @@
 //! that don't present it are dropped.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use super::Incoming;
 use crate::mcp::server;
 use crate::provider::ToolSpec;
+use crate::scratch::Scratch;
 use crate::tools::ToolOutput;
 
 /// The MCP server name; claude exposes the tools as `mcp__atelier__<tool>`.
@@ -47,7 +48,8 @@ pub struct ToolRequest {
 /// The socket end of the relay, owned by the bridge. Dropping it removes the
 /// socket (its directory included).
 pub struct Host {
-    dir: PathBuf,
+    /// The socket's directory: private, and removed with this.
+    _dir: Scratch,
     socket: PathBuf,
     token: String,
     live: Arc<std::sync::atomic::AtomicBool>,
@@ -57,16 +59,14 @@ impl Host {
     /// Listen for relays, serving `specs`; tool calls go to `calls`.
     pub fn start(specs: Vec<ToolSpec>, calls: Sender<Incoming>) -> Result<Self> {
         let token = super::new_uuid();
-        let dir =
-            std::env::temp_dir().join(format!("atelier-{}-{}", std::process::id(), &token[..8]));
         // Private (0700): the socket is reachable only by this user.
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-        let socket = dir.join("mcp.sock");
-        let listener = UnixListener::bind(&socket)
-            .with_context(|| format!("listening on {}", socket.display()))?;
+        let dir = Scratch::runtime("relay").context("making a directory for the relay's socket")?;
+        let socket = dir.path().join("mcp.sock");
+        let listener = {
+            let (short, _handle) = short(&socket)?;
+            UnixListener::bind(short)
+                .with_context(|| format!("listening on {}", socket.display()))?
+        };
         let specs = Arc::new(specs);
         let expected = token.clone();
         let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -84,7 +84,7 @@ impl Host {
             }
         });
         Ok(Self {
-            dir,
+            _dir: dir,
             socket,
             token,
             live,
@@ -107,9 +107,19 @@ impl Drop for Host {
     fn drop(&mut self) {
         // Wake accept so each restart releases the thread and tool schemas.
         self.live.store(false, std::sync::atomic::Ordering::Release);
-        let _ = UnixStream::connect(&self.socket);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Ok((short, _handle)) = short(&self.socket) {
+            let _ = UnixStream::connect(short);
+        }
+        // The directory goes with `_dir`, after this.
     }
+}
+
+/// `socket` as a path that fits in a socket address: itself, or — a
+/// runtime directory deep in a long home — through a handle on its
+/// directory, which must outlive the bind or connect.
+fn short(socket: &std::path::Path) -> Result<(PathBuf, Option<std::fs::File>)> {
+    crate::coord::short_socket(socket)
+        .with_context(|| format!("{} is too long for a socket path", socket.display()))
 }
 
 /// Serve one relay connection: check its token, then answer JSON-RPC lines.
@@ -181,8 +191,10 @@ fn handle(
 pub fn relay(socket: &str) -> Result<()> {
     let token = std::env::var(TOKEN_ENV)
         .with_context(|| format!("{TOKEN_ENV} not set (mcp-serve is launched by atelier)"))?;
-    let mut sock =
-        UnixStream::connect(socket).with_context(|| format!("connecting to {socket}"))?;
+    let mut sock = {
+        let (short, _handle) = short(std::path::Path::new(socket))?;
+        UnixStream::connect(short).with_context(|| format!("connecting to {socket}"))?
+    };
     writeln!(sock, "{token}")?;
     let mut up = sock.try_clone()?;
     std::thread::spawn(move || {
@@ -342,7 +354,10 @@ mod tests {
         let v: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["result"]["content"][0]["text"], "ran read");
 
-        let dir = host.dir.clone();
+        // Its directory is not one in the temporary directory, and goes
+        // with it.
+        let dir = host.socket.parent().unwrap().to_path_buf();
+        assert_ne!(dir.parent(), Some(std::env::temp_dir().as_path()));
         drop(host);
         assert!(!dir.exists());
     }

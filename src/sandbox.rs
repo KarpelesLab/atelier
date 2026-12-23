@@ -530,7 +530,12 @@ fn run_captured(
             });
         }
     };
-    let status_path = status_path();
+    // Where the helper says how the command ended: a file in a directory
+    // of this command's own, outside the project — the guest can write
+    // there — and outside the temporary directory.
+    let scratch = crate::scratch::Scratch::runtime("sandbox")
+        .context("making a directory for the sandboxed command's status")?;
+    let status_path = scratch.path().join("status");
     let helper = helper_command(
         command,
         project_root,
@@ -542,7 +547,7 @@ fn run_captured(
     )?;
     let captured = capture(helper);
     let status = std::fs::read_to_string(&status_path).ok();
-    let _ = std::fs::remove_file(&status_path);
+    drop(scratch);
     let captured = captured?;
     let (outcome, report) = match status.as_deref().and_then(parse_status) {
         Some(parsed) => parsed,
@@ -770,21 +775,6 @@ fn helper_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(cmd)
-}
-
-/// A fresh path for a helper's status file. In the temporary directory, not
-/// the project: the guest can write there.
-fn status_path() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    std::env::temp_dir().join(format!(
-        "atelier-sandbox-{}-{}-{nanos}.status",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 /// The status file's text for an outcome: one `key value` line each for the

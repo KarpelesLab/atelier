@@ -611,9 +611,15 @@ fn stage_agent(job: &str, bin: &Path, home: &Path, share: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where a job's Git bundle, its task and the agent's program and
+/// credentials are staged for the guest: a directory of the job's own in
+/// the user's state directory (it can be large, and is nobody else's to
+/// read), removed with this — or, for a job whose atelier was killed, when
+/// the next session starts (`scratch`).
 struct Stage {
     dir: PathBuf,
     id: String,
+    _scratch: crate::scratch::Scratch,
 }
 
 impl Stage {
@@ -623,21 +629,13 @@ impl Stage {
         let mut bytes = [0; 16];
         OsRng.fill_bytes(&mut bytes);
         let id = crate::update::hex(&bytes);
-        let dir = std::env::temp_dir().join(format!("atelier-worker-{id}"));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unixlike)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&dir)?;
-        Ok(Self { dir, id })
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let scratch = crate::scratch::Scratch::state("worker")
+            .context("making a directory to stage the worker in")?;
+        Ok(Self {
+            dir: scratch.path().to_path_buf(),
+            id,
+            _scratch: scratch,
+        })
     }
 }
 

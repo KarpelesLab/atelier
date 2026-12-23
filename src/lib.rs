@@ -55,6 +55,7 @@ pub mod risk;
 pub mod rpc;
 pub mod sandbox;
 pub mod schema;
+mod scratch;
 pub mod serve;
 pub mod session;
 pub mod settings;

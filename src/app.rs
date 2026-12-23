@@ -586,6 +586,8 @@ fn open(
     native_default: bool,
 ) -> Result<agent::Session> {
     let root = std::env::current_dir()?;
+    // What sessions that were killed left of their short-lived files.
+    crate::scratch::sweep();
     let project = child.map_or(root.as_path(), |(project, ..)| project);
     let settings = Settings::load(project).unwrap_or_else(|e| {
         eprintln!("warning: {e:#}; using empty settings");
