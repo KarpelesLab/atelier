@@ -3,7 +3,8 @@
 `atelier manager mcp` gives an agent the controls of [Atelier
 Manager](manager.md): it is an MCP server over stdio whose tools list your
 running sessions, start one in a project directory, send it work, wait for
-it, read its reply, and answer the questions and tool approvals it stops on.
+it, read its reply, answer the questions and tool approvals it stops on, and
+end it.
 
 It is for an agent that runs your sessions on your orders — "have the API
 project fix its failing test, and tell me when the three of them are done" —
@@ -21,9 +22,10 @@ it can be started from any directory; if you set `ATELIER_COORDINATOR_DIR`
 for your sessions, set the same value for the server.
 
 Whoever can call these tools can have your sessions run prompts with those
-sessions' permissions, and — unless you [switch that off](#approvals) — can
-approve the tool calls they ask about. Give the server to an agent you would
-let type at your sessions.
+sessions' permissions, can [stop](#session_stop) a background session in the
+middle of its work, and — unless you [switch that off](#approvals) — can
+approve the tool calls your sessions ask about. Give the server to an agent
+you would let type at your sessions.
 
 ## Adding it to a client
 
@@ -100,8 +102,22 @@ round is:
 4. `session_wait` — until the turn is over or the session asks something.
 5. `session_read` — the reply; or `session_answer` / `session_approve`, then
    `session_wait` again.
+6. `session_close` — when a background session has nothing left to do and
+   is no longer wanted.
 
 Sessions keep running when the agent, the client or the server stops.
+
+### Kinds of session
+
+`sessions_list` shows each session's `kind`:
+
+| Kind | |
+|---|---|
+| `background` | A session in a process of its own, with no terminal: what plain `atelier` starts at a terminal, what Manager starts, and what `session_start` starts ([A session in the background](sessions.md#a-session-in-the-background)). Terminals attach to it and leave. The only kind these tools start, close or stop. `atelier manager --json` names it `managed` |
+| `terminal` | A session that runs in its terminal's own process (`atelier --foreground`) |
+| `repl` | The line REPL, on a pipe or in a build without the terminal interface |
+| `serve`, `acp`, `print` | A program's or an editor's session |
+| `instance` | A process on the board without a session of its own: a one-shot run, a subagent's process |
 
 ### Naming a session
 
@@ -129,7 +145,7 @@ there is no "the current session" and no "the only one that is waiting".
 
 | Access | Sessions | What the tools can do |
 |---|---|---|
-| `full` | terminal, managed and line REPL sessions | everything: send, steer, interrupt, read, answer |
+| `full` | background, terminal and line REPL sessions | everything: send, steer, interrupt, read, answer |
 | `answers only` | a program's session started with [`--manager-requests`](manager.md#programs-and-editors) (`--print`, `serve`, `acp`) | read its status and pending requests, answer its questions and approvals. Its work is its program's: no prompt, no steering, no interrupt |
 | `view only` | a program's or editor's session without that flag; a process without a session of its own | nothing but what the board shows |
 | `not answering` | a session whose process did not answer the board | nothing, until it answers again |
@@ -149,11 +165,13 @@ refusal is an error result (`isError`), and says whether anything was done.
 ### `sessions_list`
 
 No parameters. Every session on this machine as the dashboard shows it:
-name, pid, project directory, kind, state (`idle`, `working`, `question`,
-`approval`, `unavailable`), access, model, backend, permission mode, the
-running turn's number, background workers, shell jobs and subagents, the
-saved conversation's id, the last prompt and the start of the last reply or
-error.
+name, pid, project directory, [kind](#kinds-of-session), state (`idle`,
+`working`, `question`, `approval`, `unavailable`),
+[access](#what-a-session-takes), model, backend, permission mode, the
+running turn's number, how many clients are attached (a terminal showing the
+session, the dashboard with it open), background workers, shell jobs and
+subagents, the saved conversation's id, the last prompt and the start of the
+last reply or error.
 
 Sessions that need attention come first, each with its pending request in
 full: a question with its options, or a tool call with its arguments, risk
@@ -181,8 +199,10 @@ title.
 | `resume` | optional | Continue this saved conversation (an id from `saved_conversations`) |
 | `fork` | optional | Continue a copy of this saved conversation and leave the original as it is. Not with `resume` |
 
-Starts a [managed session](manager.md#managed-sessions): a background
-process with the project's own backend, trust and permission settings.
+Starts a [background session](manager.md#background-sessions): a process
+of its own with no terminal, with the project's own backend, trust and
+permission settings and the server's environment. `atelier` in that
+directory attaches a terminal to it.
 Without `resume` or `fork` it continues the directory's current
 conversation if there is one. It returns once the session takes work. A
 session that has not said it is ready within 60 seconds is reported as an
@@ -226,8 +246,9 @@ delivery is not confirmed, and to look before sending again.
 Stops the turn in progress, as Ctrl-C at the session's terminal does. The
 stop is requested, not instant: `session_wait` says when the turn has
 ended. A question or approval the turn was waiting on is declined. A shell
-command it is running is killed in a terminal or managed session; a line
-REPL lets the command finish first. Refused when no turn is running.
+command it is running is killed in a background or terminal session; a line
+REPL lets the command finish first. Refused when no turn is running. The
+session itself stays.
 
 ### `session_read`
 
@@ -318,16 +339,55 @@ decision to yourself.
 |---|---|---|
 | `session` | required | The session |
 
-Ends a **managed** session that has nothing left to do. Refused, with
-nothing stopped, while the session runs a turn, waits for an answer, has
-workers, shell jobs or subagents running, or has a client attached — and
-for every other kind of session: a terminal's session is its user's to
-quit. The saved conversation stays, and `session_start` resumes it.
+Ends a **background** session that has nothing left to do, whoever started
+it. This is the way to end a session. It is refused, with nothing stopped,
+while the session runs a turn, waits for an answer, has workers, shell jobs
+or subagents running, or has a client attached (a terminal showing it, the
+dashboard with it open). The saved conversation stays, and `session_start`
+resumes it.
+
+For a session that is still at work: wait for it (`session_wait`), or stop
+its turn (`session_interrupt`), then close.
+
+Refused for every other kind of session: one that runs in a terminal's own
+process is its user's to quit, and a program's is its program's.
+
+### `session_stop`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+
+Ends a **background** session now, whatever it is doing: what `/stop` does
+at a terminal on it. **It interrupts work in progress.**
+
+- The turn is cut short where it is, and the command it is running is
+  killed.
+- Its background shell jobs, workers and subagents are stopped.
+- A question or approval it was waiting on is dropped, unanswered.
+- Every terminal attached to it is told that the session was stopped, and
+  at which remote, and exits.
+- The conversation is saved first. A session that cannot let go within two
+  seconds — a model that has not answered, a command that will not end —
+  ends where it is, and what is saved is its last finished turn.
+
+`session_start` in the same directory resumes the saved conversation, not
+the work that was cut.
+
+`session_close` is the default choice. The tool's description tells the
+agent to use `session_stop` only when you asked for the session to be
+stopped, and `session_interrupt` to stop a turn and keep the session. The
+result names what ended with the session: the turn, a pending request, the
+jobs. To keep an agent from stopping sessions at all, leave this tool out
+of what your client lets it call: it is a tool of its own for that reason.
+
+Refused, with nothing stopped, for every kind of session but `background`,
+and for one that is not answering.
 
 ## Approvals
 
 By default the agent may decide a pending tool approval in your place, in
-every session that takes answers from Manager: terminal, managed and REPL
+every session that takes answers from Manager: background, terminal and REPL
 sessions, and programs started with `--manager-requests`.
 
 It is shown what you would be shown at the session's own prompt, by
@@ -391,15 +451,18 @@ answered in time, whoever was meant to answer it.
 
 ## What it cannot do
 
-- **Take a session over**, or end one that is not managed. Nothing here
-  stops a session that is busy.
+- **Take a session over.**
+- **End a session that is not a background session**: one that runs in a
+  terminal's own process (`atelier --foreground`), a REPL, a program's or an
+  editor's. Their turn can be interrupted where the session has `full`
+  access; the session is not ended from here.
 - **Run slash commands or change a session's settings.** Text is a prompt.
   To switch model or mode, or to start a fresh conversation in a running
   session, open it from the dashboard.
 - **Send images**, or anything but text.
 - **Choose the backend, model or permissions of a session it starts.** The
   project's configuration decides, as for any session started there.
-- **Start anything but a managed session on this machine**, or restart
+- **Start anything but a background session on this machine**, or restart
   sessions after a reboot.
 - **Read the history of a Claude- or Codex-backed session**, or anything of
   a `view only` session beyond the board.
@@ -408,9 +471,10 @@ answered in time, whoever was meant to answer it.
   is cancelled. To watch several sessions, name them in one `session_wait`.
 
 A build without the terminal interface (`--no-default-features`) serves the
-tools without `session_start` and `session_close`: managed sessions are
-hosted by the terminal interface, and so are the remotes that sessions take
-work from ([Answering a request](manager.md#answering-a-request)).
+tools without `session_start`, `session_close` and `session_stop`:
+background sessions are hosted by the terminal interface, and so are the
+remotes that sessions take work from
+([Answering a request](manager.md#answering-a-request)).
 
 ## The protocol
 
@@ -422,7 +486,7 @@ stderr. The server ends when the client closes its input.
 
 - Each tool carries `readOnlyHint`: `true` on `sessions_list`,
   `saved_conversations`, `session_read` and `session_wait`, which only look.
-  `session_close` also carries `destructiveHint`.
+  `session_close` and `session_stop` also carry `destructiveHint`.
 - A call in progress is cancelled by `notifications/cancelled` naming its
   request id. No response is sent for it, as MCP specifies. A `ping` sent
   during a call is answered at once.

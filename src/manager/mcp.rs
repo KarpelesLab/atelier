@@ -34,7 +34,8 @@ usage: atelier manager mcp [--no-approvals]
 
 Serve Atelier Manager's controls over MCP on stdin/stdout, for an agent to
 run your sessions with: list them, start one, send work, wait, read the
-replies, answer questions and tool approvals. Launched by an MCP client:
+replies, answer questions and tool approvals, end one. Launched by an MCP
+client:
 
     {\"command\": \"atelier\", \"args\": [\"manager\", \"mcp\"]}
 
