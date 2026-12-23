@@ -706,9 +706,8 @@ approval** (network access, unconfined).
 
 | Param    | Type   | Required | Meaning |
 |----------|--------|----------|---------|
-| `url`    | string | yes      | `http(s)://` URL (redirects followed) |
+| `url`    | string | yes      | `http(s)://` URL |
 | `method` | string | no       | HTTP method (default `GET`) |
-
 | `offset` | integer | no | Character offset to start from (default 0) |
 | `max_chars` | integer | no | Characters to return (default 30000) |
 | `raw` | boolean | no | Return HTML as-is instead of converting it |
@@ -717,6 +716,35 @@ Returns a `HTTP <status> <reason>` line then the body. **HTML is converted to
 readable text** — scripts, styles and markup dropped, headings as `#` lines,
 list items as `- `, links as `[text](url)`, entities decoded. A longer result
 says `[characters A-B of N]` and ends with how to fetch the next page.
+
+**Redirects** (`301`, `302`, `303`, `307`, `308` with a `Location`) are
+followed one at a time, up to ten, and only to an address the
+[permission rules](permissions.md#redirects) allow — each hop is judged as a
+fetch of its own before anything is sent there:
+
+- A hop an allow rule covers (in `yolo`: any hop no deny rule matches) is
+  followed. The status line then says where the body came from:
+  `HTTP 200 OK [redirected to https://example.com/docs/]`.
+- A hop a deny rule matches ends the call with an error naming the address
+  and the rule.
+- Any other hop — one that would have to be asked about — is not followed.
+  The call succeeds with the redirect as its result:
+
+  ```text
+  HTTP 302 Found [redirect not followed]
+
+  http://example.com/docs redirects to https://example.com/docs, which was not fetched: it needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
+  ```
+
+  So does every redirect of a call made where hooks are configured, by a
+  subagent in the background or in a process of its own, or without
+  approval at all.
+
+A `Location` may be absolute, `//host/…`, `/path`, relative or `?query`; it
+is resolved against the URL that answered with it, and a change of host or
+of scheme (`https` → `http`) is judged as the URL it leads to. A redirect to
+something that is not `http(s)`, a redirect loop and an eleventh redirect are
+errors. A page's own `<meta http-equiv="refresh">` is not a redirect.
 
 ## `web_search`
 

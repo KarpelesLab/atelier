@@ -246,7 +246,7 @@ A rule that does not parse is ignored and reported (once per session, in
 | `bash` | the command line | see below |
 | `read`, `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit` | the path, absolute and lexically normalized (`a/../../x` is judged as where it lands; symlinks are not followed — the same reading as `tools::confine`) | a glob: `*` within a path component, `**` across them. `~/…` is your home, `/…` absolute, a pattern containing `/` is relative to the project root, one without (`.env*`, `*.pem`) names a file in any directory. A pattern naming a directory covers everything under it |
 | `grep`, `glob`, `ls`, `tree` | the path the call starts from — its `path`, or the project root when it has none — read as a file tool's path is | the same globs; see [directory tools](#directory-tools) |
-| `web_fetch` | the URL | `domain:example.com` (that host and its subdomains), or a `*` wildcard over the whole URL |
+| `web_fetch` | the URL — and, one by one, every URL the fetch is [redirected](#redirects) to | `domain:example.com` (that host and its subdomains), or a `*` wildcard over the whole URL |
 | anything else (MCP tools, `node`, …) | the arguments as compact JSON, keys sorted | `*` matches any run of characters |
 
 `apply_patch` touches several paths: one matching is enough to deny or ask;
@@ -298,6 +298,83 @@ knowing it.
 These tools used to be matched on their JSON arguments. A pattern holding a
 `"` — as those did, and no path does — still is:
 `deny = ["grep(*\"path\":\"vendor*)"]` goes on refusing what it refused.
+
+### Redirects
+
+A `web_fetch` call is approved for the URL it names. A server that answers
+with a redirect names another, so `web_fetch` follows redirects itself, one
+hop at a time, and each address is judged — before anything is sent there —
+as the `web_fetch` call it amounts to: the same rules, the same mode.
+
+| The rules say, of the address | The fetch |
+|-------------------------------|-----------|
+| **deny** | ends with an error naming the address, the rule and the file it is in. Nothing is sent to the address |
+| **allow** — or, in `yolo`, anything but deny | goes there, and the result says so: `HTTP 200 OK [redirected to https://…]` |
+| **ask**, or nothing (a fetch asks by default) | ends at the redirect. Nothing is sent to the address; the result says where it leads |
+
+```text
+error: the redirect from https://example.com/go to https://tracker.example/x was refused by the permission rule `web_fetch(domain:tracker.example)` (project, /work/proj/atelier.toml). The user has ruled that address out: do not fetch it in another form — take an approach the rule does not cover, or ask the user.
+```
+
+```text
+HTTP 302 Found [redirect not followed]
+
+http://example.com/docs redirects to https://example.com/docs, which was not fetched: it needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
+```
+
+The third case is where a prompt would be, and a running call has nobody
+to ask: the model asks for the address in a call of its own, and that call
+goes through everything a call goes through — the rules, `pre_tool` and
+`permission_request` hooks, the [approval reviewer](#the-approval-reviewer),
+your prompt. Where nobody can be asked (a headless run, a subagent in the
+background) the result adds that the call will run only if a rule, a hook
+or the reviewer allows it. An ask rule that matched is named in place of
+"it needs approval of its own".
+
+So answering *once* at a prompt approves the URL you were shown and no
+other: `http://example.com/docs` redirecting to `https://example.com/docs`
+comes back as above, and fetching that asks again. Answering *always* saves
+`web_fetch(domain:<host>)`, which is in force for that very call — its
+redirects within the host are followed — and an allow rule you write
+(`web_fetch(domain:example.com)`, `web_fetch(https://docs.rs/*)`) covers
+redirects exactly as far as it covers URLs.
+
+What is judged is where the redirect leads, not what the server wrote:
+
+- A `Location` is resolved against the URL that answered with it — an
+  absolute URL, `//host/path`, `/path`, a relative path, `?query` — and `.`
+  and `..` segments are removed (`%2e` counts as a dot) before the rules
+  see it. A fragment is dropped.
+- A change of scheme is a change of URL. `https://example.com/a`
+  redirecting to `http://example.com/a` is judged as the `http://` URL:
+  `web_fetch(domain:example.com)` allows it (a `domain:` rule says nothing
+  of the scheme), `web_fetch(https://example.com/*)` does not, and
+  `deny = ["web_fetch(http://*)"]` refuses it.
+- An address that is not `http(s)` (`ftp:`, `file:`, `javascript:`), or
+  that cannot be read with certainty, ends the fetch with an error, as do
+  an address the fetch has already been through (a loop) and an eleventh
+  redirect.
+- Credentials written in the URL (`https://user:pw@host/`) are sent on only
+  to a redirect within the same scheme, host and port that names no host
+  of its own. Messages show URLs without them.
+- `301` and `302` turn a `POST` into a `GET`, `303` turns every method but
+  `HEAD` into a `GET`, `307` and `308` keep the method.
+
+An allowed hop is followed inside the call only where nothing else could
+object to the address. Where [hooks](hooks.md) are configured — any hook:
+atelier does not tell which ones would look at a fetch — every redirect
+ends the fetch as in the third case, because a `pre_tool` hook sees an
+address only as a call. The same holds for a subagent in the background,
+whose approval is not shown its hooks, and where the rules and the HTTP
+client do not read the same host out of an address. A `web_fetch` run by a
+[subagent in a process of its own](agents.md) is approved in the parent
+process and knows nothing of the rules: it stops at every redirect too.
+
+Only HTTP redirects are followed: a page that sends a browser elsewhere
+(`<meta http-equiv="refresh">`, a script) is returned as the page it is.
+This is atelier's own `web_fetch`; on the Claude backend claude's
+`WebFetch` does its own fetching, and the rules judge the URL of its
+permission request (see [the Claude backend](#the-claude-backend)).
 
 ### `bash` patterns
 
@@ -812,8 +889,6 @@ nor when the approval reviewer has already decided the call.
 - On the Claude backend, rules and modes reach claude's built-in tools only
   through its permission requests: what claude's own settings allow runs
   unseen (see above).
-- `web_fetch` rules judge the URL asked for; redirects are followed without
-  being re-checked.
 - The [sandbox network list](sandbox.md#the-network) checks TLS server
   names and plain HTTP/1 hosts. Encrypted traffic after the handshake and
   traffic after an HTTP upgrade request are opaque. A public IP rule
