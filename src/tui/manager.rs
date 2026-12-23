@@ -65,6 +65,8 @@ struct Panel {
     launching: Option<mpsc::Receiver<Result<u32>>>,
     /// An order on its way to the Manager agent: what to say of it.
     ordering: Option<mpsc::Receiver<Result<String>>>,
+    /// The dashboard closes once that order is given.
+    leaving: bool,
     focus: Option<u32>,
 }
 
@@ -639,6 +641,11 @@ pub(crate) fn run() -> Result<()> {
                 match rx.try_recv() {
                     Err(TryRecvError::Empty) => {}
                     said => {
+                        // Given: the dashboard was only waiting for that.
+                        if panel.leaving && matches!(said, Ok(Ok(_))) {
+                            return Ok(());
+                        }
+                        panel.leaving = false;
                         panel.note = match said {
                             Ok(Ok(said)) => said,
                             Ok(Err(e)) => format!("Order not given · {e:#}"),
@@ -686,6 +693,16 @@ pub(crate) fn run() -> Result<()> {
                 panel.edit(key);
             } else {
                 match key {
+                    // An order that is on its way is given first: leaving
+                    // in the middle of a start would lose it.
+                    Key::Char('q') | Key::Esc | Key::Ctrl('c' | 'd')
+                        if panel.ordering.is_some() && !panel.leaving =>
+                    {
+                        panel.leaving = true;
+                        panel.note =
+                            "Giving the order, then leaving · q again leaves now and may lose it"
+                                .into();
+                    }
                     Key::Char('q') | Key::Esc | Key::Ctrl('c' | 'd') => return Ok(()),
                     Key::Up | Key::Char('k') => panel.select(false, false),
                     Key::Down | Key::Char('j') => panel.select(true, false),

@@ -549,6 +549,9 @@ fn a_rule_of_the_operator_s_still_asks_before_a_manager_tool() {
     let row = agent_row(&mock, &home);
     assert_eq!(row["state"], "approval", "{row}");
     assert_eq!(row["request"]["params"]["tool"], "session_stop", "{row}");
+    let (_, list, _) = ordered(atelier(&mock, &home, &home, &["manager", "list"]));
+    has(&list, "approval");
+    has(&list, &format!("Arguments {{\"session\":\"{dir}\"}}"));
     let (code, _, err) = order(&mock, &home, &["another"]);
     assert_eq!(code, 1, "{err}");
     has(&err, "is waiting for the operator's answer");
@@ -777,6 +780,28 @@ fn an_order_from_the_dashboard_starts_it_and_it_outlives_the_dashboard() {
     assert_eq!(repl.finish(), 0, "{}", repl.stderr());
     assert!(ateliers_in(&agent_dir(&home)).is_empty());
     assert!(ateliers_in(&home).is_empty());
+}
+
+/// Leaving the dashboard right after an order does not lose it: the order
+/// is given first, even when the Manager agent had to be started for it.
+#[test]
+fn an_order_is_given_before_the_dashboard_leaves() {
+    let mock = model();
+    let home = project("leave");
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("not running");
+    manager.keys(b"o");
+    manager.wait_for("Order for the Manager agent");
+    manager.line("keep this");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    wait_until("the order to reach the model", || {
+        mock.prompts().iter().any(|p| p.ends_with("keep this"))
+    });
+    wait_until("the Manager agent to be idle", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    end(&home);
 }
 
 /// What the Manager agent asks the operator is among the things that wait

@@ -50,7 +50,8 @@ running:
 
 - In the dashboard, press **o**, type the order and press Enter. The
   dashboard says `Order given to the Manager agent` and goes on showing the
-  sessions while it works.
+  sessions while it works. If you leave with **q** before it says so, it
+  gives the order first and then closes.
 - From a shell, [`atelier manager order`](#atelier-manager-order).
 - In its own conversation: select its row and press Enter. What you type
   there is an order like the others, and you see everything it does.
