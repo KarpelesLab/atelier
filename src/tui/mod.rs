@@ -1,12 +1,16 @@
 //! Minimal terminal interface.
 //!
-//! The prompt has a single input line and a status strip
-//! (model · cwd · git branch · token counters). The input row redraws in place;
+//! The prompt has an input line — as many rows as the draft on it takes —
+//! and a status strip (model · cwd · git branch · token counters). The input
+//! redraws in place;
 //! **everything else — assistant text, reasoning, tool activity — prints to the
 //! terminal scrollback and is never redrawn.** The settings, worker and
 //! Manager screens use the alternate buffer. Streamed output interleaves above
-//! the live input line. The terminal itself — raw mode, keys, size — is
-//! [`term`], atelier's own small layer over it.
+//! the live input line. The terminal itself — raw mode, keys, pastes, size — is
+//! [`term`], atelier's own small layer over it; the draft and its editing are
+//! [`input`]; what the prompt adds to them — the history of what was entered
+//! ([`history`]), completion ([`complete`]) — is [`line`]. `docs/keys.md` is
+//! the user's side of all three.
 //!
 //! # Contract (stable — implementers must not change this signature)
 //!
@@ -18,7 +22,9 @@
 //! ## Design & invariant
 //!
 //! The bottom of the screen holds a *live region* — an optional in-progress
-//! output line, a reverse-video status strip, and the input line — which is the
+//! output line, a reverse-video status strip, the input line in its rows, and
+//! under it what the input line shows for the moment (the candidates of a
+//! completion, a search through the history) — which is the
 //! **only** thing ever redrawn. Every complete line of model output, reasoning,
 //! tool activity, and the user's own submitted prompts is *committed* to the
 //! scrollback above the live region exactly once and never touched again.
@@ -28,7 +34,8 @@
 //! down, prints any newly-committed lines (which scroll the terminal naturally),
 //! then repaints the live region below them and parks the cursor in the input
 //! line. Because committed lines are drained and printed once, they become
-//! immutable scrollback; only the two/three-row live region is ever rewritten.
+//! immutable scrollback; only the live region is ever rewritten. How far up
+//! its top is depends on what the terminal did to it since: see [`Drawn`].
 //!
 //! ## Known limitations (see also `input.rs`)
 //!
@@ -41,12 +48,19 @@
 //!   and **never stops its background agents** (see `src/claude`). Ctrl-D on
 //!   an empty line exits between turns — twice, if claude has background
 //!   work running.
-//! - **Terminal height must be ≥ 3 rows.** The live region occupies up to three
-//!   rows and the redraw moves the cursor up by up to two; on a 1–2 row terminal
-//!   the accounting degrades (no crash, but the strip may be clipped).
-//! - Column math is one-per-`char` (no Unicode width); wide/combining glyphs
-//!   mis-place the cursor. Mid-turn resizes are absorbed because [`Renderer::refresh`]
-//!   re-reads the terminal width every time rather than caching it.
+//! - **Terminal height must be ≥ 3 rows.** The live region is at least the
+//!   strip and one row of input, with a row of output above them at times; on
+//!   a 1–2 row terminal the accounting degrades (no crash, but the strip may
+//!   be clipped).
+//! - **A window that gets narrower** is redrawn right on a terminal that
+//!   wraps its lines again, as most do, and on one that cuts them off, as long
+//!   as [`term::rewraps`] tells which it is — and as long as the live region,
+//!   wrapped again, still fits the window: rows of it that the terminal
+//!   scrolled out of the window stay in the scrollback.
+//! - Columns are counted as terminals count them ([`input::char_width`]: two
+//!   for CJK and most emoji, none for combining marks), from tables of
+//!   atelier's own: a character the terminal draws at another width than the
+//!   table says mis-places the cursor on its row.
 //!
 //! ## Working state & queued input
 //!
