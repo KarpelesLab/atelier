@@ -88,8 +88,11 @@ pub fn logout() -> Result<()> {
 }
 
 /// Run the full interactive login (open browser, loopback callback, exchange)
-/// and return+persist the tokens.
-pub fn login() -> Result<Tokens> {
+/// and return+persist the tokens. `open` is given the URL to send the user
+/// to: it opens the browser, and says the URL where the user can read it —
+/// which is not this process's stderr when the session runs in the
+/// background.
+pub fn login(open: &mut dyn FnMut(&str)) -> Result<Tokens> {
     // 1. PKCE + anti-forgery material, all from the OS CSPRNG.
     let code_verifier = random_b64url(32);
     let code_challenge = pkce_challenge(&code_verifier);
@@ -119,8 +122,7 @@ pub fn login() -> Result<Tokens> {
         .join("&");
     let auth_url = format!("{AUTHORIZE_URL}?{query}");
 
-    oauth::open_browser(&auth_url);
-    eprintln!("If your browser didn't open, visit:\n{auth_url}");
+    open(&auth_url);
 
     // 4. Accept the single callback connection, parse it, verify state.
     let (fields, mut stream) = loopback.wait(CALLBACK_TIMEOUT, "the OpenAI sign-in")?;

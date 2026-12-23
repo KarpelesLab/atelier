@@ -658,7 +658,14 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
         }
         "/login" => {
             ui.info("opening your browser to sign in with ChatGPT…");
-            match auth::login() {
+            // The URL is said like everything else, so that it reaches
+            // every front end of the session (see `/mcp login`).
+            let mut open = |url: &str| {
+                crate::oauth::open_browser(url);
+                ui.info("if your browser didn't open, visit:");
+                ui.info(url);
+            };
+            match auth::login(&mut open) {
                 Ok(tokens) => {
                     session.use_chatgpt(tokens, None);
                     ui.info("signed in — requests now use your ChatGPT plan (Responses API)");
