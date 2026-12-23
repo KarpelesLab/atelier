@@ -4558,3 +4558,60 @@ fn a_session_stopped_in_a_turn_that_will_not_end_makes_way_for_the_next() {
     wait_until("the session's process to be gone", || !alive(after));
     assert!(ateliers_in(&dir).is_empty());
 }
+
+/// A terminal that really goes away: the atelier at it is the leader of a
+/// session whose controlling terminal the pseudo-terminal is — as it is
+/// under no shell at all, or `exec`'d from one — and it is hung up. It
+/// dies, as the terminal's foreground job does, and the session in the
+/// background does not: it was started in a process group of its own,
+/// which a terminal's end is not signalled to.
+#[test]
+fn a_background_session_survives_its_terminal_hanging_up() {
+    if Command::new("setsid").arg("--version").output().is_err() {
+        eprintln!("skipped: no setsid(1) to give the terminal a session with");
+        return;
+    }
+    let mock = echo();
+    let dir = project("bg-hup");
+    let plain = atelier(&mock.base_url(), &dir, &[]);
+    let mut cmd = Command::new("setsid");
+    cmd.arg("--ctty").arg(BIN).current_dir(&*dir);
+    for (key, value) in plain.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    let mut term = Term::spawn(cmd);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    // (`setsid` became the atelier: the session's leader is the terminal's.)
+    let exe = std::fs::read_link(format!("/proc/{}/exe", term.pid())).unwrap();
+    assert_eq!(exe, Path::new(BIN));
+    assert_eq!(group_of(term.pid()), Some(term.pid()));
+    assert_eq!(group_of(host), Some(host));
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+
+    Command::new("kill")
+        .args(["-HUP", &term.pid().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(term.exit(), -1);
+    wait_until("the terminal to be off the session", || {
+        Remote::connect(&dir).result("owner/status", json!({}))["remotes"] == 0
+    });
+    assert!(alive(host));
+
+    let mut back = Term::start(&mock, &dir, &[]);
+    back.wait_for("re: one");
+    back.wait_for("── now ──");
+    back.line("say two");
+    back.wait_for("re: two");
+    wait_idle(&dir);
+    back.line("/stop");
+    assert_eq!(back.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+    assert!(ateliers_in(&dir).is_empty());
+}

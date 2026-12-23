@@ -800,6 +800,14 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
             link.busy = false;
             run_line(link, &line);
         }
+        // An owner from before sessions could be stopped does not know how.
+        (Sent::Stop, Some(_)) => r.push_line(
+            format!(
+                "! the session could not be stopped from here ({}): it goes on",
+                why.unwrap_or_default()
+            ),
+            false,
+        ),
         (Sent::Steer(_) | Sent::Interrupt | Sent::Status, _) if why.is_none() => {}
         (Sent::Interrupt, Some(crate::serve::code::NO_TURN)) => {}
         (_, _) => {
