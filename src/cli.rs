@@ -36,6 +36,8 @@ usage: atelier [--continue | --resume ID | --fork ID] [--mode MODE]
                      [--listen WHERE [--allow-origin ORIGIN]... [--max-sessions N]]
        atelier acp [--mode MODE] [--max-turns N]
        atelier manager [list | --json]
+       atelier manager order [--no-wait] [--] <order...>
+       atelier manager mcp [--no-approvals]
        atelier update | coordinator [status|stop]
        atelier local [status|download|update|stop]
        atelier oxinfer [status|models [KIND]|catalog [KIND]|requests] [--json]
