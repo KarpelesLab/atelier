@@ -609,7 +609,10 @@ impl Session {
                     let root = worktree.as_ref().map(Worktree::root);
                     let session = self.child(&task.agent, link.clone(), root);
                     let process = task.process.then(|| self.process(false));
-                    owns[index] = Own::of(&task.agent, &self.trust, &self.root);
+                    // Judged against this session's root, wherever the
+                    // child works.
+                    owns[index] = Own::of(&task.agent, &self.trust, &self.root)
+                        .map(|own| own.working_in(root));
                     jobs.push((index, session, task, link, worktree, process, watch));
                     slots.push(Slot::Running);
                 }

@@ -211,6 +211,10 @@ A call the agent's own `deny` refuses is told so in the agent's name:
 error: refused by the permission rule `bash(git push *)` of the agent test-fixer (.atelier/agents/test-fixer.md). This agent is not given that: do not retry it in another form — take an approach the rule does not cover, or say in your report what you needed.
 ```
 
+For an agent [isolated in a worktree](#worktree-isolation), a path pattern
+in one of its `deny` rules (`write(.github/**)`) names that file in its
+worktree and in the project directory alike.
+
 "Always" at a prompt for a subagent's call saves its rule where it always
 does, in the project's `atelier.toml`: nothing is ever written to an agent's
 file.

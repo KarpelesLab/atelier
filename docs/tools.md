@@ -964,10 +964,16 @@ error result.
 
 `task` calls that follow one another in one step run at the same time; their
 results come back in call order. Subagents have every limit the caller has —
-the same project root, the same permission rules, the same approval prompts
-— and never `task` itself. The tool is run by the agent loop rather than by
+the same project root, the same permission rules (plus those [of the agent's
+own file](agents.md#rules-of-its-own)), the same approval prompts — and
+never `task` itself. The tool is run by the agent loop rather than by
 `Tool::call`, and is not offered to the [Claude backend](claude.md), which
 has subagents of its own.
+
+The call fires no `pre_tool` or `post_tool` [hook](hooks.md#subagent-events).
+A `subagent_start` hook can refuse it — the result is then
+`error: blocked by a subagent_start hook: …` — and what a `subagent_stop`
+hook says is appended to the result in a `<hook-context>` block.
 
 ## `peers`, `peer_send`
 

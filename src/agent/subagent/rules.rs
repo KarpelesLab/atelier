@@ -66,6 +66,9 @@ pub(super) struct Own {
     rules: Permissions,
     /// The deny rules alone, ready to judge a call.
     deny: Policy,
+    /// The directory the agent works in, when that is not the one its
+    /// calls are judged against (see [`Own::working_in`]).
+    worktree: Option<PathBuf>,
     /// Why some of the file's allow rules are not in force, if so.
     withheld: Option<String>,
 }
@@ -123,8 +126,19 @@ impl Own {
                 reviewer: None,
             },
             deny: Policy::new(&deny, &Permissions::default(), home),
+            worktree: None,
             withheld,
         })
+    }
+
+    /// These rules for an agent that works in `worktree`, a root of its
+    /// own, while its parent judges its calls against the parent's. A path
+    /// pattern of a deny rule (`write(.github/**)`) then names the file in
+    /// either directory: the agent is to keep off it where it works, and
+    /// is not let at the parent's copy instead.
+    pub(super) fn working_in(mut self, worktree: Option<&Path>) -> Self {
+        self.worktree = worktree.map(Path::to_path_buf);
+        self
     }
 
     /// The tool result for a call one of the agent's own deny rules
@@ -132,10 +146,10 @@ impl Own {
     /// directory the session's rules are read against for this agent.
     pub(super) fn refusal(&self, tool: &str, arguments: &str, root: &Path) -> Option<String> {
         let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-        let verdict = self.deny.decide(tool, &args, root);
-        if verdict.decision != Decision::Deny {
-            return None;
-        }
+        let roots = [Some(root), self.worktree.as_deref()];
+        let verdict = (roots.into_iter().flatten())
+            .map(|root| self.deny.decide(tool, &args, root))
+            .find(|verdict| verdict.decision == Decision::Deny)?;
         let rule = verdict.by.map(|by| by.rule).unwrap_or_default();
         Some(format!(
             "error: refused by the permission rule `{rule}` of the agent {} ({}). This agent is \
@@ -532,6 +546,24 @@ mod tests {
             assert_eq!(came(mode, "bash", CARGO_TEST), Came::Ran, "{mode}");
             assert_eq!(came(mode, "write", WRITE), Came::Ran, "{mode}");
         }
+
+        // In a worktree of its own, judged by a parent whose root is the
+        // project: the rule's path is the file in either place, however
+        // the agent spells it.
+        let worktree = root.parent().unwrap().join("worktrees/agent-1");
+        let own = Own::of(&fixer, &trust, &root).unwrap();
+        let there = format!(r#"{{"path": "{}/.github/ci.yml"}}"#, worktree.display());
+        let here = format!(r#"{{"path": "{}/.github/ci.yml"}}"#, root.display());
+        assert!(own.refusal("write", &there, &root).is_none());
+        let own = own.working_in(Some(&worktree));
+        for arguments in [&there, &here, &r#"{"path": ".github/ci.yml"}"#.to_string()] {
+            assert!(
+                own.refusal("write", arguments, &root).is_some(),
+                "{arguments}"
+            );
+        }
+        let elsewhere = format!(r#"{{"path": "{}/src/a.rs"}}"#, worktree.display());
+        assert!(own.refusal("write", &elsewhere, &root).is_none());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
