@@ -93,6 +93,11 @@ pub struct Settings {
     /// This instance among the others (see [`crate::coord`]).
     #[serde(default, skip_serializing_if = "CoordinatorSettings::is_unset")]
     pub coordinator: CoordinatorSettings,
+    /// What an agent may decide through Atelier Manager's tools (see
+    /// `manager::tools`). Honoured in the user-global file only: whether
+    /// an agent answers tool approvals is not a project's to say.
+    #[serde(default, skip_serializing_if = "ManagerSettings::is_unset")]
+    pub manager: ManagerSettings,
     /// Bounds on `/loop`.
     #[serde(default, skip_serializing_if = "LoopSettings::is_unset")]
     pub loops: LoopSettings,
@@ -112,6 +117,28 @@ pub struct LoopSettings {
 }
 
 impl LoopSettings {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `[manager]`: what an agent using the Manager tools (`atelier manager
+/// mcp`, `docs/manager-tools.md`) may decide in the operator's place.
+///
+/// ```toml
+/// [manager]
+/// approvals = false
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ManagerSettings {
+    /// Whether the tools may answer a session's pending tool approval
+    /// (default true). `false` keeps approvals to the operator: the tools
+    /// then only report what is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<bool>,
+}
+
+impl ManagerSettings {
     fn is_unset(&self) -> bool {
         *self == Self::default()
     }
@@ -772,7 +799,8 @@ impl Settings {
     ///   relative to the file it is in). The project's, when it has one.
     /// - **The user's file only**: `[local]` and `[sandbox] root` — what to
     ///   download and run, and what of the host the sandbox guest can read,
-    ///   are not a repository's to choose.
+    ///   are not a repository's to choose — and `[manager]`: neither is who
+    ///   answers tool approvals.
     /// - **The project's file only**: `[[diagnostics]]`. Checkers run the
     ///   project's own build (`cargo check` runs build scripts), and a list
     ///   of them replaces detection: one list for every project would be
@@ -886,6 +914,7 @@ impl Settings {
                 max_background: p.agents.max_background.or(u.agents.max_background),
             },
             local: u.local.clone(),
+            manager: u.manager.clone(),
             oxinfer: OxinferSettings {
                 provider: pick(&p.oxinfer.provider, &u.oxinfer.provider),
                 models: {
@@ -1541,6 +1570,23 @@ command = "cargo clippy"
         let s = Settings::layered(&user, &Settings::default());
         assert!(s.diagnostics.is_empty());
         assert_eq!(s.local.model.as_deref(), Some("user/weights"));
+    }
+
+    /// Who answers tool approvals is the user's to say, in either
+    /// direction: a project's `[manager]` is never read.
+    #[test]
+    fn layered_takes_the_manager_table_from_the_users_file_only() {
+        let on = parse("[manager]\napprovals = true\n");
+        let off = parse("[manager]\napprovals = false\n");
+        let unset = Settings::default();
+        assert_eq!(Settings::layered(&off, &on).manager.approvals, Some(false));
+        assert_eq!(Settings::layered(&on, &off).manager.approvals, Some(true));
+        assert_eq!(Settings::layered(&unset, &off).manager.approvals, None);
+        // Written back as it was read, and left out when unset.
+        let text = tomlproc::serde::to_string_pretty(&off).unwrap();
+        assert_eq!(parse(&text).manager.approvals, Some(false));
+        let plain = tomlproc::serde::to_string_pretty(&unset).unwrap();
+        assert!(!plain.contains("manager"), "{plain}");
     }
 
     #[test]
