@@ -79,6 +79,9 @@ const SETTLE: Duration = Duration::from_secs(10);
 /// How long an order that was waiting for the turn in progress has to
 /// start a turn of its own once that one is over.
 const NEXT_TURN: Duration = Duration::from_secs(60);
+/// How long an order waits for a session that is between two states — a
+/// turn about to start, a command about to end — to take it.
+const BETWEEN: Duration = Duration::from_secs(15);
 
 #[cfg(tui)]
 const ROLE: &str = "\
@@ -263,8 +266,11 @@ pub(crate) fn give(text: &str) -> Result<Given> {
         );
     }
     let mut running = link.turn;
-    // (Twice more: a turn can start or end between looking and sending.)
-    for _ in 0..3 {
+    // (Again, for a while: a turn can start or end between looking and
+    // sending, and what another remote just sent is a moment in becoming
+    // the turn this order joins.)
+    let deadline = Instant::now() + BETWEEN;
+    while Instant::now() < deadline {
         let sent = match running {
             Some(turn) => link.call(
                 "turn/steer",
@@ -290,6 +296,10 @@ pub(crate) fn give(text: &str) -> Result<Given> {
                 Some((code::TURN_RUNNING, Some(turn))) if running.is_none() => {
                     running = Some(turn);
                 }
+                // Busy with something that is not a turn, or not one yet.
+                Some((code::TURN_RUNNING, None)) if running.is_none() => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 Some((code::NO_TURN, _)) if running.is_some() => running = None,
                 Some(_) => {
                     link.close();
@@ -303,7 +313,10 @@ pub(crate) fn give(text: &str) -> Result<Given> {
         }
     }
     link.close();
-    bail!("the Manager agent is between turns: the order was not given. Try again")
+    bail!(
+        "the Manager agent is busy with something that is not a turn (a command typed at its \
+         terminal, or a turn about to start): the order was not given. Try again"
+    )
 }
 
 /// How the turn of an order ended.
