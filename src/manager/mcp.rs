@@ -237,7 +237,9 @@ fn listed(tool: &dyn Tool) -> Value {
     let spec = tool.spec();
     let read_only = !tool.mutates(&json!({}));
     let mut annotations = json!({ "readOnlyHint": read_only });
-    if tool.name() == "session_close" {
+    // What ends a session. The first only ends one with nothing left to
+    // do; the second cuts its work short.
+    if matches!(tool.name(), "session_close" | "session_stop") {
         annotations["destructiveHint"] = json!(true);
     }
     json!({
@@ -297,6 +299,11 @@ mod tests {
         assert_eq!(hint("session_wait"), json!({ "readOnlyHint": true }));
         assert_eq!(hint("session_send"), json!({ "readOnlyHint": false }));
         assert_eq!(hint("session_approve"), json!({ "readOnlyHint": false }));
+        #[cfg(tui)]
+        for ends in ["session_close", "session_stop"] {
+            let hints = json!({ "readOnlyHint": false, "destructiveHint": true });
+            assert_eq!(hint(ends), hints, "{ends}");
+        }
         for tool in listed {
             assert!(tool["description"].as_str().unwrap().len() > 80, "{tool}");
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");

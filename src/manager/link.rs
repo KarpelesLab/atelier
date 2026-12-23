@@ -4,8 +4,9 @@
 //! It is the remote of `docs/protocol.md` ("A session shared with its
 //! terminal") without a terminal: attach, ask one thing or answer one
 //! request, detach. Nothing is kept open between two tool calls, so a
-//! session is never held by an agent that went quiet, and a managed session
-//! can still be closed (its owner refuses while a client is attached).
+//! session is never held by an agent that went quiet, and a background
+//! session can still be closed (its owner refuses while a client is
+//! attached).
 //!
 //! - [`Link::open`] checks that the socket is still the process the board
 //!   described (`owner/status` against the [`Record`]), attaches
@@ -20,6 +21,7 @@
 //!   request, an invalid one is ignored, and somebody else may have been
 //!   faster.
 //! - [`Link::close`] detaches and waits for the owner to have noticed.
+//! - [`Link::stop`] ends the session, whatever it is doing.
 //!
 //! No method here is `session/yield`: nothing in Manager takes a session
 //! over.
@@ -336,17 +338,37 @@ impl Link {
     }
 }
 
+impl Link {
+    /// End the session this is attached to, whatever it is doing
+    /// (`session/stop`): the turn in progress, the command it runs and what
+    /// it started in the background stop, the session is saved, and its
+    /// process exits. Returns how long the owner gives itself to let go
+    /// before it ends where it is.
+    ///
+    /// The one place the Manager tools end a session that is at work:
+    /// what `/stop` does at a terminal on it.
+    pub fn stop(mut self) -> Result<Duration> {
+        let said = self.call("session/stop", json!({}), PROMPT)?;
+        let grace = Duration::from_millis(said["grace_ms"].as_u64().unwrap_or(2000));
+        // Its answer is the last thing the owner says before it closes on
+        // every front end (`session/closed`), this one included.
+        let deadline = Instant::now() + LEAVE;
+        while let Ok(Some(_)) = self.next(deadline) {}
+        Ok(grace)
+    }
+}
+
 /// The owner's refusal behind `error`, when that is what it is.
 pub(crate) fn refusal(error: &anyhow::Error) -> Option<&Refused> {
     error.downcast_ref::<Refused>()
 }
 
-/// Ask a managed session to end (`managed/close`). The owner refuses while
-/// it is busy, has work in the background or a client attached, and when it
-/// is not the session the record describes.
+/// Ask a background session to end (`managed/close`). The owner refuses
+/// while it is busy, has work in the background or a client attached, and
+/// when it is not the session the record describes.
 ///
-/// The one place the Manager tools end a session, on today's semantics:
-/// whoever generalises closing changes this function.
+/// The one place the Manager tools end a session that has nothing left to
+/// do: whoever changes what closing allows changes this function.
 #[cfg(tui)]
 pub(crate) fn close(record: &Record) -> Result<()> {
     crate::own::close_managed(record)
@@ -360,7 +382,7 @@ pub(crate) fn alive(record: &Record) -> bool {
     }
 }
 
-/// Start a managed session in `directory`, resuming (`false`) or forking
+/// Start a background session in `directory`, resuming (`false`) or forking
 /// (`true`) the saved conversation `saved` when one is named, and wait up to
 /// `within` for it to be ready. Returns its pid.
 ///
