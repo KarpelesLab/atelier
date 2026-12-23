@@ -138,11 +138,12 @@ the only orders it follows are yours. Your instruction files and
 
 Its tools are the eleven [Manager tools](manager-tools.md), and `ask`,
 `todo` and `memory`. With a CLI backend (Claude Code, Codex) the CLI is
-given them through atelier's relay, as a session's tools are. Claude Code's
-own file, search and shell tools are switched off, and a tool of the CLI's
-own that asks leave to run is refused. What a CLI runs without asking
-anyone still runs: Codex, for one, reads files with commands it holds
-safe, in the agent's directory.
+given them through atelier's relay, as a session's tools are, and is
+launched to speak from the agent's role and without tools of its own:
+[Claude Code](claude.md#a-session-with-a-role) with none of its built-in
+tools, [Codex](codex.md#a-session-with-a-role) with its native tools
+switched off, in a read-only sandbox that grants no escalation. A tool of
+the CLI's own that asks leave to run all the same is refused.
 
 Its own session is on the list it sees, marked as its own, and is not one
 it can send to, interrupt, close or stop.

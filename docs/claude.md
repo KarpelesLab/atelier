@@ -103,6 +103,27 @@ marked to load up front (`anthropic/alwaysLoad`), not deferred behind
 atelier's. If atelier's tools can't be offered (no Unix sockets, or an MCP
 server already named `atelier`), claude's are never switched off.
 
+### A session with a role
+
+A session that is not a coding session — the
+[Manager agent](manager.md#the-manager-agent) is the one there is — has a
+system prompt and a tool set of its own, and claude is launched for it
+accordingly:
+
+- Its role is claude's system prompt (`--system-prompt`), in place of
+  claude's own and of what atelier adds for a coding session, which names
+  tools this session does not have. The role is followed by a note that its
+  tools are those of the `atelier` server and what the
+  `<atelier-context>` block is.
+- None of claude's built-in tools are offered (`--tools ""`), whatever
+  `ATELIER_CLAUDE_BUILTINS` says, and no MCP server but atelier's relay is
+  loaded (`--strict-mcp-config`): the session works with the tools of its
+  role and no others. Where atelier's tools cannot be offered, it has no
+  tools.
+- A tool of claude's own that asks leave to run all the same is refused.
+
+Its conversation is kept and resumed like any other.
+
 ## How atelier's tools reach claude
 
 claude can only use extra tools from MCP servers it launches itself, while

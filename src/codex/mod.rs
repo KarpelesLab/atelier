@@ -57,9 +57,88 @@ fn input(text: &str, images: &[String]) -> Value {
 
 fn policy(mode: Mode) -> (&'static str, &'static str) {
     match mode {
-        Mode::Plan | Mode::Delegate => ("read-only", "never"),
+        Mode::Plan | Mode::Delegate => RELAY_ONLY,
         Mode::AskEdits => ("read-only", "untrusted"),
         Mode::AutoEdit | Mode::Yolo => ("workspace-write", "untrusted"),
+    }
+}
+
+/// The sandbox and the approval policy that leave Codex nothing of its own
+/// to do: it may write nowhere, and what the sandbox refuses is refused —
+/// it cannot ask for more.
+const RELAY_ONLY: (&str, &str) = ("read-only", "never");
+
+/// The features switched off when the app-server is started for a session
+/// that works with atelier's relay alone: the native shell, and what
+/// brings in tools and commands from elsewhere. `--disable` rejects a name
+/// the installed Codex does not know, so these are the ones every
+/// supported version has.
+const RELAY_ONLY_FLAGS: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "hooks",
+    "plugins",
+    "apps",
+    "multi_agent",
+    "code_mode",
+    "skill_mcp_dependency_install",
+];
+
+/// The features a thread with a role is opened without: every feature that
+/// gives the model a tool of Codex's own or runs something for it. A
+/// `features` table in a thread's configuration replaces what `--disable`
+/// said when the app-server started, so [`RELAY_ONLY_FLAGS`] are named
+/// again; a name the installed Codex does not know is ignored here, so the
+/// list can follow Codex as it grows. (Web search is a setting of its own;
+/// see [`Bridge::open`].)
+const ROLE_FEATURES_OFF: &[&str] = &[
+    // What reads a file without a command.
+    "view_image",
+    // Agents and work of Codex's own.
+    "multi_agent_v2",
+    "goals",
+    "sleep_tool",
+    // What reaches outside the conversation.
+    "image_generation",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "tool_suggest",
+];
+
+/// A session Codex is opened for that is no coding session: it speaks from
+/// instructions of its own, and works with the tools atelier relays and
+/// none of Codex's.
+#[derive(Clone, Copy)]
+pub(crate) enum Own<'a> {
+    /// A standalone, read-only review, which leaves no thread behind.
+    Review(&'a str),
+    /// A session with a role (see `agent::role`): a conversation like any
+    /// other, kept and resumed, in any mode — Codex's own sandbox and
+    /// approval policy are at their most restrictive whatever the mode,
+    /// which is about what atelier's tools may do.
+    Role(&'a str),
+}
+
+impl<'a> Own<'a> {
+    /// What a session is, given the system prompt of its review or of its
+    /// role, if it has one.
+    pub(crate) fn of(review: Option<&'a str>, role: Option<&'a str>) -> Option<Self> {
+        review.map(Own::Review).or(role.map(Own::Role))
+    }
+
+    fn instructions(self) -> &'a str {
+        match self {
+            Own::Review(system) | Own::Role(system) => system,
+        }
+    }
+
+    /// What it is, in an error.
+    fn name(self) -> &'static str {
+        match self {
+            Own::Review(_) => "a read-only review",
+            Own::Role(_) => "a session with a role of its own",
+        }
     }
 }
 
@@ -68,7 +147,7 @@ impl Bridge {
         bin: &str,
         root: &Path,
         tools: Vec<ToolSpec>,
-        review: bool,
+        relay_only: bool,
     ) -> Result<Self> {
         let (tx, incoming) = mpsc::channel();
         #[cfg(unixlike)]
@@ -82,18 +161,10 @@ impl Bridge {
         let mut cmd = Command::new(bin);
         cmd.arg("app-server");
         // Apply before initialization as well as requesting a read-only
-        // thread. No native shell or plugin hooks on a standalone review.
-        if review {
-            for feature in [
-                "shell_tool",
-                "unified_exec",
-                "hooks",
-                "plugins",
-                "apps",
-                "multi_agent",
-                "code_mode",
-                "skill_mcp_dependency_install",
-            ] {
+        // thread. No native shell or plugin hooks on a standalone review,
+        // nor in a session with a role.
+        if relay_only {
+            for feature in RELAY_ONLY_FLAGS {
                 cmd.args(["--disable", feature]);
             }
         }
@@ -197,9 +268,12 @@ impl Bridge {
         resume: Option<(&str, bool, Option<&str>)>,
         model: Option<&str>,
         mode: Mode,
-        review: Option<&str>,
+        own: Option<Own<'_>>,
     ) -> Result<(String, Option<String>)> {
-        let (sandbox, approval) = policy(mode);
+        let (sandbox, approval) = match own {
+            Some(Own::Role(_)) => RELAY_ONLY,
+            _ => policy(mode),
+        };
         let mut params = json!({
             "cwd":root, "sandbox":sandbox, "approvalPolicy":approval, "approvalsReviewer":"user",
             "developerInstructions":"The user is talking to you through atelier. A leading <atelier-context> block contains automatically gathered project context. Prefer atelier's MCP tools when available. They use paths relative to the project root and enforce the user's atelier permissions."
@@ -207,20 +281,33 @@ impl Bridge {
         if let Some(model) = model {
             params["model"] = model.into();
         }
-        if let Some(system) = review {
+        if let Some(own) = own {
             // Config overlays are merged. Each external MCP server has to
             // be disabled explicitly, including servers from project files.
             let config = self.request("config/read", json!({"cwd":root}))?;
-            let servers = config["config"]["mcp_servers"].as_object().context(
-                "Codex did not report its MCP servers. Cannot start a read-only review.",
-            )?;
-            params["developerInstructions"] = system.into();
-            params["ephemeral"] = true.into();
+            let servers = config["config"]["mcp_servers"]
+                .as_object()
+                .with_context(|| {
+                    format!(
+                        "Codex did not report its MCP servers. Cannot start {}.",
+                        own.name()
+                    )
+                })?;
+            params["developerInstructions"] = own.instructions().into();
             params["config"] = json!({"mcp_servers":{}, "web_search":"disabled"});
+            match own {
+                Own::Review(_) => params["ephemeral"] = true.into(),
+                Own::Role(_) => {
+                    for feature in RELAY_ONLY_FLAGS.iter().chain(ROLE_FEATURES_OFF) {
+                        params["config"]["features"][feature] = false.into();
+                    }
+                }
+            }
             for name in servers.keys() {
                 if name == "atelier" {
                     bail!(
-                        "Codex MCP server 'atelier' conflicts with the read-only review relay. Rename it in your Codex configuration."
+                        "Codex MCP server 'atelier' conflicts with the relay of {}. Rename it in your Codex configuration.",
+                        own.name()
                     );
                 }
                 params["config"]["mcp_servers"][name] = json!({"enabled":false});
@@ -255,15 +342,20 @@ impl Bridge {
             "thread/start"
         };
         let reply = self.request(method, params)?;
-        if review.is_some()
-            && (reply["sandbox"]["type"] != "readOnly"
-                || reply["sandbox"]["networkAccess"] != false
-                || reply["approvalPolicy"] != "never"
-                || reply["thread"]["ephemeral"] != true)
-        {
-            bail!(
+        let restricted = reply["sandbox"]["type"] == "readOnly"
+            && reply["sandbox"]["networkAccess"] == false
+            && reply["approvalPolicy"] == "never";
+        match own {
+            Some(Own::Review(_)) if !restricted || reply["thread"]["ephemeral"] != true => bail!(
                 "Codex did not confirm an ephemeral, read-only sandbox with no network access or escalations. Review stopped before sending the diff."
-            );
+            ),
+            // Its configuration may hold Codex to something else (a
+            // managed requirement, say): then it is not a CLI this session
+            // can be left to.
+            Some(Own::Role(_)) if !restricted => bail!(
+                "Codex did not confirm a read-only sandbox with no network access or escalations. A session with a role of its own works with atelier's tools alone, and is not started on a Codex that may use its own."
+            ),
+            _ => {}
         }
         let id = reply["thread"]["id"]
             .as_str()
@@ -494,3 +586,45 @@ fn starts_tool(method: &str, params: &Value) -> bool {
 }
 
 pub(crate) use events::Turn;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session with a role asks Codex for the same sandbox and approval
+    /// policy in every mode, turn by turn: the ones a `plan` session has.
+    #[test]
+    fn a_turn_of_a_session_with_a_role_is_read_only_in_every_mode() {
+        for mode in [Mode::Plan, Mode::AskEdits, Mode::AutoEdit, Mode::Yolo] {
+            let mut turn = Turn::new("t", None, mode, "hello", &[]);
+            turn.relay_only();
+            assert_eq!(
+                turn.params["sandboxPolicy"],
+                json!({"type":"readOnly","networkAccess":false}),
+                "{mode:?}"
+            );
+            assert_eq!(turn.params["approvalPolicy"], "never", "{mode:?}");
+        }
+        assert_eq!(policy(Mode::Plan), RELAY_ONLY);
+    }
+
+    /// A review is a review whatever else the session is, and every feature
+    /// switched off at startup is switched off again for a thread with a
+    /// role, whose `features` table replaces what the flags said.
+    #[test]
+    fn what_a_session_is_to_codex() {
+        assert!(Own::of(None, None).is_none());
+        assert!(matches!(
+            Own::of(Some("r"), Some("m")),
+            Some(Own::Review("r"))
+        ));
+        let role = Own::of(None, Some("m")).unwrap();
+        assert!(matches!(role, Own::Role("m")));
+        assert_eq!(role.instructions(), "m");
+        assert!(
+            RELAY_ONLY_FLAGS
+                .iter()
+                .all(|flag| !ROLE_FEATURES_OFF.contains(flag))
+        );
+    }
+}

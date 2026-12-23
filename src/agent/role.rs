@@ -10,12 +10,18 @@
 //! What a role changes, and all it changes:
 //!
 //! - **The system prompt** is the role's, in place of the coding agent's
-//!   (see `prompt`). A CLI backend speaks from its own system prompt, so
-//!   there the role leads the context block of the first message, as
-//!   standing context.
-//! - **The CLI's own tools** that ask leave are refused
-//!   ([`NO_NATIVE_TOOLS`]): the session works with the tools atelier
-//!   relays to the CLI, which are the role's.
+//!   (see `prompt`). A CLI backend is launched to speak from it too
+//!   ([`Session::cli_role`]): claude with the role as its system prompt,
+//!   Codex with the role as its developer instructions — in place of what
+//!   atelier tells a CLI about a coding session, which names tools this
+//!   session does not have.
+//! - **The CLI's own tools** are no part of it: the session works with the
+//!   tools atelier relays to the CLI, which are the role's. The CLI is
+//!   launched without its own where it can be (claude with none of its
+//!   built-in tools, Codex with its native tools switched off, in a
+//!   read-only sandbox that grants no escalation — see `claude` and
+//!   `codex`), and one that asks leave all the same is refused
+//!   ([`NO_NATIVE_TOOLS`]).
 //! - **News** ([`Session::set_news`]): something the role brings the
 //!   session while it is idle, which starts a turn through the same seam a
 //!   peer's wake does (see `idle`), and is bounded as that is — a number of
@@ -25,13 +31,22 @@
 //! whoever opens it (`app::open_role`).
 
 use super::{Session, Ui};
-use crate::context::ContextItem;
 use crate::permissions::Mode;
 
 /// What a CLI backend is told when it asks leave for a tool of its own in
 /// a session with a role.
 pub(super) const NO_NATIVE_TOOLS: &str = "This session works with the tools atelier gives it \
                                           (mcp__atelier__*) and no others: this one is refused.";
+
+/// What a CLI backend is told after the role it is launched to speak from:
+/// where its tools come from, and what the block is that may lead a
+/// message. (atelier's own loop says as much with its tool list and its
+/// system message.)
+const CLI_NOTE: &str = "\
+You are reached through atelier. The tools your instructions name are the \
+tools of its MCP server, `atelier`, and they are the only tools this session \
+has. A user message may begin with an <atelier-context> block that atelier \
+gathered just before sending it; the user did not type it.";
 
 /// What a role brings an idle session: asked at every idle tick, it hands
 /// over what to tell the model when there is something — the prompt of the
@@ -54,10 +69,10 @@ impl Role {
         &self.system
     }
 
-    /// The role as a CLI backend is told it: standing context, which the
-    /// CLI keeps in its transcript.
-    pub(super) fn context(&self) -> ContextItem {
-        ContextItem::new("your role in this session", &self.system, u8::MAX).standing()
+    /// What a CLI backend is launched to speak from: the role, then what
+    /// reaching it through atelier means.
+    fn for_cli(&self) -> String {
+        format!("{}\n\n{CLI_NOTE}", self.system.trim_end())
     }
 }
 
@@ -75,6 +90,14 @@ impl Session {
             news_max: 0,
             started: 0,
         });
+    }
+
+    /// The system text a CLI backend is launched with when this session has
+    /// a role — which also says the CLI's own tools are not to be offered.
+    /// `None` for a session without one: the CLI speaks from its own
+    /// prompt, with what atelier adds for a coding session.
+    pub(super) fn cli_role(&self) -> Option<String> {
+        self.role.as_ref().map(Role::for_cli)
     }
 
     /// Let `news` start turns in this session while it is idle, at most
@@ -127,19 +150,28 @@ mod tests {
     use crate::agent::tests::{Quiet, scratch_session};
     use std::sync::{Arc, Mutex};
 
-    /// A role replaces the coding prompt, and a CLI is told it as standing
-    /// context instead.
+    /// A role replaces the coding prompt, and a CLI is launched to speak
+    /// from it too — told once, not again in the context of a message.
     #[test]
     fn a_role_is_what_the_session_speaks_from() {
         let (mut session, root) = scratch_session("role-prompt");
         assert!(!session.system_message().contains("SUPERVISE"));
-        session.take_role("SUPERVISE the sessions.".into(), Mode::AutoEdit);
+        assert_eq!(session.cli_role(), None);
+        session.take_role("SUPERVISE the sessions.\n".into(), Mode::AutoEdit);
         assert_eq!(session.mode(), Mode::AutoEdit);
         let system = session.system_message();
         assert!(system.starts_with("SUPERVISE the sessions."), "{system}");
         assert!(!system.contains("AI coding assistant"), "{system}");
-        let told = session.role.as_ref().unwrap().context();
-        assert!(told.standing && told.body == "SUPERVISE the sessions.");
+        let told = session.cli_role().expect("a role for the CLI");
+        let (role, note) = told.split_once("\n\n").expect("the role, then a note");
+        assert_eq!(role, "SUPERVISE the sessions.");
+        assert!(
+            note.starts_with("You are reached through atelier."),
+            "{note}"
+        );
+        assert!(note.contains("<atelier-context>"), "{note}");
+        let context = session.gather_context().unwrap_or_default();
+        assert!(!context.contains("SUPERVISE"), "{context}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

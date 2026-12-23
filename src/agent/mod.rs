@@ -2773,9 +2773,10 @@ impl Session {
         let mut bridge = match self.codex.take() {
             Some(bridge) => bridge,
             None => {
-                let review = self.standalone.as_deref();
+                let role = self.cli_role();
+                let own = codex::Own::of(self.standalone.as_deref(), role.as_deref());
                 let mut bridge =
-                    codex::Bridge::spawn(bin, &self.root, self.offered_tools(), review.is_some())?;
+                    codex::Bridge::spawn(bin, &self.root, self.offered_tools(), own.is_some())?;
                 let (id, serving) = bridge.open(
                     &self.root,
                     self.codex_thread
@@ -2783,7 +2784,7 @@ impl Session {
                         .map(|id| (id, self.fork_pending, self.last_message.as_deref())),
                     model.as_deref(),
                     self.mode,
-                    review,
+                    own,
                 )?;
                 if !self.unsaved
                     && self.codex_thread.as_deref() != Some(&id)
@@ -2808,6 +2809,9 @@ impl Session {
             &text,
             &self.pending_images,
         );
+        if self.role.is_some() {
+            turn.relay_only();
+        }
         if let Some(effort) = &self.cfg.cli_effort {
             bridge.set_effort(&mut turn, &self.root, &self.cfg.model, effort)?;
         }
@@ -2925,6 +2929,7 @@ impl Session {
                     ui.info(&notice);
                 }
             }
+            let role = self.cli_role();
             self.claude = Some(Bridge::spawn_at(
                 &launch,
                 &self.root,
@@ -2938,6 +2943,7 @@ impl Session {
                     through: self.last_message.as_deref(),
                     effort: self.cfg.cli_effort.as_deref(),
                     review: self.standalone.as_deref(),
+                    system: role.as_deref(),
                 },
             )?);
             self.claude_restart = false;
@@ -3003,11 +3009,6 @@ impl Session {
             .iter()
             .filter_map(|p| p.gather(&self.root))
             .collect();
-        // A CLI speaks from its own system prompt: a session's role (see
-        // `role`) reaches it as standing context, said once.
-        if let Some(role) = &self.role {
-            items.push(role.context());
-        }
         // Plan mode is stated up front, so the model plans rather than
         // finding out one refused call at a time.
         let was_told = self.last_ctx.contains_key(MODE_NOTE);

@@ -874,19 +874,24 @@ echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\
 read -r next || exit 0
 "#;
 
-/// The same for `codex app-server`.
+/// The same for `codex app-server`, which is first asked what MCP servers
+/// it has of its own (one, here), and confirms the sandbox and the approval
+/// policy it was asked for.
 const CODEX: &str = r#"#!/bin/sh
 set -eu
 here=$(dirname "$0")
 test "$1" = app-server
+printf '%s\0' "$@" > "$here/cli-argv"
 read -r line
 echo '{"id":1,"result":{}}'
 read -r line
+read -r line
+echo '{"id":2,"result":{"config":{"mcp_servers":{"other":{"command":"other-server"}}}}}'
 IFS= read -r open
 printf '%s\n' "$open" > "$here/cli-args"
-echo '{"id":2,"result":{"thread":{"id":"abc"},"model":"mock"}}'
+echo '{"id":3,"result":{"thread":{"id":"abc"},"model":"mock","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"}}'
 IFS= read -r turn
-echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"id":4,"result":{"turn":{"id":"t"}}}'
 echo '{"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"abc","turnId":"t","command":"echo hello"}}'
 IFS= read -r reply
 printf '%s\n' "$reply" > "$here/cli-reply"
@@ -909,8 +914,13 @@ fn written(home: &Path, file: &str) -> String {
 
 /// With a CLI backend the Manager agent's tools reach the CLI through
 /// atelier's relay — the Manager tools, and no tool that does a session's
-/// work — its role is in what the CLI is told, and the CLI's own tools are
-/// refused.
+/// work. The CLI is launched to speak from the agent's role, not from what
+/// atelier tells a CLI about a coding session, and without its own tools:
+/// claude with none of its built-ins (whatever `ATELIER_CLAUDE_BUILTINS`
+/// says), Codex with its native tools switched off, its own MCP servers
+/// disabled, and a read-only sandbox that grants no escalation — at the
+/// start of the thread and in each turn. A tool of the CLI's own that asks
+/// leave all the same is refused.
 fn the_manager_tools_reach(backend: &str, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -925,14 +935,27 @@ fn the_manager_tools_reach(backend: &str, script: &str) {
     let mut cmd = order_command(&mock, &home, &["relay", "this"]);
     cmd.env("ATELIER_BACKEND", backend)
         .env("ATELIER_CLAUDE_BIN", &cli)
-        .env("ATELIER_CODEX_BIN", &cli);
+        .env("ATELIER_CODEX_BIN", &cli)
+        // Keeping claude's built-ins is for a coding session.
+        .env("ATELIER_CLAUDE_BUILTINS", "keep");
     let mut order = Piped::spawn(cmd);
 
-    // What the CLI was told: the agent's role, and the order.
+    // What the CLI was sent: the order. The agent's role is what the CLI
+    // was launched with (below), and is not said again here.
     let prompt = written(&home, "cli-prompt");
-    has(&prompt, "You are the Manager agent of Atelier");
-    has(&prompt, "session_wait");
     has(&prompt, "relay this");
+    lacks(&prompt, "You are the Manager agent of Atelier");
+    // What the CLI speaks from: the role, then where its tools come from.
+    let speaks_from = |system: &str| {
+        let role = system.find("You are the Manager agent of Atelier");
+        let note = system.find("You are reached through atelier.");
+        assert!(role.is_some() && role < note, "{system}");
+        has(system, "session_wait");
+        has(system, "the only tools this session");
+        // Not what a coding session is told.
+        lacks(system, "project layout");
+        lacks(system, "relative to the project root");
+    };
     let pid = agent_pid(&home);
     assert_eq!(agent_row(&mock, &home)["backend"], backend);
 
@@ -944,17 +967,67 @@ fn the_manager_tools_reach(backend: &str, script: &str) {
         "claude" => {
             assert_eq!(reply["response"]["response"]["behavior"], "deny", "{reply}");
             has(&reply.to_string(), "works with the tools atelier gives it");
-            // Its file and command tools are taken away where it can be told.
-            has(&args, "--disallowedTools\0");
-            let config = args.split('\0').skip_while(|a| *a != "--mcp-config").nth(1);
-            let config: Value = serde_json::from_str(config.expect("--mcp-config")).unwrap();
+            let argv: Vec<&str> = args.split('\0').collect();
+            let after = |flag: &str| {
+                let at = argv.iter().position(|a| *a == flag);
+                at.map(|at| argv[at + 1])
+            };
+            // The role is its system prompt, in place of claude's own.
+            speaks_from(after("--system-prompt").expect("a system prompt of its own"));
+            assert!(!argv.contains(&"--append-system-prompt"), "{argv:?}");
+            // None of claude's tools, and no server but atelier's relay.
+            assert_eq!(after("--tools"), Some(""), "{argv:?}");
+            assert!(argv.contains(&"--strict-mcp-config"), "{argv:?}");
+            let config: Value =
+                serde_json::from_str(after("--mcp-config").expect("--mcp-config")).unwrap();
+            assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
             config["mcpServers"]["atelier"].clone()
         }
         _ => {
             assert_eq!(reply["result"]["decision"], "decline", "{reply}");
             let open: Value = serde_json::from_str(&args).unwrap();
             assert_eq!(open["method"], "thread/start");
-            open["params"]["config"]["mcp_servers"]["atelier"].clone()
+            let params = &open["params"];
+            // The role is its developer instructions, in place of what
+            // atelier tells Codex about a coding session.
+            speaks_from(params["developerInstructions"].as_str().unwrap());
+            // Nothing of its own to work with: no native tool, no server
+            // of its own, a sandbox that lets it write nowhere and an
+            // approval policy that lets it ask for nothing — the mode of
+            // the agent's session, which is not `plan`, notwithstanding.
+            let argv = std::fs::read_to_string(home.join("cli-argv")).unwrap();
+            has(&argv, "--disable\0shell_tool\0");
+            assert_eq!(params["sandbox"], "read-only", "{params}");
+            assert_eq!(params["approvalPolicy"], "never", "{params}");
+            let config = &params["config"];
+            for feature in [
+                "shell_tool",
+                "unified_exec",
+                "view_image",
+                "multi_agent",
+                "apps",
+                "plugins",
+                "computer_use",
+            ] {
+                assert_eq!(config["features"][feature], false, "{feature}: {config}");
+            }
+            assert_eq!(config["web_search"], "disabled", "{config}");
+            assert_eq!(config["mcp_servers"]["other"], json!({"enabled": false}));
+            // The thread is kept: this is a conversation, not a review.
+            assert!(params.get("ephemeral").is_none(), "{params}");
+            // Each turn states both again.
+            let turn: Value = serde_json::from_str(&prompt).unwrap();
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(
+                turn["params"]["sandboxPolicy"],
+                json!({"type": "readOnly", "networkAccess": false})
+            );
+            assert_eq!(turn["params"]["approvalPolicy"], "never", "{turn}");
+            // Codex cannot ask to use the relay either: atelier checks
+            // every call of its tools itself.
+            let entry = config["mcp_servers"]["atelier"].clone();
+            assert_eq!(entry["default_tools_approval_mode"], "approve", "{entry}");
+            entry
         }
     };
 
@@ -1052,4 +1125,47 @@ fn the_manager_tools_reach_claude_through_the_relay() {
 #[test]
 fn the_manager_tools_reach_codex_through_the_relay() {
     the_manager_tools_reach("codex", CODEX);
+}
+
+/// A `codex app-server` that does not confirm what it was asked for: its
+/// own configuration holds it to another sandbox and approval policy.
+const CODEX_UNHELD: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line
+read -r line
+echo '{"id":2,"result":{"config":{"mcp_servers":{}}}}'
+read -r line
+echo '{"id":3,"result":{"thread":{"id":"abc"},"model":"mock","sandbox":{"type":"workspaceWrite","networkAccess":false},"approvalPolicy":"untrusted"}}'
+IFS= read -r turn || exit 0
+printf '%s\n' "$turn" > "$here/cli-prompt"
+"#;
+
+/// The Manager agent is not left to a Codex that keeps its own tools: when
+/// Codex does not confirm the read-only sandbox and the approval policy
+/// that grants nothing, the order fails saying so, and nothing was sent.
+#[test]
+fn the_manager_agent_is_not_left_to_a_codex_that_keeps_its_own_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = model();
+    let home = project("unheld-codex");
+    let cli: PathBuf = home.join("cli");
+    std::fs::write(&cli, CODEX_UNHELD).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cmd = order_command(&mock, &home, &["relay", "this"]);
+    cmd.env("ATELIER_BACKEND", "codex")
+        .env("ATELIER_CODEX_BIN", &cli);
+    let (code, out, err) = ordered(cmd);
+    assert_eq!(code, 1, "{out}\n{err}");
+    has(
+        &err,
+        "Codex did not confirm a read-only sandbox with no network access or escalations",
+    );
+    assert!(!home.join("cli-prompt").exists());
+
+    end(&home);
 }

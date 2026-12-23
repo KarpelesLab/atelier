@@ -61,6 +61,16 @@ impl Turn {
         }
     }
 
+    /// The turn of a session that works with atelier's relay alone (see
+    /// [`super::Own::Role`]): Codex's own sandbox and approval policy at
+    /// their most restrictive, whatever the session's mode. A turn states
+    /// both anew, so each turn of such a session says so.
+    pub fn relay_only(&mut self) {
+        let (_, approval) = super::RELAY_ONLY;
+        self.params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+        self.params["approvalPolicy"] = approval.into();
+    }
+
     pub(super) fn working(&self) -> bool {
         !self.tools.is_empty()
     }

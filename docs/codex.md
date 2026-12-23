@@ -131,6 +131,33 @@ relay offers only inspection tools. If Codex cannot report the configured
 servers or confirm the sandbox, the review stops before sending the diff.
 Reserve the server name `atelier` for this relay.
 
+## A session with a role
+
+A session that is not a coding session — the
+[Manager agent](manager.md#the-manager-agent) is the one there is — has
+instructions and a tool set of its own, and works with the tools atelier
+relays and none of Codex's. Whatever the session's mode, which is about
+what atelier's tools may do:
+
+- Its role is the thread's developer instructions, in place of what atelier
+  tells Codex about a coding session. Codex's own base instructions are
+  left as they are.
+- The thread is opened, and each turn started, with a read-only sandbox, no
+  network access and an approval policy that grants no escalation: what the
+  sandbox refuses is refused, and Codex cannot ask for more.
+- Codex's native tools are switched off: the shell, image viewing, its own
+  agents and goals, apps, plugins, hooks and web search. Its configured MCP
+  servers are disabled for the thread. What is left to the model is
+  atelier's relay, Codex's tools for listing and reading the resources of
+  the MCP servers that remain (the relay), and its question to the user.
+- A native request that reaches atelier all the same is refused.
+
+If Codex cannot report its configured servers, or does not confirm the
+sandbox and the approval policy — its own configuration or a managed
+requirement may hold it to another — the session's turn fails saying so,
+and nothing is sent. Reserve the server name `atelier` here too. The thread
+is kept and resumed like any other.
+
 ## Verification
 
 `cargo test --test codex` drives a scripted app-server through the real
@@ -138,4 +165,8 @@ atelier binary. The bridge was also checked on Linux with Codex CLI 0.177.4
 and a local mock Responses API, including a read through the relay,
 streaming, token usage and immediate resume. A separate review check
 verified the effort setting, relay reads and JSON output against a local
-mock Responses API. These checks used no account.
+mock Responses API. What a [session with a role](#a-session-with-a-role)
+is opened with was checked with Codex CLI 0.179.0 the same way: the request
+to the model carried the role as developer instructions and offered the
+relay's tools, the MCP resource tools and the question to the user, and no
+other. These checks used no account.

@@ -210,6 +210,13 @@ pub(crate) struct Options<'a> {
     pub effort: Option<&'a str>,
     /// System prompt for a standalone, read-only review.
     pub review: Option<&'a str>,
+    /// The session's own system prompt, for a session that is not a coding
+    /// session but has a role (see `agent::role`): claude speaks from it in
+    /// place of its own prompt, and is launched with none of its built-in
+    /// tools — whatever `keep_builtins` says — and no MCP server but
+    /// atelier's relay. `None` is a coding session: claude's own prompt,
+    /// with what atelier adds to it.
+    pub system: Option<&'a str>,
 }
 
 /// A running `claude` child speaking stream-json.
@@ -324,12 +331,16 @@ impl Bridge {
             through,
             effort,
             review,
+            system,
         } = options;
         let (tx, incoming) = mpsc::channel();
         let mut cmd = Command::new(launch.bin);
         // In delegate mode all host tool calls must pass Atelier's gate,
-        // including calls Claude might otherwise approve internally.
-        let relay_only = review.is_some() || tools.iter().any(|t| t.name == "vm_task");
+        // including calls Claude might otherwise approve internally. A
+        // session with a role has the tools of its role, which atelier
+        // relays, and none of claude's.
+        let relay_only =
+            review.is_some() || system.is_some() || tools.iter().any(|t| t.name == "vm_task");
         if relay_only {
             cmd.args(["--tools", "", "--strict-mcp-config"]);
         }
@@ -398,7 +409,7 @@ impl Bridge {
         if replacing {
             cmd.arg("--disallowedTools").args(REPLACED_BUILTINS);
         }
-        if let Some(system) = review {
+        if let Some(system) = review.or(system) {
             cmd.args(["--system-prompt", system]);
         } else {
             let prompt = match (host.is_some(), replacing) {
