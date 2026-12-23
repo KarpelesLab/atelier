@@ -469,7 +469,8 @@ struct State {
     /// What the session said between turns with nobody looking — no
     /// remote that shows it to somebody — and no terminal of its own to
     /// say it on (`event/idle`'s params), and when: for the next remote
-    /// that does (see [`Hub::missed`]). The last [`MISSED`] of it.
+    /// that does ([`State::take_missed`], as it attaches). The last
+    /// [`MISSED`] of it.
     missed: VecDeque<(Instant, Value)>,
     /// `[session] idle_exit`, while it is set ([`Hub::unattended`]).
     unattended: Option<Unattended>,
@@ -514,6 +515,21 @@ impl State {
             && workers == 0
             && agents == 0
             && self.snapshot.status["background"].as_u64().unwrap_or(0) == 0
+    }
+
+    /// What was said while nobody was looking (see [`State::missed`]),
+    /// taken for the terminal that looks now: as `event/idle`, each with
+    /// how long ago it was (`ago_ms`). A program passing a message on was
+    /// sent the lines as they came, and takes them from nobody.
+    fn take_missed(&mut self) -> Vec<String> {
+        self.missed
+            .drain(..)
+            .map(|(at, mut params)| {
+                let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                params["ago_ms"] = Value::from(ago);
+                notification("event/idle", params)
+            })
+            .collect()
     }
 
     /// Somebody came or went, or something started or ended: the time a
@@ -1056,6 +1072,14 @@ impl Hub {
         for pending in state.pending.values() {
             remote.send(&pending.line);
         }
+        // What was said while nobody was looking, for a remote that is
+        // somebody's screen: here, in the step that makes it a remote, so
+        // that whatever the session says from now on comes after it.
+        if terminal {
+            for line in state.take_missed() {
+                remote.send(&line);
+            }
+        }
         state.remotes.insert(remote.id(), Arc::clone(remote));
         state.touch();
         *attached = state.sharing;
@@ -1366,36 +1390,6 @@ impl Hub {
     /// reading, where one that only sends a message and goes is not.
     pub(super) fn viewers(&self) -> usize {
         lock(&self.state).targets(true).len()
-    }
-
-    /// What was said while nobody was looking (see [`State::missed`]),
-    /// for the remote that just attached: as `event/idle`, each with how
-    /// long ago it was (`ago_ms`). Only for a remote that is somebody's
-    /// screen (`terminal`): a program passing a message on was sent the
-    /// lines as they came, and does not take them from whoever looks next.
-    pub(super) fn missed(&self, remote: u64) {
-        let (remote, lines) = {
-            let mut state = lock(&self.state);
-            let Some(remote) = state.remotes.get(&remote).cloned() else {
-                return;
-            };
-            if !remote.terminal.load(Ordering::Relaxed) {
-                return;
-            }
-            let lines: Vec<String> = state
-                .missed
-                .drain(..)
-                .map(|(at, mut params)| {
-                    let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    params["ago_ms"] = Value::from(ago);
-                    notification("event/idle", params)
-                })
-                .collect();
-            (remote, lines)
-        };
-        for line in &lines {
-            remote.send(line);
-        }
     }
 
     /// Whether the user of an attached remote has a line under way.
@@ -2042,5 +2036,66 @@ mod tests {
             assert_eq!(hub.remotes(), 0);
             assert!(hub.inbox().is_empty());
         }
+    }
+
+    /// What a session with no terminal said while nobody was looking is
+    /// given to the terminal that attaches in the step that attaches it:
+    /// it comes before whatever the session says next, however long the
+    /// session's interface takes to notice the newcomer. A program that
+    /// was attached meanwhile was sent the lines as they came, and takes
+    /// them from nobody.
+    #[test]
+    fn what_nobody_heard_comes_before_what_is_said_next() {
+        fn read(client: &mut BufReader<UnixStream>) -> Value {
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        fn attach(hub: &Arc<Hub>, terminal: bool) -> BufReader<UnixStream> {
+            let (server, client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(ANSWER)).unwrap();
+            let mut client = BufReader::new(client);
+            let owner = Arc::clone(hub);
+            std::thread::spawn(move || owner.connection(server));
+            let request = json!({"id":1,"method":"initialize","params":{"terminal":terminal}});
+            writeln!(client.get_mut(), "{request}").unwrap();
+            let hello = read(&mut client);
+            assert_eq!(hello["result"]["shared"]["request_only"], false, "{hello}");
+            client
+        }
+        let said = |text: &str| json!({ "text": text });
+
+        let mut hub = hub();
+        let owner = Arc::get_mut(&mut hub).unwrap();
+        owner.record.kind = super::super::Kind::Managed;
+        owner.socket = Some(PathBuf::from("test-socket"));
+        owner.serve_remotes();
+        hub.event("info", said("one"), false);
+        let mut program = attach(&hub, false);
+        hub.event("notice", said("two"), false);
+        let heard = read(&mut program);
+        assert_eq!(heard["params"], json!({"kind": "notice", "text": "two"}));
+        assert_eq!(lock(&hub.state).missed.len(), 2);
+
+        // The terminal is told at once — nobody has looked at the inbox,
+        // where its arrival waits — and then what is said from here on.
+        let mut terminal = attach(&hub, true);
+        hub.event("info", said("three"), false);
+        for (kind, text, kept) in [
+            ("info", "one", true),
+            ("notice", "two", true),
+            ("info", "three", false),
+        ] {
+            let heard = read(&mut terminal);
+            assert_eq!(heard["method"], "event/idle", "{heard}");
+            assert_eq!(heard["params"]["kind"], kind, "{heard}");
+            assert_eq!(heard["params"]["text"], text, "{heard}");
+            assert_eq!(heard["params"]["ago_ms"].is_u64(), kept, "{heard}");
+        }
+        // Somebody is looking now: nothing more is kept, and the program
+        // heard the third line too.
+        assert!(lock(&hub.state).missed.is_empty());
+        assert_eq!(read(&mut program)["params"]["text"], "three");
+        assert_eq!(hub.inbox().len(), 2);
     }
 }

@@ -1547,9 +1547,11 @@ screen; where `turn/unsteer` is not answered, Ctrl-C stops the turn; and
   background job that ended, a message from another instance — while no
   remote with `"terminal": true` was attached are kept, the last 100 of
   them, and sent to the first such remote that attaches, each with
-  `ago_ms`: how long ago that was. (A remote without a terminal that was
-  attached then was sent them as they came, as ever.) A session with a
-  terminal has said it there.
+  `ago_ms`: how long ago that was. They follow the `initialize` result,
+  the turn in progress and what waits for an answer, and come before
+  anything the session says from then on: the order is what happened. (A
+  remote without a terminal that was attached then was sent them as they
+  came, as ever.) A session with a terminal has said it there.
 
 ### Turns
 

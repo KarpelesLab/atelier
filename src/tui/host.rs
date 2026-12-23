@@ -135,7 +135,6 @@ fn came_or_went(r: &mut Renderer, inbound: &Inbound) -> bool {
     match inbound {
         Inbound::Joined { remote, name } => {
             r.push_line(format!("· remote {remote} attached ({name})"), true);
-            remote::missed(*remote);
         }
         Inbound::Left { remote } => r.push_line(format!("· remote {remote} detached"), true),
         _ => return false,
