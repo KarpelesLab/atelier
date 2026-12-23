@@ -8,6 +8,11 @@
 //! times out leaves the connection usable — its answer, should it still
 //! come, carries an id nobody is waiting for and is skipped like any other
 //! stray line.
+//!
+//! What the server sends on its own — notifications, a `ping`, a request
+//! atelier does not serve — is dealt with as `jsonrpc.rs` says, the same as
+//! over HTTP. It is read while a request of ours waits for its answer, so a
+//! `ping` sent between two tool calls is answered at the next one.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Child;
@@ -18,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::jsonrpc::JsonRpc;
+use super::jsonrpc::{self, JsonRpc};
 
 /// A live JSON-RPC connection to an MCP server child process.
 ///
@@ -73,8 +78,8 @@ impl Conn {
     }
 
     /// Send a JSON-RPC request and block until the matching response arrives
-    /// or the timeout passes. Notifications and responses to other
-    /// (unexpected) ids are skipped.
+    /// or the timeout passes. Responses to other (unexpected) ids are
+    /// skipped; the server's own requests are answered on the way.
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
@@ -107,20 +112,29 @@ impl Conn {
                 }
                 Err(e) => return Err(e),
             };
-            let v: Value = match serde_json::from_str(&line) {
+            let payload: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 // Tolerate stray non-JSON-RPC output on stdout from a
                 // misbehaving server; keep reading for the real response.
                 Err(_) => continue,
             };
-            let Some(resp_id) = v.get("id").and_then(Value::as_u64) else {
-                // A notification, or a request from the server — not what
-                // we're waiting for.
-                continue;
-            };
-            if resp_id != id {
-                continue;
+            // One message, or a batch of them: everything in it is dealt
+            // with before the answer it may hold is returned.
+            let mut answer = None;
+            for msg in jsonrpc::messages(&payload) {
+                if jsonrpc::is_from_server(msg) {
+                    // A notification, or a request of the server's (see
+                    // `jsonrpc.rs` for what is done with each).
+                    if let Some(reply) = jsonrpc::reply_to(msg) {
+                        let _ = self.write_line(&reply);
+                    }
+                } else if answer.is_none() && msg.get("id").and_then(Value::as_u64) == Some(id) {
+                    answer = Some(msg);
+                }
+                // Anything else is the answer to a request that was given
+                // up on.
             }
+            let Some(v) = answer else { continue };
             if let Some(err) = v.get("error") {
                 let msg = err
                     .get("message")
@@ -250,6 +264,39 @@ mod tests {
         assert!(conn.request("slow", json!({})).is_err());
         conn.set_timeout(Duration::from_secs(5));
         assert_eq!(conn.request("fast", json!({})).unwrap(), "on time");
+    }
+
+    #[test]
+    fn the_servers_own_requests_are_answered_and_not_taken_for_the_answer() {
+        let (server_in, client_out) = pipe().unwrap();
+        let (client_in, mut server_out) = pipe().unwrap();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let mut lines = BufReader::new(server_in).lines();
+            let mut next =
+                move || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+            let req = next();
+            // A ping numbered like the request it interrupts, then a batch:
+            // a request atelier does not serve, and a notification.
+            let ping = json!({ "jsonrpc": "2.0", "id": req["id"], "method": "ping" });
+            writeln!(server_out, "{ping}").unwrap();
+            let batch = json!([
+                { "jsonrpc": "2.0", "id": "s2", "method": "sampling/createMessage", "params": {} },
+                { "jsonrpc": "2.0", "method": "notifications/tools/list_changed" },
+            ]);
+            writeln!(server_out, "{batch}").unwrap();
+            let replies = (next(), next());
+            // The answer, itself in a batch.
+            let answer = json!([{ "jsonrpc": "2.0", "id": req["id"], "result": "done" }]);
+            writeln!(server_out, "{answer}").unwrap();
+            tx.send(replies).unwrap();
+        });
+        let mut conn = Conn::new(None, client_out, client_in, Duration::from_secs(5));
+        assert_eq!(conn.request("tools/call", json!({})).unwrap(), "done");
+        let (pong, refused) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(pong, json!({ "jsonrpc": "2.0", "id": 0, "result": {} }));
+        assert_eq!(refused["id"], "s2");
+        assert_eq!(refused["error"]["code"], -32601);
     }
 
     #[test]
