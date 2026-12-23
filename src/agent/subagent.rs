@@ -1377,6 +1377,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `session` under the Claude backend, as far as the turns it starts by
+    /// itself go: no `claude` is launched.
+    fn on_a_cli(mut session: Session) -> Session {
+        session.cfg.backend = crate::config::Backend::Claude {
+            bin: "claude".into(),
+            model: None,
+            keep_builtins: false,
+        };
+        session
+    }
+
+    /// A background agent of `session`'s ends while it is idle, and the
+    /// user is shown at the next look.
+    fn ends_while_idle(session: &mut Session, ui: &mut Lines) {
+        let roster = session.background.roster();
+        let seat = roster
+            .start(4, "explore", "find the parser", |_| false)
+            .unwrap();
+        seat.finish(done("REPORT"));
+        assert!(session.poll_peers(ui));
+        assert!(
+            ui.0.iter().any(|l| l.starts_with("⤶ explore")),
+            "{:?}",
+            ui.0
+        );
+    }
+
+    /// Under a CLI backend, work that ends while the session is idle starts
+    /// a turn — never under the user's fingers — whose prompt the notice
+    /// leads, as it leads a typed one. Under atelier's own loop it waits
+    /// for the user's prompt.
+    #[test]
+    fn under_a_cli_backend_work_that_ends_while_idle_starts_a_turn() {
+        let root = scratch("idle-ended");
+        let mut ui = Lines::default();
+        let mut own = session(&root);
+        own.cfg.backend = crate::config::Backend::OpenAi;
+        ends_while_idle(&mut own, &mut ui);
+        assert!(own.idle_tick(false, &mut ui).is_none());
+        assert!(!ui.0.iter().any(|l| l.starts_with('⏰')), "{:?}", ui.0);
+        drop(own);
+
+        let mut session = on_a_cli(session(&root));
+        ends_while_idle(&mut session, &mut ui);
+        for _ in 0..3 {
+            assert!(session.idle_tick(true, &mut ui).is_none());
+        }
+        assert!(!ui.0.iter().any(|l| l.starts_with('⏰')), "{:?}", ui.0);
+        // The input line is empty: now it starts, and says so.
+        let prompt = session.idle_tick(false, &mut ui).expect("a turn");
+        assert!(prompt.starts_with("[background work ended]"), "{prompt}");
+        assert_eq!(
+            ui.0.last().unwrap(),
+            "⏰ a turn for what ended in the background (1 of 5 without you)"
+        );
+        // What `send` makes of it.
+        let agents = session.roster();
+        let sent = jobs::lead(&agents, &root, &prompt, &mut ui);
+        assert!(
+            sent.starts_with("<subagent id=\"agent-1\" agent=\"explore\" status=\"done\""),
+            "{sent}"
+        );
+        assert!(sent.ends_with(&format!("\n\n{prompt}")), "{sent}");
+        // One turn for it, and none once it is over.
+        assert!(session.idle_tick(false, &mut ui).is_none());
+        session.turn_ended(true, &mut ui);
+        assert!(session.idle_tick(false, &mut ui).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A turn that starts first carries the notice, and no turn is owed
+    /// after it: the prompt the user was typing, or a loop that was due.
+    #[test]
+    fn a_turn_that_starts_first_settles_what_ended() {
+        let root = scratch("idle-settled");
+        let mut ui = Lines::default();
+        let mut session = on_a_cli(session(&root));
+        ends_while_idle(&mut session, &mut ui);
+        assert!(session.idle_tick(true, &mut ui).is_none());
+        // The user sends the line they were typing; its turn runs and ends.
+        session.user_typed();
+        session.turn_ended(true, &mut ui);
+        assert!(session.idle_tick(false, &mut ui).is_none());
+
+        // A loop is due at the tick that would start the turn: the loop's
+        // turn it is, and that is all.
+        session.loop_command("30s look at the build", &mut ui);
+        ends_while_idle(&mut session, &mut ui);
+        let prompt = session.idle_tick(false, &mut ui);
+        assert_eq!(prompt.as_deref(), Some("look at the build"));
+        session.turn_ended(true, &mut ui);
+        assert!(session.idle_tick(false, &mut ui).is_none());
+        assert!(
+            !ui.0.iter().any(|l| l.starts_with("⏰ a turn for")),
+            "{:?}",
+            ui.0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A turn started for work that ended may start work whose end starts
+    /// the next: the cap on turns nobody asked for holds here as it does
+    /// for wakes, until the user types.
+    #[test]
+    fn turns_for_what_ended_stop_at_the_cap_until_the_user_types() {
+        let root = scratch("idle-cap");
+        let mut ui = Lines::default();
+        let mut session = on_a_cli(session(&root));
+        let ends = |session: &mut Session, ui: &mut Lines| {
+            ends_while_idle(session, ui);
+            let started = session.idle_tick(false, ui).is_some();
+            // Told with the turn, or left for the next prompt.
+            let agents = session.roster();
+            let told = jobs::lead(&agents, &root, "", ui).contains("<subagent ");
+            if started {
+                session.turn_ended(true, ui);
+            }
+            (started, told)
+        };
+        for _ in 0..5 {
+            assert_eq!(ends(&mut session, &mut ui), (true, true));
+        }
+        assert_eq!(
+            ui.0.iter().rfind(|l| l.starts_with('⏰')).unwrap(),
+            "⏰ a turn for what ended in the background (5 of 5 without you)"
+        );
+        // The sixth waits for the user's prompt, and that is said once.
+        ends_while_idle(&mut session, &mut ui);
+        assert!(session.idle_tick(false, &mut ui).is_none());
+        assert_eq!(
+            ui.0.last().unwrap(),
+            "⏰ 5 turns started without you: what ended is told with your next prompt"
+        );
+        let said = ui.0.len();
+        assert!(session.idle_tick(false, &mut ui).is_none());
+        assert_eq!(ui.0.len(), said);
+        let agents = session.roster();
+        let typed = jobs::lead(&agents, &root, "go on", &mut ui);
+        assert!(typed.starts_with("<subagent "), "{typed}");
+        session.user_typed();
+        session.turn_ended(true, &mut ui);
+        assert_eq!(ends(&mut session, &mut ui), (true, true));
+        assert_eq!(
+            ui.0.iter().rfind(|l| l.starts_with('⏰')).unwrap(),
+            "⏰ a turn for what ended in the background (1 of 5 without you)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Dropping the session stops the agents it started.
     #[test]
     fn a_dropped_session_stops_its_background_agents() {

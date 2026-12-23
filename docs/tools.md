@@ -277,7 +277,9 @@ and are stopped when atelier exits.
 - You see one line: `⚙ job 3 finished (exit 0, 42s): cargo test`.
 - If the session is idle when the job ends, the line appears at the prompt
   and the notice goes to the model **with your next prompt**. A finished job
-  never starts a turn by itself.
+  never starts a turn by itself — except under the Claude and Codex
+  backends, where atelier [starts a turn for
+  it](claude.md#when-a-background-job-ends), a bounded number of times.
 - No notice for a job the model stopped with `bash_kill`, nor for one whose
   exit it already saw in a `bash_output` result.
 - A job started by a [subagent](agents.md) is announced to the main

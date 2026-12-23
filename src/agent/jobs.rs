@@ -17,16 +17,20 @@
 //!   through the channel that already carries what arrives mid-turn —
 //!   [`Ui::take_queued`], which the loop drains between steps ([`JobsUi`]
 //!   adds the notices to it, the way `PeerUi` adds other instances'
-//!   messages). Work that ends while the session is idle does **not** start
-//!   a turn: its notice leads the user's next prompt ([`lead`]).
+//!   messages). Work that ends while the session is idle leads the next
+//!   prompt ([`lead`]) — the user's, under atelier's own loop, where a
+//!   finished job does **not** start a turn.
 //!
 //! Each end is announced once to each of them; where the work is kept (the
 //! `bash` module, the roster) keeps count. What the two sources have in
 //! common is [`Notice`]: a line, a block, and whether the user has seen the
-//! line. Under the Claude backend the same wrapper is in place, so a notice
-//! reaches claude the way a message typed mid-turn does (handed over while
-//! a tool runs, delivered by claude at the turn's next step), or with the
-//! next prompt.
+//! line. Under a CLI backend (Claude, Codex) the same wrapper is in place,
+//! so a notice reaches the CLI the way a message typed mid-turn does
+//! (handed over while a tool runs, delivered at the turn's next step), or
+//! with the next prompt. There the next prompt need not be the user's: a
+//! session that is shown an end while it is idle ([`Session::look_at_jobs`])
+//! starts a turn for it by itself (see `idle`), as claude does for a
+//! background shell of its own.
 //!
 //! Jobs belong to the process, not to a conversation: a job a subagent
 //! started is announced to the main conversation, which is the one still
@@ -43,7 +47,7 @@
 use std::path::{Path, PathBuf};
 
 use super::subagent::{self, Reviewed, Roster};
-use super::{Approval, Ui};
+use super::{Approval, Session, Ui};
 use crate::tools::ask::{Answer, Question};
 use crate::tools::bash;
 
@@ -101,9 +105,24 @@ fn reviewed(agents: &Roster, ui: &mut dyn Ui) -> bool {
     !reviews.is_empty()
 }
 
+/// What [`announce`] had to show.
+pub(super) struct Shown {
+    /// The jobs and agents that ended: the model has yet to hear of them.
+    pub(super) ended: usize,
+    /// There were verdicts of the approval reviewer.
+    reviewed: bool,
+}
+
+impl Shown {
+    /// Whether there was anything.
+    pub(super) fn any(&self) -> bool {
+        self.reviewed || self.ended > 0
+    }
+}
+
 /// Show the user what ended since the last look, without telling the model
-/// yet. Returns whether there was anything.
-pub(super) fn announce(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> bool {
+/// yet.
+pub(super) fn announce(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> Shown {
     // The ends first, the verdicts after: every verdict on a call of an
     // agent whose end is told here is then among them, and shown before it.
     let notices = notices(agents, project, Audience::User);
@@ -111,7 +130,24 @@ pub(super) fn announce(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> bool
     for notice in &notices {
         ui.info(&notice.line);
     }
-    reviewed || !notices.is_empty()
+    Shown {
+        ended: notices.len(),
+        reviewed,
+    }
+}
+
+impl Session {
+    /// The look an interface takes at the idle prompt: show the user what
+    /// ended since the last one ([`announce`]), and keep in mind that the
+    /// model has not heard of it — which, under a CLI backend, is reason to
+    /// start a turn (see `idle`). Returns whether there was anything.
+    pub(super) fn look_at_jobs(&mut self, ui: &mut dyn Ui) -> bool {
+        let shown = announce(&self.roster(), &self.root, ui);
+        if shown.ended > 0 {
+            self.work_ended();
+        }
+        shown.any()
+    }
 }
 
 /// The model's notices as queued messages, showing the user the ones they

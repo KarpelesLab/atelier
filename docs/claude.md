@@ -180,6 +180,59 @@ depend on the model. Use `/model sonnet#high` to change both settings
 together. `ATELIER_EFFORT` sets the starting level and takes precedence over
 a suffix in `ATELIER_MODEL`.
 
+## When a background job ends
+
+claude's own background shells are switched off with its `Bash`. atelier's
+`bash` with `background: true` stands in for them, and a job that ends
+tells claude, as one of its own would:
+
+- **During a turn** the [notice](tools.md#bash) is handed to claude the way
+  a message you type mid-turn is — while a tool is running, for delivery at
+  the turn's next step. (atelier's tools can't push a notification into
+  claude's turn any other way.)
+- **While the session is idle**, atelier starts a turn for it. You see the
+  job's line and the reason the turn starts,
+
+  ```
+  ⚙ job 3 finished (exit 0, 42s): cargo test
+  ⏰ a turn for what ended in the background (1 of 5 without you)
+  ```
+
+  and claude is sent the notice, followed by a line saying that nobody
+  typed this prompt and that it should carry on with whatever was waiting
+  for the job, then stop.
+
+That turn is an ordinary one: it runs under the session's
+[mode](permissions.md#modes) and permission rules, your `user_prompt` and
+`turn_end` [hooks](hooks.md) apply to it, and a [goal](goals.md) that is
+set is pursued in it. **Nothing is approved because the turn started by
+itself**: a call you have not allowed waits at the approval prompt for
+you.
+
+What bounds it is what bounds an instance [woken by
+another](coordinator.md#waking-an-idle-instance), with which it shares its
+count:
+
+- **Never under your fingers.** With text on the input line, the turn
+  waits until the line is empty. If you send the line instead, your prompt
+  carries the notice and no turn of atelier's follows. (The line REPL —
+  what atelier is when its input is not a terminal — cannot see a
+  half-typed line, and does not wait.)
+- **One turn at a time.** A wake or a [`/loop`](loops.md) run that is due
+  at the same moment goes first and carries the notice; no second turn is
+  started for it.
+- **A cap.** A turn started for a job may start the job whose end starts
+  the next, so at most `wake_max` turns
+  ([`[coordinator]`](configuration.md#coordinator), default 5) start
+  without you typing anything. Past that a line says so (`⏰ 5 turns
+  started without you: what ended is told with your next prompt`) and the
+  notice waits for your prompt, as it always does under atelier's own
+  loop. Typing anything — a prompt, a command — resets the count.
+
+Where nothing sits at a prompt, nothing starts: `--print` runs its prompt
+and exits, and under [`atelier serve`](protocol.md) the client is told of
+the end (`event/idle`) and the notice goes with its next prompt.
+
 ## Stopping a turn, and background agents
 
 **Background work is never killed unless you explicitly ask.** Background
@@ -257,11 +310,10 @@ request, so atelier's rules and modes do not see them — this matters with
 ## Limitations (for now)
 
 - atelier's tools can't push notifications into claude's turn. The notice of
-  a finished `bash` background job ([tools](tools.md#bash)) is therefore
-  handed to claude the way a message you type mid-turn is — while a tool is
-  running, for delivery at the turn's next step — or else with your next
-  prompt. Unlike claude's own background shells, a job that ends while
-  claude is idle does not make it start a turn.
+  a finished `bash` background job is therefore [handed to claude as a
+  message](#when-a-background-job-ends): in the running turn, at its next
+  step, or in a turn atelier starts for it. Under `atelier serve` no such
+  turn is started, and the notice waits for the client's next prompt.
 - Ctrl-C while claude is still on a *queued* message (behind a turn it
   started itself) stops that turn, and the queued message then runs.
 - Providers, `[models]` roles and custom request variants don't apply to

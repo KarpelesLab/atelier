@@ -43,6 +43,13 @@ which executable Atelier found. A Codex session can launch
 - During tool calls, atelier can send queued messages to the active turn.
   Ctrl-C requests an interrupt. Closing the session ends the app-server
   process, including any work it still has running.
+- A [background job](tools.md#bash) started with atelier's `bash` tells
+  Codex when it ends: in the active turn, the way a queued message is
+  sent, or — when the session is idle — in a turn atelier starts for it
+  (`⏰ a turn for what ended in the background (1 of 5 without you)`).
+  That turn never starts while you are typing, and at most `wake_max` of
+  them (default 5) start before you type again. The rules are those of the
+  [Claude backend](claude.md#when-a-background-job-ends).
 
 ## Tools and permissions
 

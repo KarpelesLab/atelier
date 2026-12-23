@@ -1,11 +1,13 @@
 //! Turns the session starts by itself, while it waits at the prompt.
 //!
 //! A session only works when its user prompts it. This module holds the
-//! two exceptions, both of the user's choosing: an idle instance may be
+//! exceptions. Two are of the user's choosing: an idle instance may be
 //! **woken** by another instance — start a turn because a peer's question
 //! or message arrived, instead of holding it for the user's next prompt —
 //! and a **loop** (`/loop`, see [`super::loops`]) re-sends a prompt at an
-//! interval.
+//! interval. The third comes with a CLI backend: **background work that
+//! ends** while the session is idle starts a turn that tells the CLI (see
+//! [below](#work-that-ended)).
 //!
 //! # The seam
 //!
@@ -19,10 +21,10 @@
 //! prompt for the user like any other.
 //!
 //! A tick starts at most one turn: a wake that is due, else the loop that
-//! has been due longest. Nothing starts while the user has text on the
-//! input line.
+//! has been due longest, else the turn owed to work that ended. Nothing
+//! starts while the user has text on the input line.
 //!
-//! A session with a role of its own (see [`super::role`]) has a third
+//! A session with a role of its own (see [`super::role`]) has one more
 //! reason, which goes through the same seam: news its role brings it.
 //!
 //! # Waking
@@ -47,6 +49,27 @@
 //!   wake A once; what A's woken turn sends back wakes nobody.
 //! - **It is visible.** The turn is announced (`⏰ woken by <peer>: …`),
 //!   with the count against the cap.
+//!
+//! # Work that ended
+//!
+//! A background job or agent that ends tells the model through whatever
+//! turn is running, or else with the next prompt (see [`super::jobs`]).
+//! Under atelier's own loop the next prompt is the user's, and that is the
+//! whole of it. Under a CLI backend (Claude, Codex) the session does not
+//! wait. claude's own background shells make it start a turn when they
+//! end, and atelier's `bash` stands in for them; with either CLI, a model
+//! that started a job and stopped to wait for it would otherwise wait for
+//! the user. So the idle look that shows the user an end
+//! ([`Session::look_at_jobs`]) marks a turn as owed, and the first tick
+//! where the user is not typing starts it: the notices lead its prompt, as
+//! they lead any prompt.
+//!
+//! Any turn that starts first — a prompt the user was typing, a wake, a
+//! loop — carries the notices and settles the debt. And since a turn
+//! started this way may start a job whose end starts the next, these turns
+//! count against the same cap as the wakes: `wake_max` turns without the
+//! user typing anything, after which what ends waits for their prompt
+//! again.
 
 use std::io::{self, BufRead};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -77,14 +100,26 @@ arrived from another atelier instance, and it is set to wake for that. Deal \
 with what was sent — answer a question with peer_answer — doing no more than \
 it calls for, then stop. Your user may not be watching.";
 
+/// The prompt of a turn started for background work that ended. The notices
+/// of that work lead it, as they lead any prompt (see [`super::jobs`]).
+const ENDED_PROMPT: &str = "\
+[background work ended] Nobody typed this prompt: this session was idle when \
+the work reported above ended, and atelier started this turn so that you \
+hear of it now. Carry on with whatever was waiting for it; if nothing was, \
+say in a line what ended. Then stop. Your user may not be watching.";
+
 /// The session's standing with regard to starting turns by itself.
 pub(super) struct Idle {
     policy: Wake,
     wake_max: u32,
-    /// Turns started by a wake since the user last typed anything.
+    /// Turns the session started by itself — for a wake, or for work that
+    /// ended — since the user last typed anything.
     woken: u32,
     /// A wake decided on, waiting for the prompt to be free.
     due: Option<Due>,
+    /// Background work ended while the session was idle, and the model has
+    /// not heard of it.
+    ended: bool,
     /// The `/loop`s.
     loops: Loops,
 }
@@ -119,6 +154,7 @@ impl Idle {
             wake_max: wake_max.unwrap_or(DEFAULT_WAKE_MAX),
             woken: 0,
             due: None,
+            ended: false,
             loops: Loops::new(None),
         }
     }
@@ -175,6 +211,36 @@ impl Session {
         self.wake(ui)
             .or_else(|| self.role_news(ui))
             .or_else(|| self.fire_loop(now, ui))
+            .or_else(|| self.tell_ended(ui))
+    }
+
+    /// Background work ended while the session was idle, and the user has
+    /// been shown: the model is owed the news (see the module docs).
+    pub(super) fn work_ended(&mut self) {
+        self.idle.ended = true;
+    }
+
+    /// Start the turn owed to background work that ended, if one is — under
+    /// a CLI backend, and within the cap on turns nobody asked for. Its
+    /// prompt says only why it starts: `send` puts the notices in front of
+    /// it, as it does for a prompt the user types.
+    fn tell_ended(&mut self, ui: &mut dyn Ui) -> Option<String> {
+        if !std::mem::take(&mut self.idle.ended) || !self.is_cli() {
+            return None;
+        }
+        let max = self.idle.wake_max;
+        if self.idle.woken >= max {
+            ui.info(&format!(
+                "⏰ {max} turns started without you: what ended is told with your next prompt"
+            ));
+            return None;
+        }
+        self.idle.woken += 1;
+        ui.info(&format!(
+            "⏰ a turn for what ended in the background ({} of {max} without you)",
+            self.idle.woken
+        ));
+        Some(ENDED_PROMPT.to_string())
     }
 
     /// Start the turn of the loop that is due, if one is.
@@ -246,8 +312,10 @@ impl Session {
     /// A turn is over; `ok` unless it ended in an error.
     pub(super) fn turn_ended(&mut self, ok: bool, ui: &mut dyn Ui) {
         self.close_peer_questions(ui);
-        // Whatever arrived before or during the turn was given to it.
+        // Whatever arrived or ended before or during the turn was given to
+        // it.
         self.idle.due = None;
+        self.idle.ended = false;
         if let Some(stopped) = self.idle.loops.turn_ended(ok) {
             ui.info(&stopped);
         }

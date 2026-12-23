@@ -1339,7 +1339,7 @@ impl Session {
     /// Background jobs and agents that ended, and the loss of this
     /// session's local server, are shown on the same occasion.
     pub fn poll_peers(&mut self, ui: &mut dyn Ui) -> bool {
-        let mut ended = jobs::announce(&self.roster(), &self.root, ui);
+        let mut ended = self.look_at_jobs(ui);
         if let Some(notice) = self
             .local
             .as_ref()
