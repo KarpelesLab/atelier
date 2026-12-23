@@ -323,10 +323,9 @@ impl Panel {
                 } else {
                     "view only"
                 };
-                let info = [&entry.kind, &entry.backend, &entry.mode]
+                let info = [entry.kind_shown(), &entry.backend, &entry.mode]
                     .into_iter()
                     .filter(|s| !s.is_empty())
-                    .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(" · ");
                 line(
@@ -368,7 +367,17 @@ impl Panel {
                         &format!(" {label}   {}", entry.preview),
                     );
                 }
-                if !entry.error.is_empty() {
+                // What is asked, as far as there is room: the session
+                // itself has it whole (Enter).
+                let asked = match entry.waiting() {
+                    true => entry.asked(),
+                    false => Vec::new(),
+                };
+                for (i, (label, text)) in asked.iter().take(2).enumerate() {
+                    line(detail + 4 + i as u16, "", &format!(" {label}   {text}"));
+                }
+                if !asked.is_empty() {
+                } else if !entry.error.is_empty() {
                     line(detail + 4, ATTENTION, &format!(" Error   {}", entry.error));
                 } else if !entry.reply.is_empty() {
                     let label = if entry.turn.is_some() {

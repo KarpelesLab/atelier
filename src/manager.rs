@@ -30,6 +30,7 @@
 //!   from a session started in it. The starter removes the file once the
 //!   session is up; the host keeps writing to it, to nobody.
 
+pub(crate) mod agent;
 mod link;
 mod mcp;
 pub(crate) mod requests;
@@ -46,14 +47,18 @@ use crate::{coord, own};
 
 const USAGE: &str = "\
 usage: atelier manager [list | --json]
+       atelier manager order [--no-wait] [--] <order...>
        atelier manager mcp [--no-approvals]
 
 Open the live session dashboard. Enter opens the selected session.
 Answer questions, approve tools or send work there. Ctrl-D returns here.
 Press m to send work, n to open a project or h to browse its saved conversations.
 Use x to close an idle background session. Leaving Manager keeps sessions running.
+Press o to give the Manager agent an order: it directs your sessions for you,
+and keeps at it when the dashboard is closed.
 Use list for a text snapshot, or --json for a machine-readable snapshot.
 With redirected input or output, the default is list.
+order gives the Manager agent an order from a shell and prints its reply.
 mcp serves the same controls to an agent, as MCP tools on stdin/stdout.";
 
 #[derive(Default, Serialize)]
@@ -84,6 +89,13 @@ pub(crate) struct Entry {
     pub preview: String,
     pub reply: String,
     pub error: String,
+    /// What the session is waiting on, as its owner's status lists it:
+    /// `{"id", "kind", "params"}` (see `own::hub`). `preview` is its title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    /// The session is the Manager agent's (see [`agent`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     #[serde(skip)]
     pub live: Option<own::Live>,
 }
@@ -110,10 +122,16 @@ impl Entry {
             None if peer["parent"].is_string() => "subagent",
             None => "instance",
         };
-        let name = peer["name"]
-            .as_str()
-            .or_else(|| Path::new(project).file_name()?.to_str())
-            .unwrap_or(project);
+        // The session that owns the Manager agent's directory is the
+        // agent, and is called that.
+        let agent = record.is_some() && agent::is_home(Path::new(project));
+        let name = match agent {
+            true => agent::NAME,
+            false => peer["name"]
+                .as_str()
+                .or_else(|| Path::new(project).file_name()?.to_str())
+                .unwrap_or(project),
+        };
         let preview = match pending["title"].as_str() {
             Some(tool) if state == "approval" => format!("Allow tool '{tool}'?"),
             Some(question) => question.to_owned(),
@@ -148,12 +166,66 @@ impl Entry {
             preview,
             reply: s["reply"].as_str().unwrap_or_default().into(),
             error: s["error"].as_str().unwrap_or_default().into(),
+            request: s["requests"]
+                .as_array()
+                .and_then(|listed| listed.iter().find(|r| r["id"] == pending["id"]))
+                .cloned(),
+            agent,
             live: record.map(|record| own::Live { record, status }),
         }
     }
 
     pub fn waiting(&self) -> bool {
         matches!(self.state.as_str(), "approval" | "question")
+    }
+
+    /// The session's kind as people are shown it: the kind the
+    /// coordinator's records — and so the JSON snapshot — name `managed`
+    /// is a session in the background.
+    pub fn kind_shown(&self) -> &str {
+        match self.kind.as_str() {
+            "managed" => "background",
+            other => other,
+        }
+    }
+
+    /// What the session is waiting on, past its title, for a screen or a
+    /// snapshot with room for a line or two: a question's options, a tool
+    /// call's arguments and risk signals. Each is a label and its text.
+    pub fn asked(&self) -> Vec<(&'static str, String)> {
+        let Some(request) = &self.request else {
+            return Vec::new();
+        };
+        let p = &request["params"];
+        let mut lines = Vec::new();
+        if request["kind"] == "question" {
+            let options: Vec<String> = (p["options"].as_array().into_iter().flatten())
+                .enumerate()
+                .map(|(n, option)| {
+                    let label = option["label"].as_str().or(option.as_str());
+                    format!("{}. {}", n + 1, label.unwrap_or_default())
+                })
+                .collect();
+            if !options.is_empty() {
+                lines.push(("Options", options.join("   ")));
+            }
+        } else {
+            let arguments = match &p["arguments"] {
+                Value::Null => String::new(),
+                Value::String(raw) => raw.clone(),
+                other => other.to_string(),
+            };
+            if !arguments.is_empty() {
+                lines.push(("Arguments", arguments));
+            }
+            let risk: Vec<&str> = (p["risk"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect();
+            if !risk.is_empty() {
+                lines.push(("Risk", risk.join("; ")));
+            }
+        }
+        lines
     }
 }
 
@@ -244,11 +316,20 @@ impl Board {
                 "{}",
                 clean(&format!(
                     "{:>7}  {:12}  {} · {} · {} · {}{access}",
-                    entry.pid, entry.state, entry.name, entry.kind, entry.model, entry.project
+                    entry.pid,
+                    entry.state,
+                    entry.name,
+                    entry.kind_shown(),
+                    entry.model,
+                    entry.project
                 ))
             );
             if !entry.preview.is_empty() {
                 println!("         {}", clean(&entry.preview));
+            }
+            for (label, text) in entry.asked() {
+                let text: String = clean(&text).chars().take(400).collect();
+                println!("         {label:<9} {text}");
             }
             if !entry.error.is_empty() {
                 println!("         Error   {}", clean(&entry.error));
@@ -274,6 +355,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
         [s] if s == "--json" => println!("{}", serde_json::to_string(&Board::read()?)?),
         [s] if s == "--help" || s == "-h" => println!("{USAGE}"),
         [s, rest @ ..] if s == "mcp" => return mcp::run(rest),
+        [s, rest @ ..] if s == "order" => return agent::order(rest),
         _ => {
             eprintln!("{USAGE}");
             return Ok(crate::headless::EXIT_USAGE);
@@ -303,6 +385,8 @@ fn host_main(args: &[String]) -> u8 {
         [first, rest @ ..] if first == ATTENDED => (true, rest),
         _ => (false, args),
     };
+    // The session of the Manager agent's directory is the Manager agent.
+    agent::host_here();
     match crate::app::finish(host(args, attended)) {
         Ok(()) => 0,
         // Said on stdout, which whoever started this reads; once the
@@ -476,13 +560,17 @@ fn host(args: &[String], attended: bool) -> Result<()> {
     } else {
         cli.local.then_some("local")
     };
-    let mut session = crate::app::open_selected_asking(
-        backend,
-        mode,
-        cli.local,
-        cli.saved.as_ref().map(|(id, _)| id.as_str()),
-        &mut Startup { answers },
-    )?;
+    let mut session = match agent::hosting() {
+        // The Manager agent's session: its own tools, prompt and mode.
+        true => agent::open(&mut Startup { answers })?,
+        false => crate::app::open_selected_asking(
+            backend,
+            mode,
+            cli.local,
+            cli.saved.as_ref().map(|(id, _)| id.as_str()),
+            &mut Startup { answers },
+        )?,
+    };
     if let Some((id, fork)) = &cli.saved {
         say(session.select_saved(id, *fork)?);
     } else if cli.resume || took_over {

@@ -7,15 +7,24 @@
 //! MCP on stdio; a session that registers the same registry has them
 //! in-process. [`guide`] is what an agent should be told with them.
 //!
+//! [`agent_registry`] is the same tools for the Manager agent's own
+//! session ([`super::agent`]), where three things differ: its calls ask no
+//! approval of their own (the operator's order is the authorization; the
+//! permission rules of the operator's own file still decide), its own
+//! session is marked in every list and is no session it can name, and the
+//! sessions it sent work to are watched, so that it can be told when one
+//! finishes or needs attention after its turn ended ([`News`]).
+//!
 //! # What they are made of
 //!
 //! - **The board** ([`Board::read`]) is the inventory, as the dashboard has
-//!   it. Looking attaches to nothing.
+//!   it, what each session is waiting on included: an owner lists its
+//!   pending requests with its status. Looking attaches to nothing.
 //! - **A session's socket** ([`Link`]) is how one session is reached:
-//!   attached to for the length of one call, then let go. The one thing
-//!   read through it without being asked for is the full text of a request
-//!   that is waiting for an answer, which the board only has the title of;
-//!   each is read once and remembered ([`Shared::requests`]).
+//!   attached to for the length of one call, then let go. An owner from
+//!   before requests were listed with the status is attached to for the
+//!   text of a pending request too; each is read once and remembered
+//!   ([`Shared::requests`]).
 //! - **Starting, closing and stopping** go through [`link::start`],
 //!   [`link::close`] and [`Link::stop`]: the only calls that start a
 //!   background session, or end one.
@@ -163,29 +172,63 @@ impl Policy {
 /// What the tools of one registry share.
 struct Shared {
     policy: Policy,
-    /// The full text of requests read so far, by owner process and request
-    /// id: a request does not change, so each costs one attachment however
-    /// often it is listed.
+    /// The full text of requests read from a session itself so far (see
+    /// [`Shared::request`]), by owner process and request id: a request
+    /// does not change, so each costs one attachment however often it is
+    /// listed.
     requests: Mutex<HashMap<(u32, String, u64), Request>>,
+    /// In the Manager agent's own registry ([`agent_registry`]): the
+    /// sessions it sent work to and has not seen the outcome of.
+    agent: Option<Arc<Mutex<Watched>>>,
+}
+
+impl Shared {
+    fn new(policy: Policy, agent: Option<Arc<Mutex<Watched>>>) -> Shared {
+        Shared {
+            policy,
+            requests: Mutex::default(),
+            agent,
+        }
+    }
+
+    fn tools(self) -> ToolRegistry {
+        let shared = Arc::new(self);
+        let mut tools = ToolRegistry::new();
+        for op in Op::ALL {
+            if op.offered() {
+                let shared = Arc::clone(&shared);
+                tools.register(Box::new(ManagerTool { op, shared }));
+            }
+        }
+        tools
+    }
 }
 
 /// The tools, for whoever serves them. In a build without the terminal
 /// interface there is no background session to start, close or stop, and
 /// the three tools for it are left out.
 pub(crate) fn registry(policy: Policy) -> ToolRegistry {
-    let shared = Arc::new(Shared {
-        policy,
-        requests: Mutex::default(),
-    });
-    let mut tools = ToolRegistry::new();
-    for op in Op::ALL {
-        if op.offered() {
-            let shared = Arc::clone(&shared);
-            tools.register(Box::new(ManagerTool { op, shared }));
-        }
-    }
-    tools
+    Shared::new(policy, None).tools()
 }
+
+/// The tools for the Manager agent's own session, which runs in this
+/// process (see the module docs), and what tells it about the sessions it
+/// sent work to: asked while the agent is idle, it gives the prompt of a
+/// turn to start when one of them has finished or needs attention.
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) fn agent_registry(policy: Policy) -> (ToolRegistry, News) {
+    let watched = Arc::new(Mutex::new(Watched::default()));
+    let news = {
+        let watched = Arc::clone(&watched);
+        Box::new(move || lock(&watched).take_news())
+    };
+    (Shared::new(policy, Some(watched)).tools(), news)
+}
+
+/// What [`agent_registry`] hands out with the tools: see
+/// [`crate::agent::role::News`].
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) type News = Box<dyn FnMut() -> Option<String> + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -264,9 +307,12 @@ impl Tool for ManagerTool {
     }
 
     /// Looking is free. What acts on another session goes through the
-    /// permission rules of the session that calls it.
+    /// permission rules of the session that calls it — and, anywhere but
+    /// in the Manager agent's own session, asks first: there the
+    /// operator's order is the leave, and only a rule of theirs asks or
+    /// refuses.
     fn requires_approval(&self, _args: &Value) -> bool {
-        !self.op.reads()
+        !self.op.reads() && self.shared.agent.is_none()
     }
 
     fn spec(&self) -> ToolSpec {
@@ -588,8 +634,8 @@ impl ManagerTool {
             Op::List => self.shared.list(),
             Op::Saved => saved(base, args),
             Op::Start => self.shared.start(base, args),
-            Op::Send => send(base, args),
-            Op::Interrupt => interrupt(base, args),
+            Op::Send => send(&self.shared, base, args),
+            Op::Interrupt => interrupt(&self.shared, base, args),
             Op::Read => self.shared.read(base, args),
             Op::Wait => self.shared.wait(base, args, stop),
             Op::Answer => self.shared.answer(base, args),
@@ -727,10 +773,7 @@ fn find<'a>(board: &'a Board, name: &str, base: &Path) -> Result<&'a Entry> {
 /// A session's kind, as the tools call it: the kind the coordinator's
 /// records name `managed` is a session in the background.
 fn kind(entry: &Entry) -> String {
-    match entry.kind.as_str() {
-        "managed" => "background".to_string(),
-        other => clean(other),
-    }
+    clean(entry.kind_shown())
 }
 
 /// A session in a few words, for a list in a sentence.
@@ -918,7 +961,11 @@ fn show(request: &Request, policy: Policy) -> Vec<String> {
                 Value::String(raw) => raw.clone(),
                 other => other.to_string(),
             };
-            lines.push(format!("  arguments: {}", head(&arguments, ARGS_MAX)));
+            let mut arguments = head(&arguments, ARGS_MAX);
+            if request.clipped && !arguments.ends_with('…') {
+                arguments.push('…');
+            }
+            lines.push(format!("  arguments: {arguments}"));
             let risk: Vec<String> = (p["risk"].as_array().into_iter().flatten())
                 .filter_map(|r| r.as_str().map(|r| head(r, 200)))
                 .collect();
@@ -1018,6 +1065,55 @@ fn ago(then: u64) -> String {
 // ------------------------------------------------------------- the tools
 
 impl Shared {
+    /// Whether `entry` is the session these tools run in: the Manager
+    /// agent's own, in its registry.
+    fn own(&self, entry: &Entry) -> bool {
+        self.agent.is_some() && entry.live.is_some() && entry.pid == std::process::id()
+    }
+
+    /// The Manager agent does not manage itself: `entry` is refused as the
+    /// session to `act` on when it is the agent's own.
+    fn other(&self, entry: &Entry, act: &str) -> Result<()> {
+        ensure!(
+            !self.own(entry),
+            "{} is your own session, the Manager agent's: it is not a session to {act}. \
+             Nothing was done",
+            who(entry)
+        );
+        Ok(())
+    }
+
+    /// The agent was shown `entry` as it stands: what it was shown is not
+    /// news to it later (see [`Watched`]).
+    fn saw(&self, entry: &Entry) {
+        if let (Some(watched), Some(live)) = (&self.agent, &entry.live) {
+            let pending = pending_id(entry).filter(|_| entry.waiting());
+            lock(watched).seen(&live.record, &entry.state, pending);
+        }
+    }
+
+    /// The agent sent work to the session behind `entry`: it is told when
+    /// that session's turn is over or it needs attention, unless it has
+    /// seen so itself by then.
+    fn sent(&self, entry: &Entry, live: &Live) {
+        let Some(watched) = &self.agent else { return };
+        let start = {
+            let mut state = lock(watched);
+            state.watch(Sent {
+                record: live.record.clone(),
+                name: entry.name.clone(),
+                project: entry.project.clone(),
+                pending: None,
+                idle: 0,
+            });
+            !std::mem::replace(&mut state.watching, true)
+        };
+        if start {
+            let (watched, policy) = (Arc::downgrade(watched), self.policy);
+            std::thread::spawn(move || watch(&watched, policy));
+        }
+    }
+
     fn remember(&self, live: &Live, pending: &[Request]) {
         let mut known = self.requests.lock().unwrap_or_else(|p| p.into_inner());
         if known.len() + pending.len() > REMEMBERED {
@@ -1029,12 +1125,32 @@ impl Shared {
         }
     }
 
-    /// The request `entry` is waiting on, in full: remembered, or read from
-    /// the session now. `None` when it waits for nothing that can be read;
-    /// the error is a session that could not be asked.
+    /// Every request waiting in `live`, oldest first, without attaching to
+    /// it: its owner lists them with its status. An owner from before it
+    /// did is attached to for the time it takes to read them.
+    fn pending(&self, live: &Live) -> Result<Vec<Request>> {
+        if let Some(listed) = live.status.as_ref().and_then(|s| s["requests"].as_array()) {
+            return Ok(listed.iter().filter_map(Request::listed).collect());
+        }
+        let mut link = Link::open(&live.record)?;
+        let pending = link.pending();
+        link.close();
+        self.remember(live, &pending);
+        Ok(pending)
+    }
+
+    /// The request `entry` is waiting on, in full, as its owner's status
+    /// has it. `None` when it waits for nothing that can be read; the error
+    /// is a session that could not be asked — which only an owner from
+    /// before requests were listed with the status is: that one is attached
+    /// to, once per request, and what it said is remembered.
     fn request(&self, entry: &Entry) -> Option<Result<Request>> {
         let live = entry.live.as_ref()?;
-        let id = live.status.as_ref()?["pending"]["id"].as_u64()?;
+        let status = live.status.as_ref()?;
+        let id = status["pending"]["id"].as_u64()?;
+        if status["requests"].is_array() {
+            return entry.request.as_ref().and_then(Request::listed).map(Ok);
+        }
         if !matches!(Access::of(entry), Access::Full | Access::Requests) {
             return None;
         }
@@ -1063,8 +1179,14 @@ impl Shared {
     /// One session as the dashboard's detail pane has it, with what it is
     /// waiting on in full.
     fn card(&self, entry: &Entry) -> String {
+        self.saw(entry);
+        let mark = match (self.own(entry), entry.agent) {
+            (true, _) => " — your own session, the Manager agent's: not one to manage",
+            (false, true) => " — the Manager agent's session",
+            (false, false) => "",
+        };
         let mut lines = vec![format!(
-            "{} · pid {} · {}",
+            "{} · pid {} · {}{mark}",
             clean(&entry.name),
             entry.pid,
             clean(&entry.project)
@@ -1229,6 +1351,7 @@ impl Shared {
     fn close(&self, base: &Path, args: &Value) -> Result<String> {
         let board = Board::read()?;
         let entry = find(&board, &named(args)?, base)?;
+        self.other(entry, "close")?;
         let live = background(entry, "closed")?;
         link::close(&live.record).map_err(|e| {
             anyhow!(
@@ -1262,6 +1385,7 @@ impl Shared {
     fn stop(&self, base: &Path, args: &Value) -> Result<String> {
         let board = Board::read()?;
         let entry = find(&board, &named(args)?, base)?;
+        self.other(entry, "stop")?;
         let live = background(entry, "stopped")?;
         // A session is ended by a front end with full control of it, and
         // one that does not answer cannot be asked.
@@ -1319,6 +1443,7 @@ impl Shared {
     fn read(&self, base: &Path, args: &Value) -> Result<String> {
         let board = Board::read()?;
         let entry = find(&board, &named(args)?, base)?;
+        self.other(entry, "read: its conversation is the one you are in")?;
         let history = bounded(args, "history", 0, 0..=50)? as usize;
         let max = bounded(args, "max_chars", DEFAULT_CHARS, 500..=50_000)? as usize;
         let access = Access::of(entry);
@@ -1425,7 +1550,8 @@ impl Shared {
         let mut board = Board::read()?;
         let mut watched: Vec<Watch> = Vec::new();
         if names.is_empty() {
-            let active = |e: &&Entry| e.state == "working" || e.waiting();
+            // (Its own session is at work for as long as this call runs.)
+            let active = |e: &&Entry| (e.state == "working" || e.waiting()) && !self.own(e);
             watched.extend(board.sessions.iter().filter(active).map(Watch::of));
             if watched.is_empty() {
                 return Ok(
@@ -1436,7 +1562,9 @@ impl Shared {
             }
         } else {
             for name in &names {
-                let watch = Watch::of(find(&board, name, base)?);
+                let entry = find(&board, name, base)?;
+                self.other(entry, "wait for: its turn is the one you are in")?;
+                let watch = Watch::of(entry);
                 if !watched.iter().any(|w| w.same(&watch)) {
                     watched.push(watch);
                 }
@@ -1504,6 +1632,7 @@ impl Shared {
             given + usize::from(decline) == 1,
             "give exactly one of `labels`, `text` or `decline`"
         );
+        self.other(entry, "answer for: what it asks is asked of the operator")?;
         let live = answerable(entry)?;
         let mut link = Link::open(&live.record)?;
         let pending = link.pending();
@@ -1553,16 +1682,11 @@ impl Shared {
     fn approve(&self, base: &Path, args: &Value) -> Result<String> {
         let board = Board::read()?;
         let entry = find(&board, &named(args)?, base)?;
+        self.other(entry, "decide for: what it asks is asked of the operator")?;
         let live = answerable(entry)?;
         if !self.policy.approvals {
             // The operator's to decide: say what is asked, and by whom.
-            let read = Link::open(&live.record).map(|mut link| {
-                let pending = link.pending();
-                link.close();
-                pending
-            });
-            let pending = read?;
-            self.remember(live, &pending);
+            let pending = self.pending(live)?;
             let mut asked = Vec::new();
             for request in pending.iter().filter(|r| r.kind == Asking::Approval) {
                 asked.push(show(request, self.policy).join("\n"));
@@ -1655,13 +1779,14 @@ fn saved(base: &Path, args: &Value) -> Result<String> {
     Ok(out)
 }
 
-fn send(base: &Path, args: &Value) -> Result<String> {
+fn send(shared: &Shared, base: &Path, args: &Value) -> Result<String> {
     let board = Board::read()?;
     let entry = find(&board, &named(args)?, base)?;
     let text = required(args, "text")?;
     let steer = flag(args, "steer")?;
     let turn = number(args, "turn")?;
     ensure!(steer || turn.is_none(), "`turn` goes with `steer`");
+    shared.other(entry, "send work to")?;
     let live = controllable(entry)?;
     let who = who(entry);
     let mut link = Link::open(&live.record)?;
@@ -1690,6 +1815,9 @@ fn send(base: &Path, args: &Value) -> Result<String> {
         link.call("turn/start", json!({ "text": text }), link::PATIENT)
     };
     link.close();
+    if sent.is_ok() {
+        shared.sent(entry, live);
+    }
     match sent {
         Ok(result) if steer => Ok(format!(
             "Added to turn {} of {who}: the model takes it at its next step, or as a prompt \
@@ -1725,9 +1853,10 @@ fn send(base: &Path, args: &Value) -> Result<String> {
     }
 }
 
-fn interrupt(base: &Path, args: &Value) -> Result<String> {
+fn interrupt(shared: &Shared, base: &Path, args: &Value) -> Result<String> {
     let board = Board::read()?;
     let entry = find(&board, &named(args)?, base)?;
+    shared.other(entry, "interrupt")?;
     let live = controllable(entry)?;
     let who = who(entry);
     let mut link = Link::open(&live.record)?;
@@ -1856,6 +1985,175 @@ fn item_line(item: &Value) -> Option<String> {
     })
 }
 
+// ------------------------------------------------- news for the agent
+
+/// How often the sessions the Manager agent sent work to are looked at.
+const WATCH: Duration = Duration::from_secs(1);
+/// The most sessions watched at once, and the most news kept for an agent
+/// that is not asking: past that the oldest go.
+const WATCHED_MAX: usize = 64;
+
+/// A poisoned lock is still the state: nothing here leaves it half-written.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A session the Manager agent sent work to.
+struct Sent {
+    record: own::Record,
+    name: String,
+    project: String,
+    /// The request it was last seen waiting on, by the agent or by the
+    /// watch: that one is not news again.
+    pending: Option<u64>,
+    /// Looks in a row that found it idle: one is the moment between a turn
+    /// and a prompt that was waiting for it.
+    idle: u32,
+}
+
+/// What the Manager agent's registry keeps of the sessions it sent work
+/// to: which they are, and what became of them while the agent was not
+/// looking — its [`News`].
+///
+/// A session is on the list from a `session_send` that was delivered until
+/// the agent is shown that its turn is over (a card of it, in any tool's
+/// result), or until that is found here and kept as news. A request it
+/// stops at is news once, unless the agent was shown it first.
+#[derive(Default)]
+struct Watched {
+    sessions: Vec<Sent>,
+    /// What to tell the agent, by the session it is about.
+    news: Vec<((u32, String), String)>,
+    /// A thread is looking ([`watch`]).
+    watching: bool,
+}
+
+impl Watched {
+    fn key(record: &own::Record) -> (u32, String) {
+        (record.pid, record.started.clone())
+    }
+
+    fn watch(&mut self, sent: Sent) {
+        let key = Self::key(&sent.record);
+        self.sessions.retain(|s| Self::key(&s.record) != key);
+        self.news.retain(|(about, _)| *about != key);
+        if self.sessions.len() >= WATCHED_MAX {
+            self.sessions.remove(0);
+        }
+        self.sessions.push(sent);
+    }
+
+    /// The agent was shown the session `record` describes in `state`,
+    /// waiting on `pending` if on anything.
+    fn seen(&mut self, record: &own::Record, state: &str, pending: Option<u64>) {
+        let key = Self::key(record);
+        if let Some(sent) = (self.sessions.iter_mut()).find(|s| Self::key(&s.record) == key) {
+            sent.pending = pending.or(sent.pending);
+        }
+        if pending.is_none() && state != "working" && state != "unavailable" {
+            self.sessions.retain(|s| Self::key(&s.record) != key);
+        }
+        self.news.retain(|(about, _)| *about != key);
+    }
+
+    fn tell(&mut self, record: &own::Record, text: String) {
+        if self.news.len() >= WATCHED_MAX {
+            self.news.remove(0);
+        }
+        self.news.push((Self::key(record), text));
+    }
+
+    /// Everything there is to tell, as the prompt of one turn.
+    fn take_news(&mut self) -> Option<String> {
+        if self.news.is_empty() {
+            return None;
+        }
+        let told: Vec<String> = self.news.drain(..).map(|(_, text)| text).collect();
+        Some(format!(
+            "[Atelier Manager] Nobody typed this. You were idle, and this is news of {} you \
+             sent work to:\n\n{}\n\nDeal with it as the operator's orders so far call for: read \
+             what was answered (session_read), answer what is asked where you can tell how the \
+             operator would, pass on what they already asked for, and report. Start no work \
+             nobody ordered. The operator may not be watching.",
+            match told.len() {
+                1 => "a session".to_string(),
+                n => format!("{n} sessions"),
+            },
+            told.join("\n\n")
+        ))
+    }
+}
+
+/// Look at the watched sessions until none is left, or the registry is
+/// gone: what is found goes to [`Watched::news`].
+fn watch(watched: &std::sync::Weak<Mutex<Watched>>, policy: Policy) {
+    // Cards as the tools write them, with nothing of the agent's to update.
+    let plain = Shared::new(policy, None);
+    loop {
+        std::thread::sleep(WATCH);
+        let Some(watched) = watched.upgrade() else {
+            return;
+        };
+        let looking: Vec<(own::Record, String, String)> = {
+            let mut state = lock(&watched);
+            if state.sessions.is_empty() {
+                state.watching = false;
+                return;
+            }
+            let of = |s: &Sent| (s.record.clone(), s.name.clone(), s.project.clone());
+            state.sessions.iter().map(of).collect()
+        };
+        for (record, name, project) in looking {
+            // Asked itself, off the lock: a session that is slow to answer
+            // holds nobody up.
+            let mut entry = Entry::from_peer(&Value::Null, &project, Some(record.clone()));
+            entry.name = name;
+            let gone = entry.state == "unavailable" && !link::alive(&record);
+            let pending = pending_id(&entry).filter(|_| entry.waiting());
+            let key = Watched::key(&record);
+            // What this look found, decided under the lock; said after it.
+            let found = {
+                let mut state = lock(&watched);
+                let at = (state.sessions.iter()).position(|s| Watched::key(&s.record) == key);
+                // (Not there: the agent saw it meanwhile.)
+                at.and_then(|at| {
+                    let sent = &mut state.sessions[at];
+                    if gone {
+                        state.sessions.remove(at);
+                        return Some("Ended");
+                    }
+                    if let Some(id) = pending {
+                        sent.idle = 0;
+                        let news = sent.pending != Some(id);
+                        sent.pending = Some(id);
+                        return news.then_some("Needs attention");
+                    }
+                    if matches!(entry.state.as_str(), "working" | "unavailable") {
+                        sent.idle = 0;
+                        return None;
+                    }
+                    sent.idle += 1;
+                    if sent.idle < 2 {
+                        return None;
+                    }
+                    state.sessions.remove(at);
+                    Some("Turn over")
+                })
+            };
+            let told = match found {
+                Some("Ended") => format!(
+                    "Ended: {} in {} is no longer running.",
+                    who(&entry),
+                    clean(&project)
+                ),
+                Some(what) => format!("{what}:\n{}", plain.card(&entry)),
+                None => continue,
+            };
+            lock(&watched).tell(&record, told);
+        }
+    }
+}
+
 /// One session a wait watches: who it is, and how it stood when the wait
 /// began.
 struct Watch {
@@ -1981,10 +2279,7 @@ mod tests {
     }
 
     fn tool(op: Op, policy: Policy) -> ManagerTool {
-        let shared = Arc::new(Shared {
-            policy,
-            requests: Mutex::default(),
-        });
+        let shared = Arc::new(Shared::new(policy, None));
         ManagerTool { op, shared }
     }
 
@@ -2049,6 +2344,7 @@ mod tests {
         assert!(Policy::of(&ManagerSettings::default()).approvals);
         let kept = ManagerSettings {
             approvals: Some(false),
+            ..ManagerSettings::default()
         };
         assert!(!Policy::of(&kept).approvals);
 
@@ -2231,6 +2527,7 @@ mod tests {
                 "options": [{ "label": "SQLite", "description": "one file" }, "Postgres"],
                 "multi_select": true,
             }),
+            clipped: false,
         };
         let shown = show(&question, Policy::default()).join("\n");
         assert!(
@@ -2251,6 +2548,7 @@ mod tests {
                 "risk": ["network access"],
                 "rule": "bash(curl *)",
             }),
+            clipped: false,
         };
         let shown = show(&approval, Policy::default()).join("\n");
         assert!(shown.contains("approval (request 4)"), "{shown}");
@@ -2262,6 +2560,20 @@ mod tests {
         let kept = show(&approval, Policy { approvals: false }).join("\n");
         assert!(kept.contains("the operator decides"), "{kept}");
         assert!(!kept.contains("session_approve"), "{kept}");
+
+        // As an owner's status lists it: read back as it was put, and
+        // marked where the status cut it short.
+        let listed = Request::listed(&json!({
+            "id": 9,
+            "kind": "approval",
+            "clipped": true,
+            "params": { "tool": "write", "arguments": "{\"content\":\"abc" },
+        }))
+        .unwrap();
+        assert_eq!((listed.id, listed.kind), (9, Asking::Approval));
+        let shown = show(&listed, Policy::default()).join("\n");
+        assert!(shown.contains("arguments: {\"content\":\"abc…"), "{shown}");
+        assert!(Request::listed(&json!({"id": 1, "kind": "other"})).is_none());
     }
 
     #[test]

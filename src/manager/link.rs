@@ -93,6 +93,27 @@ pub(crate) struct Request {
     pub kind: Asking,
     /// The request's `params`, as `docs/protocol.md` gives them.
     pub params: Value,
+    /// Read from the owner's status, which cut it short: the session
+    /// itself has all of it.
+    pub clipped: bool,
+}
+
+impl Request {
+    /// A request as `owner/status` lists it (`requests`): read without
+    /// attaching to anything.
+    pub fn listed(listed: &Value) -> Option<Request> {
+        let kind = match listed["kind"].as_str()? {
+            "question" => Asking::Question,
+            "approval" => Asking::Approval,
+            _ => return None,
+        };
+        Some(Request {
+            id: listed["id"].as_u64()?,
+            kind,
+            params: listed["params"].clone(),
+            clipped: listed["clipped"] == true,
+        })
+    }
 }
 
 /// How a request this client answered was settled.
@@ -121,6 +142,8 @@ pub(crate) struct Link {
     pub turn: Option<u64>,
     /// `session/status`, asked right after attaching.
     pub status: Value,
+    /// How much of `seen` [`Link::read`] has handed out.
+    read: usize,
     gone: bool,
 }
 
@@ -159,6 +182,7 @@ impl Link {
             request_only: false,
             turn: None,
             status: Value::Null,
+            read: 0,
             gone: false,
         };
         // The pid may be another process's by now, on a socket path that
@@ -253,6 +277,22 @@ impl Link {
         }
     }
 
+    /// The owner's next message that this has not handed out yet — a
+    /// notification, or one of its requests — in the order they came, from
+    /// what it replayed on attaching onwards; waiting up to `within` for
+    /// one. `None` when none came. For a caller that follows a turn.
+    pub fn read(&mut self, within: Duration) -> Result<Option<Value>> {
+        if self.read == self.seen.len() {
+            let deadline = Instant::now() + within;
+            match self.next(deadline)? {
+                Some(message) => self.seen.push(message),
+                None => return Ok(None),
+            }
+        }
+        self.read += 1;
+        Ok(Some(self.seen[self.read - 1].clone()))
+    }
+
     /// `request/cancelled` for the request `id`, if it has come.
     fn cancelled(&self, id: u64) -> Option<&Value> {
         let cancelled = |m: &&Value| m["method"] == "request/cancelled" && m["params"]["id"] == id;
@@ -278,6 +318,7 @@ impl Link {
                     id,
                     kind,
                     params: message["params"].clone(),
+                    clipped: false,
                 });
             }
         }
