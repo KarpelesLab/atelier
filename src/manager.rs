@@ -122,9 +122,14 @@ impl Entry {
             None if peer["parent"].is_string() => "subagent",
             None => "instance",
         };
-        // The session that owns the Manager agent's directory is the
-        // agent, and is called that.
-        let agent = record.is_some() && agent::is_home(Path::new(project));
+        // The background session of the Manager agent's directory is the
+        // agent, and is called that. (Another kind of run there is a
+        // session like any other, which `agent::find` reports as in its
+        // way.)
+        let agent = record
+            .as_ref()
+            .is_some_and(|r| r.kind == own::Kind::Managed)
+            && agent::is_home(Path::new(project));
         let name = match agent {
             true => agent::NAME,
             false => peer["name"]
