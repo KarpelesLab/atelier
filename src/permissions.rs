@@ -66,6 +66,16 @@
 //!   `apply_patch` has several paths: any one matching is enough to deny or
 //!   ask, all must match to allow.
 //!
+//! - **directory tools** (`grep`, `glob`, `ls`, `tree`) — the path the call
+//!   starts from (its `path`, the project root when it has none), read and
+//!   matched like a file tool's. `grep`, `glob` and `tree` also read what is
+//!   below a directory, so a call is judged as all of that: deny and ask
+//!   fire when the pattern matches the start *or could match something
+//!   below it*; allow needs the pattern to cover the start, and with it
+//!   everything below. (A pattern holding a `"` is one written for the JSON
+//!   arguments, which is what these tools were matched on before: it still
+//!   is.)
+//!
 //! - **`web_fetch`** — the URL: `domain:example.com` matches that host and its
 //!   subdomains; anything else is a `*` glob over the whole URL.
 //!
@@ -290,6 +300,10 @@ const FILE_TOOLS: &[&str] = &[
     "notebook_edit",
 ];
 
+/// Tools whose subject is the path they start from, and — but for `ls`,
+/// which lists one directory — everything below it.
+const WALK_TOOLS: &[&str] = &["grep", "glob", "ls", "tree"];
+
 /// Programs that run whatever they are handed: "always" never turns a call
 /// to one of these into a rule.
 const LAUNCHERS: &[&str] = &[
@@ -427,7 +441,7 @@ impl Rule {
             return Err("write `tool` or `tool(pattern)`".into());
         }
         if let Some(p) = pattern
-            && FILE_TOOLS.contains(&tool)
+            && (FILE_TOOLS.contains(&tool) || (WALK_TOOLS.contains(&tool) && !json_pattern(p)))
             && let Err(e) = GlobBuilder::new(p).build()
         {
             return Err(format!("not a valid path glob: {e}"));
@@ -502,11 +516,32 @@ enum Subject {
     },
     /// Absolute, lexically normalized.
     Paths(Vec<PathBuf>),
+    /// What a directory tool reads.
+    Walk {
+        /// Where it starts: absolute, lexically normalized.
+        start: PathBuf,
+        /// What of the paths below `start` it reads too.
+        reach: Reach,
+        /// The arguments, for a pattern written for them (see
+        /// [`json_pattern`]).
+        json: String,
+    },
     Url {
         url: String,
         host: Option<String>,
     },
     Json(String),
+}
+
+/// How far below the path it starts from a directory tool reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Nothing: it was pointed at a file.
+    Itself,
+    /// The entries of the directory (`ls`).
+    Entries,
+    /// Everything under it (`grep`, `glob`, `tree`).
+    All,
 }
 
 impl Subject {
@@ -531,6 +566,23 @@ impl Subject {
                     .unwrap_or_default()
             };
             Subject::Paths(named.iter().map(|p| absolute(root, p)).collect())
+        } else if WALK_TOOLS.contains(&tool) {
+            // Exactly what the tools read: `path`, and without one the
+            // project root.
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let start = absolute(root, path);
+            Subject::Walk {
+                // A file has nothing below it, and `ls` lists one
+                // directory. Anything else — a path that is not there
+                // included — is taken for a directory that is read through.
+                reach: match tool {
+                    _ if start.is_file() => Reach::Itself,
+                    "ls" => Reach::Entries,
+                    _ => Reach::All,
+                },
+                start,
+                json: args.to_string(),
+            }
         } else if tool == "web_fetch" {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
             Subject::Url {
@@ -669,11 +721,31 @@ impl Policy {
                 return Verdict {
                     decision,
                     by: Some(entry.matched()),
-                    notes: Vec::new(),
+                    notes: self.reach_note(tool, &entry.rule, &subject, root),
                 };
             }
         }
         self.allowed(tool, &subject, root)
+    }
+
+    /// For a directory tool's call that a deny or ask `rule` catches only
+    /// through what is below its start: a note saying so — the call is not
+    /// itself what the rule names, and one started elsewhere may be fine.
+    fn reach_note(&self, tool: &str, rule: &Rule, subject: &Subject, root: &Path) -> Vec<String> {
+        let (Some(pattern), Subject::Walk { start, .. }) = (&rule.pattern, subject) else {
+            return Vec::new();
+        };
+        if json_pattern(pattern) || self.path_match(pattern, start, root) {
+            return Vec::new();
+        }
+        let from = match start.strip_prefix(root) {
+            Ok(inside) if inside.as_os_str().is_empty() => ".".to_string(),
+            Ok(inside) => inside.display().to_string(),
+            Err(_) => start.display().to_string(),
+        };
+        vec![format!(
+            "`{tool}` from `{from}` would reach paths the rule names"
+        )]
     }
 
     /// Whether a deny/ask `rule` catches the subject: any reading, any path.
@@ -684,6 +756,11 @@ impl Policy {
         match subject {
             Subject::Bash { forms, .. } => forms.iter().any(|f| bash_match(pattern, f)),
             Subject::Paths(paths) => paths.iter().any(|p| self.path_match(pattern, p, root)),
+            Subject::Walk { json, .. } if json_pattern(pattern) => wild(pattern, json),
+            // The start, or anything the call would come to.
+            Subject::Walk { start, reach, .. } => {
+                self.path_match(pattern, start, root) || self.reaches(pattern, start, *reach, root)
+            }
             Subject::Url { url, host } => url_match(pattern, url, host.as_deref()),
             Subject::Json(json) => wild(pattern, json),
         }
@@ -762,6 +839,18 @@ impl Policy {
                     _ => verdict(Decision::Default, None, Vec::new()),
                 }
             }
+            Subject::Walk { start, reach, json } => {
+                let covered = |p: &str| match (json_pattern(p), reach) {
+                    (true, _) => wild(p, json),
+                    (false, Reach::Itself) => self.path_match(p, start, root),
+                    // What it reads below must be covered too.
+                    (false, _) => self.covers(p, start, root),
+                };
+                match find(&covered) {
+                    Some(entry) => verdict(Decision::Allow, Some(entry), Vec::new()),
+                    None => verdict(Decision::Default, None, Vec::new()),
+                }
+            }
             Subject::Url { url, host } => match find(&|p| url_match(p, url, host.as_deref())) {
                 Some(entry) => verdict(Decision::Allow, Some(entry), Vec::new()),
                 None => verdict(Decision::Default, None, Vec::new()),
@@ -785,6 +874,33 @@ impl Policy {
                 .build()
                 .is_ok_and(|g| g.compile_matcher().is_match(path))
         })
+    }
+
+    /// Whether the path glob `pattern` could match something a tool that
+    /// reads `reach` below the directory `dir` would come to.
+    fn reaches(&self, pattern: &str, dir: &Path, reach: Reach, root: &Path) -> bool {
+        reach != Reach::Itself
+            && path_glob(pattern, root, self.home.as_deref())
+                .is_some_and(|glob| glob_reaches(&glob, dir, reach == Reach::All))
+    }
+
+    /// Whether the path glob `pattern` covers the directory `dir` and all
+    /// that is below it: it matches `dir` as it would a file there (a
+    /// pattern naming a directory covers what is under it), or it is
+    /// `<something matching dir>/**`.
+    fn covers(&self, pattern: &str, dir: &Path, root: &Path) -> bool {
+        if self.path_match(pattern, dir, root) {
+            return true;
+        }
+        path_glob(pattern, root, self.home.as_deref())
+            .as_deref()
+            .and_then(|glob| glob.strip_suffix("/**"))
+            .is_some_and(|head| {
+                GlobBuilder::new(head)
+                    .literal_separator(true)
+                    .build()
+                    .is_ok_and(|g| g.compile_matcher().is_match(dir))
+            })
     }
 
     /// The rules "always" would save for this call: the narrowest that let
@@ -827,6 +943,12 @@ impl Policy {
                 .iter()
                 .filter_map(|p| p.to_str())
                 .map(|p| format!("{tool}({})", globset::escape(p)))
+                .collect(),
+            // The directory it started from, which covers what is below.
+            Subject::Walk { start, .. } => start
+                .to_str()
+                .map(|p| format!("{tool}({})", globset::escape(p)))
+                .into_iter()
                 .collect(),
             Subject::Url { host, .. } => host
                 .map(|h| format!("{tool}(domain:{h})"))
@@ -1007,6 +1129,82 @@ fn path_glob(pattern: &str, root: &Path, home: Option<&Path>) -> Option<String> 
     Some(format!("{}/{rest}", escaped(&base)?))
 }
 
+/// Whether a pattern on a directory tool is one written for the tool's JSON
+/// arguments, which is what those tools were matched on before their rules
+/// read paths: it holds a `"`, as no path worth a rule does and every such
+/// pattern did (`*"path":"vendor*`). It keeps matching the arguments, so a
+/// deny rule written that way goes on refusing what it refused.
+fn json_pattern(pattern: &str) -> bool {
+    pattern.contains('"')
+}
+
+/// Whether the absolute glob `glob` could match a path below the directory
+/// `dir`: at any depth (`deep`), or one of its entries. Both are read one
+/// path component at a time: a `**` component stands for any number of
+/// them, any other for exactly one. A glob that cannot be read that way (an
+/// alternation, which may hold a `/`) counts as reaching — this only ever
+/// restricts.
+fn glob_reaches(glob: &str, dir: &Path, deep: bool) -> bool {
+    if glob.contains('{') {
+        return true;
+    }
+    let mut parts: Vec<&str> = glob.split('/').filter(|c| !c.is_empty()).collect();
+    // `dir/**` is what is inside `dir`, not `dir`: at least one component.
+    if parts.last() == Some(&"**") {
+        parts.insert(parts.len() - 1, "*");
+    }
+    let fits = |part: &str, name: &str| {
+        GlobBuilder::new(part)
+            .literal_separator(true)
+            .build()
+            .map_or(true, |g| g.compile_matcher().is_match(name))
+    };
+    // How many of `parts` may have been used up by the components of `dir`
+    // read so far; a `**` may also be used up by none.
+    let skip = |at: &mut Vec<usize>| {
+        let mut i = 0;
+        while i < at.len() {
+            let next = at[i] + 1;
+            if parts.get(at[i]) == Some(&"**") && !at.contains(&next) {
+                at.push(next);
+            }
+            i += 1;
+        }
+    };
+    let mut at = vec![0];
+    skip(&mut at);
+    for name in dir.components().filter_map(|c| match c {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+        _ => None,
+    }) {
+        let mut next = Vec::new();
+        for &i in &at {
+            let step = match parts.get(i) {
+                Some(&"**") => i,
+                Some(part) if fits(part, &name) => i + 1,
+                _ => continue,
+            };
+            if !next.contains(&step) {
+                next.push(step);
+            }
+        }
+        skip(&mut next);
+        at = next;
+    }
+    if deep {
+        // Something of the glob is left for a path that goes on past `dir`.
+        return at.iter().any(|&i| i < parts.len());
+    }
+    // One more component, whatever its name, and the glob is used up.
+    let mut entry: Vec<usize> = at
+        .iter()
+        .filter(|&&i| i < parts.len())
+        .map(|&i| if parts[i] == "**" { i } else { i + 1 })
+        .collect();
+    skip(&mut entry);
+    entry.contains(&parts.len())
+}
+
 /// The host of an `http(s)` URL, lowercased — `None` when it can't be read
 /// with certainty (a rule on the domain then does not match).
 fn url_host(url: &str) -> Option<String> {
@@ -1149,6 +1347,15 @@ fn deny_refusal(verdict: &Verdict, root: &Path) -> String {
         .as_ref()
         .map(|by| format!(" `{}` ({})", by.rule, by.source.describe(root)))
         .unwrap_or_default();
+    // A directory tool whose walk would come to what the rule names: the
+    // call is refused, another start need not be.
+    if let Some(note) = verdict.notes.first() {
+        return format!(
+            "error: refused by the permission rule{rule}: {note}. Start it from a directory \
+             the rule does not cover. The user has ruled those paths out: do not go after \
+             them another way."
+        );
+    }
     format!(
         "error: refused by the permission rule{rule}. The user has ruled this out: do not \
          retry it in another form — take an approach the rule does not cover, or ask the user."
@@ -1206,6 +1413,9 @@ pub(crate) fn approve_with(
     }
     if let Some(by) = &verdict.by {
         ui.info(&format!("the rule `{}` asks before this runs", by.rule));
+        for note in &verdict.notes {
+            ui.info(note);
+        }
     } else if verdict.decision == Decision::Ask {
         for note in &verdict.notes {
             ui.info(note);
@@ -2143,6 +2353,218 @@ mod tests {
             Allow
         );
         assert_eq!(d(&policy(&["apply_patch"], &[], &[])), Allow);
+    }
+
+    // ── directory tools ─────────────────────────────────────────────────
+
+    /// What the rules say about a directory tool started at `path` — or,
+    /// with none, at the project root.
+    fn walk(policy: &Policy, tool: &str, path: Option<&str>) -> Decision {
+        let mut args = json!({ "pattern": "x" });
+        if let Some(path) = path {
+            args["path"] = json!(path);
+        }
+        policy.decide(tool, &args, Path::new(ROOT)).decision
+    }
+
+    #[test]
+    fn directory_tools_are_matched_on_the_path_they_start_from() {
+        let p = policy(
+            &[],
+            &["tree(docs/internal)"],
+            &["grep(secrets/**)", "ls(~/.ssh)", "glob(/etc/**)"],
+        );
+        // As `read` would be: relative to the project, where it lands.
+        assert_eq!(walk(&p, "grep", Some("secrets/keys")), Deny);
+        assert_eq!(walk(&p, "grep", Some("/work/proj/secrets/keys")), Deny);
+        assert_eq!(walk(&p, "grep", Some("docs/../secrets/keys")), Deny);
+        assert_eq!(walk(&p, "grep", Some("src")), NoRule);
+        assert_eq!(walk(&p, "grep", Some("src/secrets")), NoRule);
+        assert_eq!(walk(&p, "grep", Some("/elsewhere/secrets/keys")), NoRule);
+        // Outside the project: `~/…` and absolute patterns.
+        assert_eq!(walk(&p, "ls", Some("/home/me/.ssh")), Deny);
+        assert_eq!(walk(&p, "ls", Some("/home/me/.ssh/keys")), Deny);
+        assert_eq!(walk(&p, "ls", Some("../home/me/.ssh")), NoRule);
+        assert_eq!(walk(&p, "ls", Some("../../home/me/.ssh")), Deny);
+        assert_eq!(walk(&p, "glob", Some("/etc/ssl")), Deny);
+        assert_eq!(walk(&p, "glob", Some("/usr")), NoRule);
+        assert_eq!(walk(&p, "tree", Some("docs/internal/api")), Ask);
+        assert_eq!(walk(&p, "tree", Some("docs/public")), NoRule);
+        // A rule names its tool.
+        assert_eq!(walk(&p, "glob", Some("secrets/keys")), NoRule);
+        assert_eq!(file(&p, "read", "secrets/key.pem"), NoRule);
+        // The JSON a pattern used to be matched on is not what it reads:
+        // `grep` for the word "secrets" is not a search of `secrets/`.
+        let args = json!({"pattern": "secrets/keys", "path": "src"});
+        assert_eq!(p.decide("grep", &args, Path::new(ROOT)).decision, NoRule);
+        // Only `path` is where the tools start: another spelling of it
+        // changes nothing about a call that starts at the project root.
+        let args = json!({"pattern": "x", "file_path": "src"});
+        assert_eq!(p.decide("grep", &args, Path::new(ROOT)).decision, Deny);
+    }
+
+    #[test]
+    fn a_walk_is_refused_for_what_it_would_come_to() {
+        let p = policy(
+            &[],
+            &["tree(docs/internal)"],
+            &["grep(secrets/**)", "ls(~/.ssh)", "glob(/etc/**)"],
+        );
+        // From above what the rule names, down into it.
+        assert_eq!(walk(&p, "grep", None), Deny);
+        assert_eq!(walk(&p, "grep", Some(".")), Deny);
+        assert_eq!(walk(&p, "grep", Some("secrets")), Deny);
+        assert_eq!(walk(&p, "grep", Some("/work")), Deny);
+        assert_eq!(walk(&p, "glob", Some("/")), Deny);
+        assert_eq!(walk(&p, "glob", Some("/etc")), Deny);
+        assert_eq!(walk(&p, "tree", Some("docs")), Ask);
+        assert_eq!(walk(&p, "tree", None), Ask);
+        // …but not from beside it.
+        assert_eq!(walk(&p, "grep", Some("src")), NoRule);
+        assert_eq!(walk(&p, "glob", None), NoRule);
+        assert_eq!(walk(&p, "tree", Some("src")), NoRule);
+        // `ls` lists one directory: its entries, and nothing below them.
+        assert_eq!(walk(&p, "ls", Some("/home/me")), Deny);
+        assert_eq!(walk(&p, "ls", Some("/home")), NoRule);
+        let p = policy(&[], &[], &["ls(build/**)", "tree(build/**)"]);
+        assert_eq!(walk(&p, "ls", Some("build")), Deny);
+        assert_eq!(walk(&p, "ls", None), NoRule);
+        assert_eq!(walk(&p, "tree", None), Deny);
+
+        // A bare name is a file in any directory: any walk may come to one.
+        let p = policy(&[], &[], &["grep(*.pem)", "ls(.env*)"]);
+        assert_eq!(walk(&p, "grep", None), Deny);
+        assert_eq!(walk(&p, "grep", Some("src/deep")), Deny);
+        assert_eq!(walk(&p, "grep", Some("certs/server.pem")), Deny);
+        assert_eq!(walk(&p, "ls", Some("src")), Deny);
+        // `*` stays within a component, in the glob and under the start.
+        let p = policy(&[], &[], &["grep(src/*.key)", "tree(src/*/gen/**)"]);
+        assert_eq!(walk(&p, "grep", Some("src")), Deny);
+        assert_eq!(walk(&p, "grep", Some("src/sub")), NoRule);
+        assert_eq!(walk(&p, "tree", Some("src/a")), Deny);
+        assert_eq!(walk(&p, "tree", Some("src/a/gen/x")), Deny);
+        assert_eq!(walk(&p, "tree", Some("src/a/lib")), NoRule);
+        assert_eq!(walk(&p, "tree", Some("docs")), NoRule);
+
+        // The verdict says which it was, and so does the refusal.
+        let p = policy(&[], &[], &["grep(secrets/**)"]);
+        let root = Path::new(ROOT);
+        let inside = p.decide("grep", &json!({"path": "secrets/a"}), root);
+        assert!(inside.notes.is_empty(), "{:?}", inside.notes);
+        assert!(deny_refusal(&inside, root).contains("do not retry it in another form"));
+        let above = p.decide("grep", &json!({}), root);
+        assert_eq!(
+            above.notes,
+            ["`grep` from `.` would reach paths the rule names"]
+        );
+        let refusal = deny_refusal(&above, root);
+        assert!(refusal.contains("`grep(secrets/**)`"), "{refusal}");
+        assert!(
+            refusal.contains("Start it from a directory the rule does not cover"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_walk_is_allowed_when_all_it_reads_is_covered() {
+        let p = policy(
+            &[
+                "grep(src/**)",
+                "ls(docs)",
+                "glob(~/notes)",
+                "tree(src/*.rs)",
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(walk(&p, "grep", Some("src")), Allow);
+        assert_eq!(walk(&p, "grep", Some("src/a/b")), Allow);
+        assert_eq!(walk(&p, "grep", None), NoRule);
+        assert_eq!(walk(&p, "grep", Some("srcx")), NoRule);
+        assert_eq!(walk(&p, "grep", Some("src/../docs")), NoRule);
+        assert_eq!(walk(&p, "ls", Some("docs")), Allow);
+        assert_eq!(walk(&p, "ls", Some("docs/sub")), Allow);
+        assert_eq!(walk(&p, "ls", None), NoRule);
+        assert_eq!(walk(&p, "glob", Some("/home/me/notes/2024")), Allow);
+        assert_eq!(walk(&p, "glob", Some("/home/me")), NoRule);
+        // Some of what is below `src` is not all of it.
+        assert_eq!(walk(&p, "tree", Some("src")), NoRule);
+        // Deny and ask come first, here as everywhere.
+        let p = policy(&["grep(src/**)"], &["grep(src/gen/**)"], &["grep(*.pem)"]);
+        assert_eq!(walk(&p, "grep", Some("src/lib")), Deny);
+        let p = policy(&["grep(src/**)"], &["grep(src/gen/**)"], &[]);
+        assert_eq!(walk(&p, "grep", Some("src")), Ask);
+        assert_eq!(walk(&p, "grep", Some("src/lib")), Allow);
+    }
+
+    /// A file has nothing below it, and a link is read as it is written —
+    /// both as `read` has them.
+    #[test]
+    fn a_walk_reads_files_and_links_as_read_does() {
+        let dir = std::env::temp_dir().join(format!("atelier-perm-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        std::fs::write(dir.join("real/key.pem"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let decide = |p: &Policy, tool: &str, path: &str| {
+            p.decide(tool, &json!({ "path": path }), &dir).decision
+        };
+
+        let p = policy(&["grep(*.txt)"], &[], &["grep(*.pem)"]);
+        // A search of one file comes to no other.
+        assert_eq!(decide(&p, "grep", "notes.txt"), Allow);
+        assert_eq!(decide(&p, "grep", "real/key.pem"), Deny);
+        assert_eq!(decide(&p, "grep", "real"), Deny);
+        // One that is not there is taken for a directory.
+        assert_eq!(decide(&p, "grep", "missing.txt"), Deny);
+
+        // Symlinks are not followed: a rule sees the path as written.
+        #[cfg(unix)]
+        {
+            let p = policy(&[], &[], &["grep(real/**)", "read(real/**)"]);
+            assert_eq!(decide(&p, "grep", "real"), Deny);
+            assert_eq!(decide(&p, "read", "real/key.pem"), Deny);
+            assert_eq!(decide(&p, "grep", "link"), NoRule);
+            assert_eq!(decide(&p, "read", "link/key.pem"), NoRule);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pattern_written_for_the_json_arguments_still_matches_them() {
+        let p = policy(
+            &["glob(*\"pattern\":\"*.md\"*)"],
+            &[],
+            &["grep(*\"path\":\"vendor*)"],
+        );
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let root = Path::new(ROOT);
+        let d = |tool: &str, args: Value| p.decide(tool, &args, root).decision;
+        assert_eq!(d("grep", json!({"pattern": "x", "path": "vendor/a"})), Deny);
+        assert_eq!(d("grep", json!({"pattern": "x", "path": "src"})), NoRule);
+        assert_eq!(d("grep", json!({"pattern": "x"})), NoRule);
+        assert_eq!(d("glob", json!({"pattern": "*.md"})), Allow);
+        assert_eq!(d("glob", json!({"pattern": "*.rs"})), NoRule);
+        // One that is neither is reported, like a file tool's.
+        assert!(Rule::parse("grep([)").is_err());
+        assert!(Rule::parse("tree(src/{a,b)").is_err());
+    }
+
+    #[test]
+    fn always_for_a_directory_tool_names_where_it_started() {
+        let p = policy(&[], &[], &[]);
+        let root = Path::new(ROOT);
+        let args = json!({"pattern": "x", "path": "/srv/logs"});
+        let rules = p.propose("grep", &args, root);
+        assert_eq!(rules, ["grep(/srv/logs)"]);
+        let saved = p.with_allow(&rules).unwrap();
+        assert_eq!(saved.decide("grep", &args, root).decision, Allow);
+        let below = json!({"pattern": "x", "path": "/srv/logs/2024"});
+        assert_eq!(saved.decide("grep", &below, root).decision, Allow);
+        assert_eq!(saved.decide("grep", &json!({}), root).decision, NoRule);
+        assert_eq!(p.propose("ls", &json!({}), root), ["ls(/work/proj)"]);
     }
 
     // ── web_fetch and other tools ───────────────────────────────────────

@@ -180,11 +180,59 @@ A rule that does not parse is ignored and reported (once per session, in
 |------|---------|---------|
 | `bash` | the command line | see below |
 | `read`, `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit` | the path, absolute and lexically normalized (`a/../../x` is judged as where it lands; symlinks are not followed — the same reading as `tools::confine`) | a glob: `*` within a path component, `**` across them. `~/…` is your home, `/…` absolute, a pattern containing `/` is relative to the project root, one without (`.env*`, `*.pem`) names a file in any directory. A pattern naming a directory covers everything under it |
+| `grep`, `glob`, `ls`, `tree` | the path the call starts from — its `path`, or the project root when it has none — read as a file tool's path is | the same globs; see [directory tools](#directory-tools) |
 | `web_fetch` | the URL | `domain:example.com` (that host and its subdomains), or a `*` wildcard over the whole URL |
 | anything else (MCP tools, `node`, …) | the arguments as compact JSON, keys sorted | `*` matches any run of characters |
 
 `apply_patch` touches several paths: one matching is enough to deny or ask;
 all must match to allow.
+
+### Directory tools
+
+`grep`, `glob`, `ls` and `tree` are judged on the path they start from: the
+`path` argument, or the project root when there is none, made absolute and
+normalized exactly as a file tool's path is. `a/../../x` is judged as where
+it lands, a path outside the project is matched by `~/…` and `/…` patterns,
+and symlinks are not followed: a rule on `real/**` does not see a `link`
+that points there, for these tools as for `read`.
+
+`grep`, `glob` and `tree` also read what is below a directory, and `ls` its
+entries, so a call stands for all of those paths — as an `apply_patch` call
+stands for every file it touches:
+
+- **deny / ask** fire when the pattern matches the starting path *or could
+  match something the call would come to*. With
+  `deny = ["grep(secrets/**)"]`, `grep` is refused in `secrets/` and from
+  every directory above it — the project root included, since a search from
+  there reads `secrets/` — and runs from `src/`. The refusal says when it
+  was the second, so that the model starts from a directory the rule does
+  not reach:
+
+  ```text
+  error: refused by the permission rule `grep(secrets/**)` (project, /work/proj/atelier.toml): `grep` from `.` would reach paths the rule names. Start it from a directory the rule does not cover. The user has ruled those paths out: do not go after them another way.
+  ```
+
+  A pattern without `/` (`*.pem`) names a file in any directory, so every
+  search of a directory could come to one: under `deny = ["grep(*.pem)"]`
+  `grep` is left with single files that are not `.pem`.
+- **allow** needs the pattern to cover the starting path and everything
+  below it. `grep(src/**)` — or `grep(src)`, a pattern naming a directory —
+  allows a search of `src` and of `src/lib`, not one of the project root;
+  `grep(src/*.rs)` allows a search of the file `src/a.rs`, not one of `src`.
+  (atelier's own four run without asking anyway; an allow rule decides for
+  claude's `Grep`, `Glob` and `LS`, which
+  [ask](#the-claude-backend).)
+
+A call pointed at a file reads that file and nothing else. `ls` lists one
+directory: `ls(build/**)` catches listing `build` and anything under it, not
+the directory that holds `build`. A path that does not exist is taken for a
+directory. Only the starting path is judged — not `grep`'s `glob` filter
+nor `glob`'s `pattern`, which narrow what a call reads without a rule
+knowing it.
+
+These tools used to be matched on their JSON arguments. A pattern holding a
+`"` — as those did, and no path does — still is:
+`deny = ["grep(*\"path\":\"vendor*)"]` goes on refusing what it refused.
 
 ### `bash` patterns
 
@@ -271,7 +319,8 @@ What "always" saves:
   call with `allow_read`/`allow_write` (a rule for `node` would let every
   later script reach wherever it names).
 - **`web_fetch`** — `web_fetch(domain:<host>)`. **`read`** outside the
-  project — that exact path.
+  project — that exact path. **`grep`, `glob`, `ls`, `tree`** — the path the
+  call started from, which covers what is below it.
 
 ## Inspecting rules
 
@@ -539,7 +588,8 @@ claude's tool to the one the rules know:
 | `Edit`, `Write`, `MultiEdit`, `NotebookEdit` | `edit`, `write`, `multiedit`, `notebook_edit` (the `file_path` / `notebook_path`) | yes |
 | `Read`, `NotebookRead` | `read` (the path) | no |
 | `WebFetch`, `WebSearch` | `web_fetch` (the `url`), `web_search` | no |
-| `Glob`, `Grep`, `LS`, `TodoWrite`, `BashOutput`, `KillShell` | `glob`, `grep`, `ls`, `todo`, `bash_output`, `bash_kill` (arguments as JSON) | no |
+| `Glob`, `Grep`, `LS` | `glob`, `grep`, `ls` (the `path`, or the working directory — see [directory tools](#directory-tools)) | no |
+| `TodoWrite`, `BashOutput`, `KillShell` | `todo`, `bash_output`, `bash_kill` (arguments as JSON) | no |
 | an MCP tool | its own name, `mcp__<server>__<tool>` | yes |
 | anything else (`Agent`, `Skill`, …) | its name in lower case (`agent`), arguments as JSON | yes |
 
@@ -648,8 +698,6 @@ nor when the approval reviewer has already decided the call.
   unseen (see above).
 - `web_fetch` rules judge the URL asked for; redirects are followed without
   being re-checked.
-- `grep`, `glob`, `ls` and `tree` are matched on their JSON arguments, not as
-  paths.
 - MCP tools have no risk-signal analysis.
 - In `plan` mode, `bash` commands covered by a pattern allow rule run
   unexamined: atelier does not check that they only read.
