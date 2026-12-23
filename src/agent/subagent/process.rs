@@ -773,6 +773,8 @@ fn job(mut session: Session, told: &Value, link: Link) -> Result<Job> {
         link,
         worktree: None,
         process: None,
+        // The parent fires the subagent's events, here as anywhere.
+        watch: None,
     })
 }
 

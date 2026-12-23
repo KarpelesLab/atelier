@@ -2,7 +2,8 @@
 //!
 //! A hook is one `[[hooks]]` table in `atelier.toml` — the project's, or the
 //! user's own (`$XDG_CONFIG_HOME/atelier/atelier.toml`): an event name, an
-//! optional regex on the tool name, and a shell command. When the event
+//! optional regex on the tool name (for a subagent's events: on its agent's
+//! name), and a shell command. When the event
 //! happens the command runs (`sh -c`, in the project root) with a JSON
 //! description of the event on stdin, and answers through its exit status
 //! and stdout:
@@ -34,7 +35,9 @@
 //! The engine knows nothing of the agent loop: [`Hooks`] has one method per
 //! event, each taking the event's fields and returning what the hooks
 //! decided, with notices handed to a callback. The call sites are in
-//! `agent`. The one location the engine reads outside the project — the
+//! `agent`. One event is fired off the session's thread — `subagent_stop`,
+//! by the thread a subagent ran on, at the moment it ends — and for that
+//! the session hands out a copy of that event's hooks ([`Hooks::only`]). The one location the engine reads outside the project — the
 //! user's settings file — is a parameter, so tests never touch the real
 //! home.
 
@@ -84,9 +87,9 @@ pub enum Event {
     PreCompact,
     PostCompact,
     TurnEnd,
-    /// Reserved: accepted in the configuration, fired once subagents exist.
+    /// A `task` call is about to start its subagent.
     SubagentStart,
-    /// Reserved, like [`Event::SubagentStart`].
+    /// A subagent ended, however it did.
     SubagentStop,
 }
 
@@ -116,17 +119,29 @@ impl Event {
             .map_or("", |(_, n)| n)
     }
 
-    /// Nothing fires these yet.
-    fn reserved(self) -> bool {
-        matches!(self, Event::SubagentStart | Event::SubagentStop)
-    }
-
-    /// Whether the event is about a tool call, so `match` applies.
+    /// Whether the event is about a tool call, so `match` applies — to the
+    /// tool's name.
     fn has_tool(self) -> bool {
         matches!(
             self,
             Event::PreTool | Event::PostTool | Event::PermissionRequest
         )
+    }
+
+    /// Whether the event is about a subagent, so `match` applies — to its
+    /// agent's name.
+    fn has_agent(self) -> bool {
+        matches!(self, Event::SubagentStart | Event::SubagentStop)
+    }
+
+    /// The variable a hook finds the event's subject in — what `match` is
+    /// tried on — for the events that have one.
+    fn subject_variable(self) -> Option<&'static str> {
+        match () {
+            _ if self.has_tool() => Some("ATELIER_TOOL"),
+            _ if self.has_agent() => Some("ATELIER_AGENT"),
+            _ => None,
+        }
     }
 }
 
@@ -149,9 +164,11 @@ pub fn user_config() -> Option<PathBuf> {
 }
 
 /// One configured hook, checked and ready to run.
+#[derive(Clone)]
 struct Hook {
     event: Event,
-    /// The `match` regex, anchored to the whole tool name.
+    /// The `match` regex, anchored to the whole of the event's subject: the
+    /// tool's name, or the agent's.
     matcher: Option<Regex>,
     /// `match` as written, for display.
     pattern: Option<String>,
@@ -169,6 +186,55 @@ pub struct PreTool {
     /// The arguments to run with (the original ones unless a hook rewrote
     /// them), as a JSON string.
     pub arguments: String,
+}
+
+/// The subagent a `subagent_start` or `subagent_stop` event is about, as
+/// the `task` call that started it described it.
+pub struct Subagent<'a> {
+    /// The agent's name.
+    pub agent: &'a str,
+    /// The task's description: the few words the transcript shows.
+    pub description: &'a str,
+    /// The task itself, as the model wrote it.
+    pub prompt: &'a str,
+    /// Started in the background, not waited for.
+    pub background: bool,
+    /// Its id (`agent-1`), which only a background agent has.
+    pub id: Option<&'a str>,
+    /// It works in a git worktree of its own.
+    pub worktree: bool,
+    /// It runs as a process of its own.
+    pub process: bool,
+}
+
+impl Subagent<'_> {
+    fn fields(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("agent".into(), self.agent.into());
+        fields.insert("description".into(), self.description.into());
+        fields.insert("prompt".into(), cap(self.prompt).into());
+        fields.insert("background".into(), self.background.into());
+        if let Some(id) = self.id {
+            fields.insert("id".into(), id.into());
+        }
+        let isolation = if self.worktree { "worktree" } else { "none" };
+        fields.insert("isolation".into(), isolation.into());
+        fields.insert("process".into(), self.process.into());
+        fields
+    }
+}
+
+/// How a subagent ended, for `subagent_stop`.
+pub struct SubagentEnd<'a> {
+    /// `done`, `wrapped-up`, `failed` or `stopped`.
+    pub status: &'a str,
+    /// Model requests it made.
+    pub steps: u32,
+    /// What the session that started it is given: its report, or what went
+    /// wrong.
+    pub report: &'a str,
+    /// Its worktree, when it had one and left changes in it.
+    pub worktree: Option<&'a Path>,
 }
 
 /// The hooks of a session and whether the project's may run.
@@ -274,12 +340,7 @@ impl Hooks {
                 Source::Plugin(path) => path.to_str().unwrap_or("plugin"),
                 Source::Project => project,
             };
-            let reserved = if h.event.reserved() {
-                " (reserved event: not fired yet)"
-            } else {
-                ""
-            };
-            out.push(format!("[{source}] {}{reserved}", h.describe()));
+            out.push(format!("[{source}] {}", h.describe()));
         }
         out.extend(self.problems.iter().cloned());
         let waiting = |h: &Hook| h.source == Source::Project && !self.project_runs();
@@ -483,18 +544,92 @@ impl Hooks {
         again
     }
 
-    /// The hooks that run for `event` (on `tool`, for a tool event).
+    /// `subagent_start`: `Err(reason)` if a hook refuses to let the
+    /// subagent start, else the context hooks add to its task.
+    pub fn subagent_start(
+        &self,
+        subagent: &Subagent,
+        notify: &mut dyn FnMut(&str),
+    ) -> Result<Option<String>, String> {
+        let mut context = Vec::new();
+        let mut blocked = None;
+        let fields = Value::Object(subagent.fields());
+        let agent = Some(subagent.agent);
+        self.fire(Event::SubagentStart, agent, fields, notify, |_, reply| {
+            if reply.verdict == Some(Verdict::Deny) {
+                blocked = Some(reply.reason.unwrap_or_else(|| "no reason given".into()));
+                return ControlFlow::Break(());
+            }
+            context.extend(reply.context);
+            ControlFlow::Continue(())
+        });
+        match blocked {
+            Some(reason) => Err(reason),
+            None => Ok(join(context)),
+        }
+    }
+
+    /// `subagent_stop`: what hooks have to say about a subagent that ended,
+    /// to append to the report its parent gets. Like a finished tool call,
+    /// it cannot be undone — nor is the subagent there any more to be sent
+    /// back to work — so a "block" is just its reason, reported the same
+    /// way.
+    pub fn subagent_stop(
+        &self,
+        subagent: &Subagent,
+        end: &SubagentEnd,
+        notify: &mut dyn FnMut(&str),
+    ) -> Option<String> {
+        let mut fields = subagent.fields();
+        fields.insert("status".into(), end.status.into());
+        fields.insert("steps".into(), end.steps.into());
+        fields.insert("report".into(), cap(end.report).into());
+        if let Some(dir) = end.worktree {
+            fields.insert("worktree".into(), dir.display().to_string().into());
+        }
+        let mut context = Vec::new();
+        let (fields, agent) = (Value::Object(fields), Some(subagent.agent));
+        self.fire(Event::SubagentStop, agent, fields, notify, |_, reply| {
+            if matches!(reply.verdict, Some(Verdict::Deny | Verdict::Continue)) {
+                context.extend(reply.reason);
+            }
+            context.extend(reply.context);
+            ControlFlow::Continue(())
+        });
+        join(context)
+    }
+
+    /// The hooks of `event` alone, for whoever fires it from another thread
+    /// than the session's; `None` when none is configured — whether or not
+    /// the project's may run, which the copy is told like the original
+    /// ([`Hooks::set_trust`]).
+    pub fn only(&self, event: Event) -> Option<Hooks> {
+        let hooks: Vec<Hook> = (self.hooks.iter())
+            .filter(|h| h.event == event)
+            .cloned()
+            .collect();
+        (!hooks.is_empty()).then(|| Hooks {
+            root: self.root.clone(),
+            hooks,
+            problems: Vec::new(),
+            trust: self.trust,
+            session: self.session.clone(),
+        })
+    }
+
+    /// The hooks that run for `event` — on `subject`, for an event that is
+    /// about a tool or an agent.
     fn matching<'a>(
         &'a self,
         event: Event,
-        tool: Option<&'a str>,
+        subject: Option<&'a str>,
     ) -> impl Iterator<Item = &'a Hook> {
         let project_runs = self.project_runs();
         self.hooks.iter().filter(move |h| {
             h.event == event
                 && (h.source != Source::Project || project_runs)
-                && match (&h.matcher, tool) {
-                    (Some(re), Some(tool)) => re.is_match(tool),
+                && match (&h.matcher, subject) {
+                    (Some(re), Some(subject)) => re.is_match(subject),
                     _ => true,
                 }
         })
@@ -509,16 +644,17 @@ impl Hooks {
     /// Run the hooks of `event` in order, handing each one's reply to
     /// `each` together with the payload the next hook will get (so a reply
     /// can change it). `each` breaks to end the chain. Hooks that fail are
-    /// reported to `notify` and otherwise skipped.
+    /// reported to `notify` and otherwise skipped. `subject` is the tool or
+    /// the agent the event is about, for the events about one.
     fn fire(
         &self,
         event: Event,
-        tool: Option<&str>,
+        subject: Option<&str>,
         fields: Value,
         notify: &mut dyn FnMut(&str),
         mut each: impl FnMut(&mut Map<String, Value>, Reply) -> ControlFlow<()>,
     ) {
-        let mut hooks = self.matching(event, tool).peekable();
+        let mut hooks = self.matching(event, subject).peekable();
         if hooks.peek().is_none() {
             return;
         }
@@ -536,8 +672,8 @@ impl Hooks {
                 ("ATELIER_EVENT", event.as_str().to_string()),
                 ("ATELIER_PROJECT", self.root.display().to_string()),
             ];
-            if let Some(tool) = tool {
-                env.push(("ATELIER_TOOL", tool.to_string()));
+            if let (Some(variable), Some(subject)) = (event.subject_variable(), subject) {
+                env.push((variable, subject.to_string()));
             }
             if let Some(file) = named_file(&self.root, payload.get("arguments")) {
                 env.push(("ATELIER_FILE", file));
@@ -618,9 +754,10 @@ fn compile(list: &[HookConfig], source: Source, hooks: &mut Vec<Hook>, problems:
             ));
             continue;
         }
-        // `match` only means something where there is a tool; elsewhere it
-        // is ignored rather than refused.
-        let pattern = cfg.matcher.clone().filter(|_| event.has_tool());
+        // `match` only means something where there is a tool or an agent
+        // to name; elsewhere it is ignored rather than refused.
+        let named = event.has_tool() || event.has_agent();
+        let pattern = cfg.matcher.clone().filter(|_| named);
         // Anchored: `edit` must not also catch `multiedit`.
         let matcher = match pattern
             .as_deref()
@@ -1287,16 +1424,229 @@ mod tests {
                 hook("on_save", None, "true"),
                 hook("pre_tool", Some("("), "true"),
                 hook("pre_tool", None, "  "),
-                hook("subagent_start", None, "true"),
+                hook("subagent_start", Some("("), "true"),
+                hook("subagent_start", Some("explore"), "true"),
             ],
         );
-        assert_eq!(hooks.problems.len(), 3, "{:?}", hooks.problems);
+        assert_eq!(hooks.problems.len(), 4, "{:?}", hooks.problems);
         assert!(hooks.problems[0].contains("unknown event \"on_save\""));
         assert!(hooks.problems[1].contains("bad `match` regex"));
-        // The reserved event is kept and listed as such.
+        // A subagent's events take a `match` too, checked the same way.
+        assert!(hooks.problems[3].contains("bad `match` regex"));
+        // The one that is left is listed like any other.
         let list = hooks.list();
-        assert!(list[0].contains("subagent_start") && list[0].contains("reserved"));
-        assert_eq!(hooks.problems().len(), 3);
+        assert_eq!(
+            list[0],
+            "[project, trusted] subagent_start [explore]: true (timeout 60s)"
+        );
+        assert_eq!(hooks.problems().len(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A subagent for the tests: `explore`, asked to "map the parser".
+    fn subagent<'a>(agent: &'a str, id: Option<&'a str>) -> Subagent<'a> {
+        Subagent {
+            agent,
+            description: "map the parser",
+            prompt: "Find where the parser is and how it is called.",
+            background: id.is_some(),
+            id,
+            worktree: false,
+            process: false,
+        }
+    }
+
+    fn read_json(file: PathBuf) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn subagent_start_describes_the_task_and_may_refuse_it_or_add_to_it() {
+        let root = project("subagent-start");
+        let mut notes = Notes::default();
+        let hooks = trusted(
+            &root,
+            &[
+                hook(
+                    "subagent_start",
+                    None,
+                    "cat > start.json; echo \"$ATELIER_EVENT $ATELIER_AGENT [$ATELIER_TOOL]\" > env.txt",
+                ),
+                // `match` is tried on the agent's name, whole.
+                hook(
+                    "subagent_start",
+                    Some("general"),
+                    "echo no general >&2; exit 2",
+                ),
+                hook(
+                    "subagent_start",
+                    Some("expl.*"),
+                    "echo 'The parser moved to src/syntax.'",
+                ),
+                hook(
+                    "subagent_start",
+                    Some("explore"),
+                    r#"echo '{"context":"Cite file:line."}'"#,
+                ),
+                // An approval means nothing here: the call was approved.
+                hook(
+                    "subagent_start",
+                    Some("explore"),
+                    r#"echo '{"decision":"allow"}'"#,
+                ),
+            ],
+        );
+        let added = hooks.subagent_start(&subagent("explore", None), &mut notes.sink());
+        assert_eq!(
+            added,
+            Ok(Some(
+                "The parser moved to src/syntax.\n\nCite file:line.".to_string()
+            ))
+        );
+        let input = read_json(root.join("start.json"));
+        assert_eq!(input["event"], "subagent_start");
+        assert_eq!(input["cwd"], root.display().to_string());
+        assert_eq!(input["agent"], "explore");
+        assert_eq!(input["description"], "map the parser");
+        assert_eq!(
+            input["prompt"],
+            "Find where the parser is and how it is called."
+        );
+        assert_eq!(input["background"], false);
+        assert_eq!(input["isolation"], "none");
+        assert_eq!(input["process"], false);
+        // Only a background agent has an id.
+        assert!(input.get("id").is_none(), "{input}");
+        let env = std::fs::read_to_string(root.join("env.txt")).unwrap();
+        assert_eq!(env.trim(), "subagent_start explore []");
+
+        // Exit 2 (or `deny`) keeps the subagent from starting.
+        let refused = hooks.subagent_start(&subagent("general", None), &mut notes.sink());
+        assert_eq!(refused, Err("no general".to_string()));
+        // In the background, isolated, as a process: all said.
+        let task = Subagent {
+            worktree: true,
+            process: true,
+            ..subagent("explore", Some("agent-3"))
+        };
+        hooks.subagent_start(&task, &mut notes.sink()).unwrap();
+        let input = read_json(root.join("start.json"));
+        assert_eq!(input["background"], true);
+        assert_eq!(input["id"], "agent-3");
+        assert_eq!(input["isolation"], "worktree");
+        assert_eq!(input["process"], true);
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_stop_describes_the_outcome_and_adds_to_the_report() {
+        let root = project("subagent-stop");
+        let mut notes = Notes::default();
+        let hooks = trusted(
+            &root,
+            &[
+                hook(
+                    "subagent_stop",
+                    None,
+                    "cat > stop.json; echo \"$ATELIER_AGENT\" > env.txt",
+                ),
+                hook(
+                    "subagent_stop",
+                    Some("explore"),
+                    "echo 'Checked: the cited lines exist.'",
+                ),
+                // It ended: a block cannot undo that, nor send it back to
+                // work. Its reason is reported like context.
+                hook(
+                    "subagent_stop",
+                    None,
+                    "echo 'the report cites no file' >&2; exit 2",
+                ),
+                hook(
+                    "subagent_stop",
+                    None,
+                    r#"echo '{"decision":"continue","reason":"go on"}'"#,
+                ),
+                hook("subagent_stop", Some("general"), "echo never"),
+                hook("subagent_start", None, "echo not-this-event"),
+            ],
+        );
+        let end = SubagentEnd {
+            status: "wrapped-up",
+            steps: 7,
+            report: "The parser is in src/syntax.rs.",
+            worktree: Some(Path::new("/state/worktrees/agent-2")),
+        };
+        let task = subagent("explore", Some("agent-2"));
+        let said = hooks.subagent_stop(&task, &end, &mut notes.sink());
+        assert_eq!(
+            said.as_deref(),
+            Some("Checked: the cited lines exist.\n\nthe report cites no file\n\ngo on")
+        );
+        let input = read_json(root.join("stop.json"));
+        assert_eq!(input["event"], "subagent_stop");
+        assert_eq!(input["agent"], "explore");
+        assert_eq!(input["description"], "map the parser");
+        assert_eq!(input["background"], true);
+        assert_eq!(input["id"], "agent-2");
+        assert_eq!(input["status"], "wrapped-up");
+        assert_eq!(input["steps"], 7);
+        assert_eq!(input["report"], "The parser is in src/syntax.rs.");
+        assert_eq!(input["worktree"], "/state/worktrees/agent-2");
+        let env = std::fs::read_to_string(root.join("env.txt")).unwrap();
+        assert_eq!(env.trim(), "explore");
+
+        // A long report is cut like a tool's output; no worktree, no field.
+        let long = "r".repeat(MAX_TEXT_BYTES + 100);
+        let end = SubagentEnd {
+            status: "done",
+            steps: 1,
+            report: &long,
+            worktree: None,
+        };
+        hooks.subagent_stop(&task, &end, &mut notes.sink());
+        let input = read_json(root.join("stop.json"));
+        assert!(input["report"].as_str().unwrap().ends_with("\n[truncated]"));
+        assert!(input.get("worktree").is_none());
+        assert!(notes.0.is_empty(), "{:?}", notes.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The copy a subagent's thread fires `subagent_stop` from holds that
+    /// event's hooks and nothing else, and runs the project's only while
+    /// it is told the project is trusted.
+    #[test]
+    fn the_hooks_of_one_event_can_be_handed_to_another_thread() {
+        let root = project("only");
+        let mut hooks = trusted(
+            &root,
+            &[
+                hook("subagent_stop", None, "echo stopped"),
+                hook("pre_tool", None, "exit 2"),
+            ],
+        );
+        hooks.set_session("openai", "mock");
+        assert!(hooks.only(Event::SubagentStart).is_none());
+        let mut copy = hooks.only(Event::SubagentStop).expect("one hook");
+        assert_eq!(copy.counts(), (0, 1));
+        assert_eq!(copy.session, hooks.session);
+        let end = SubagentEnd {
+            status: "done",
+            steps: 1,
+            report: "r",
+            worktree: None,
+        };
+        let task = subagent("explore", None);
+        let fired = std::thread::scope(|scope| {
+            let on_its_own = scope.spawn(|| copy.subagent_stop(&task, &end, &mut |_| {}));
+            on_its_own.join().unwrap()
+        });
+        assert_eq!(fired.as_deref(), Some("stopped"));
+        // Not `pre_tool`'s: it was left behind.
+        assert!(copy.pre_tool("bash", "{}", &mut |_| {}).deny.is_none());
+        copy.set_trust(State::Untrusted);
+        assert_eq!(copy.subagent_stop(&task, &end, &mut |_| {}), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

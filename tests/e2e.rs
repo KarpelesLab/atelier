@@ -6061,6 +6061,317 @@ fn a_process_subagent_is_narrowed_by_its_agents_own_rules() {
     );
 }
 
+/// `[[hooks]]` on a subagent's two events that keep what each is told —
+/// one JSON object per line of `events.jsonl` in the project, where hooks
+/// run — and answer with a note naming the agent.
+const SUBAGENT_HOOKS: &str = r#"
+[[hooks]]
+event = "subagent_start"
+command = 'cat >> events.jsonl; echo >> events.jsonl; echo "START-NOTE for $ATELIER_AGENT"'
+
+[[hooks]]
+event = "subagent_stop"
+command = 'cat >> events.jsonl; echo >> events.jsonl; echo "STOP-NOTE for $ATELIER_AGENT"'
+"#;
+
+/// The note a [`SUBAGENT_HOOKS`] hook answers with, as the model is shown
+/// it.
+fn hook_note(which: &str) -> String {
+    format!("<hook-context>\n{which}-NOTE for general\n</hook-context>")
+}
+
+/// A model whose parent starts the `general` agent once — the task
+/// "CHILD-TASK", described as "look around", with `call`'s extra arguments
+/// — and whose agent reports "CHILD-REPORT", after writing `made.txt` when
+/// `writes`.
+fn hooked_task_mock(call: serde_json::Value, writes: bool) -> Mock {
+    let started = Instant::now();
+    Mock::by_body(Arc::new(move |body| {
+        let results = messages_of(&request(body), "tool").len();
+        if system_message(body).contains(GENERAL_MARKER) {
+            return match results {
+                0 if writes => json_tool_call(
+                    "call_write",
+                    "write",
+                    serde_json::json!({"path": "made.txt", "content": "made\n"}),
+                ),
+                _ => text_response("CHILD-REPORT"),
+            };
+        }
+        let background = call["background"] == true;
+        match results {
+            0 => {
+                let mut arguments = serde_json::json!({
+                    "agent": "general",
+                    "prompt": "CHILD-TASK",
+                    "description": "look around",
+                });
+                for (key, value) in call.as_object().into_iter().flatten() {
+                    arguments[key] = value.clone();
+                }
+                json_tool_call("call_task", "task", arguments)
+            }
+            n if background && !body.contains(AGENT_NOTICE) => busy_step(started, n),
+            _ => text_response("parent done"),
+        }
+    }))
+}
+
+/// What the [`SUBAGENT_HOOKS`] were told in the project at `dir`, in order.
+fn subagent_events(dir: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("one JSON object a line"))
+        .collect()
+}
+
+/// The start and the stop of the one subagent a run had, as its hooks were
+/// told them; what both say of the task is checked here.
+fn one_subagents_events(dir: &Path) -> (serde_json::Value, serde_json::Value) {
+    let events = subagent_events(dir);
+    assert_eq!(events.len(), 2, "{events:?}");
+    let (start, stop) = (events[0].clone(), events[1].clone());
+    assert_eq!(start["event"], "subagent_start");
+    assert_eq!(stop["event"], "subagent_stop");
+    for event in [&start, &stop] {
+        assert_eq!(event["agent"], "general", "{event}");
+        assert_eq!(event["description"], "look around", "{event}");
+        // The task as the model wrote it, without the hook's own note.
+        assert_eq!(event["prompt"], "CHILD-TASK", "{event}");
+        assert_eq!(event["session"]["model"], "mock", "{event}");
+    }
+    // How it ended is the stop's to say.
+    for key in ["status", "steps", "report", "worktree"] {
+        assert!(start.get(key).is_none(), "{start}");
+    }
+    (start, stop)
+}
+
+/// Subagent hooks 1 — in the foreground. `subagent_start` fires before the
+/// child's first request and `subagent_stop` when it has answered, each
+/// told which agent, for what, and that the parent waits for it; the stop
+/// is told how it ended. The start hook's context reaches the child at the
+/// end of its task, the stop hook's is appended to the report the parent
+/// gets. In a project that is not trusted neither fires.
+#[test]
+fn subagent_hooks_are_told_of_a_start_and_a_stop_and_add_to_both() {
+    let mock = hooked_task_mock(serde_json::json!({}), false);
+    let dir = unique_dir("hook-subagent");
+    let out = run_with_hooks(&mock, &dir, SUBAGENT_HOOKS, true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let (start, stop) = one_subagents_events(&dir);
+    for event in [&start, &stop] {
+        assert_eq!(event["background"], false, "{event}");
+        assert_eq!(event["isolation"], "none", "{event}");
+        assert_eq!(event["process"], false, "{event}");
+        assert!(event.get("id").is_none(), "{event}");
+        assert_eq!(
+            event["cwd"],
+            dir.canonicalize().unwrap().display().to_string()
+        );
+    }
+    assert_eq!(stop["status"], "done");
+    assert_eq!(stop["steps"], 1);
+    let report = stop["report"].as_str().unwrap();
+    assert!(
+        report.starts_with("CHILD-REPORT\n\n[general: 1 step"),
+        "{report}"
+    );
+
+    let child = requests_with_system(&mock, GENERAL_MARKER);
+    assert_eq!(
+        messages_of(&child[0], "user"),
+        [format!("CHILD-TASK\n\n{}", hook_note("START"))]
+    );
+    let parent = requests_with_system(&mock, PARENT_MARKER);
+    let results = messages_of(&parent[1], "tool");
+    assert!(
+        results[0].starts_with(report) && results[0].ends_with(&hook_note("STOP")),
+        "{results:?}"
+    );
+
+    // Untrusted: the project's hooks do not run, on these events either.
+    let mock = hooked_task_mock(serde_json::json!({}), false);
+    let dir = unique_dir("hook-subagent-untrusted");
+    let out = run_with_hooks(&mock, &dir, SUBAGENT_HOOKS, false);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(subagent_events(&dir).is_empty());
+    let child = requests_with_system(&mock, GENERAL_MARKER);
+    assert_eq!(messages_of(&child[0], "user"), ["CHILD-TASK"]);
+}
+
+/// Subagent hooks 2 — refusing. A `subagent_start` hook that exits 2 keeps
+/// the subagent from starting: no request is made for it, the `task` call's
+/// result is an error with the hook's reason, and no `subagent_stop` fires
+/// for what never started. `match` is tried on the agent's name, so the
+/// next call, for another agent, goes through.
+#[test]
+fn a_subagent_start_hook_can_refuse_a_subagent_by_its_agents_name() {
+    let mock = Mock::by_body(Arc::new(|body| {
+        if system_message(body).contains(EXPLORE_MARKER) {
+            return text_response("EXPLORE-REPORT");
+        }
+        let task = |agent: &str| {
+            let arguments = serde_json::json!({"agent": agent, "prompt": "CHILD-TASK"});
+            json_tool_call(&format!("call_{agent}"), "task", arguments)
+        };
+        match messages_of(&request(body), "tool").len() {
+            0 => task("general"),
+            1 => task("explore"),
+            _ => text_response("parent done"),
+        }
+    }));
+    let dir = unique_dir("hook-subagent-refuse");
+    let hooks = r#"
+[[hooks]]
+event = "subagent_start"
+match = "general"
+command = "echo 'no general agents in this project' >&2; exit 2"
+
+[[hooks]]
+event = "subagent_stop"
+command = 'echo "$ATELIER_AGENT stopped" >> stops.txt'
+"#;
+    let out = run_with_hooks(&mock, &dir, hooks, true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    assert!(requests_with_system(&mock, GENERAL_MARKER).is_empty());
+    assert_eq!(requests_with_system(&mock, EXPLORE_MARKER).len(), 1);
+    let parent = requests_with_system(&mock, PARENT_MARKER);
+    let results = messages_of(parent.last().unwrap(), "tool");
+    assert_eq!(
+        results[0],
+        "error: blocked by a subagent_start hook: no general agents in this project"
+    );
+    assert!(results[1].starts_with("EXPLORE-REPORT"), "{results:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("stops.txt")).unwrap(),
+        "explore stopped\n"
+    );
+    // The refused call is shown as a failed one, and no agent line for it.
+    assert!(!stderr.contains("⤷ general"), "{stderr}");
+}
+
+/// Subagent hooks 3 — in the background. Both events fire, told that
+/// nobody waits for the agent and what its id is; the stop fires when the
+/// agent ends, and what its hook says is part of the report that reaches
+/// the parent in the agent's notice.
+#[test]
+fn a_background_subagents_hooks_are_told_its_id() {
+    let mock = hooked_task_mock(serde_json::json!({"background": true}), false);
+    let dir = unique_dir("hook-subagent-bg");
+    std::fs::write(dir.join("busy.txt"), "busy\n").unwrap();
+    std::fs::write(dir.join("atelier.toml"), SUBAGENT_HOOKS).unwrap();
+    let out = run_atelier_env(
+        &mock.base_url(),
+        &dir,
+        &["-p", "--output-format", "stream-json", "go"],
+        None,
+        &[("ATELIER_TRUST_HOOKS", "1")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let (start, stop) = one_subagents_events(&dir);
+    for event in [&start, &stop] {
+        assert_eq!(event["background"], true, "{event}");
+        assert_eq!(event["id"], "agent-1", "{event}");
+    }
+    assert_eq!(stop["status"], "done");
+    let child = requests_with_system(&mock, GENERAL_MARKER);
+    assert_eq!(
+        messages_of(&child[0], "user"),
+        [format!("CHILD-TASK\n\n{}", hook_note("START"))]
+    );
+    // The notice: the report, with the stop hook's note at its end.
+    let last = request(&mock.body(mock.requests() - 1));
+    let notice = messages_of(&last, "user")
+        .into_iter()
+        .find(|m| m.contains(AGENT_NOTICE))
+        .expect("the agent's notice");
+    assert!(
+        notice.contains("CHILD-REPORT") && notice.contains(&hook_note("STOP")),
+        "{notice}"
+    );
+}
+
+/// Subagent hooks 4 — isolated in a worktree. Both events say so; the stop
+/// names the worktree the agent left its changes in — the parent's hooks
+/// run in the project, not there — and names none when the agent changed
+/// nothing and the worktree is gone.
+#[cfg(unix)]
+#[test]
+fn an_isolated_subagents_hooks_are_told_of_its_worktree() {
+    for writes in [true, false] {
+        let mock = hooked_task_mock(serde_json::json!({"isolation": "worktree"}), writes);
+        let dir = committed_project(&format!("hook-subagent-worktree-{writes}"));
+        let out = run_with_hooks(&mock, &dir, SUBAGENT_HOOKS, true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+        let (start, stop) = one_subagents_events(&dir);
+        assert_eq!(start["isolation"], "worktree");
+        assert_eq!(stop["isolation"], "worktree");
+        assert_eq!(stop["background"], false);
+        assert_eq!(stop["status"], "done");
+        let worktree = state_dir(&dir).join("worktrees/agent-1");
+        let report = stop["report"].as_str().unwrap();
+        match writes {
+            true => {
+                assert_eq!(stop["worktree"], worktree.display().to_string());
+                assert!(worktree.join("made.txt").exists(), "{stderr}");
+                assert!(report.contains("\n\n[worktree: "), "{report}");
+            }
+            false => {
+                assert!(stop.get("worktree").is_none(), "{stop}");
+                assert!(!worktree.exists());
+            }
+        }
+        // The stop hook's note comes after everything else in the report.
+        let parent = requests_with_system(&mock, PARENT_MARKER);
+        let results = messages_of(&parent[1], "tool");
+        assert!(results[0].ends_with(&hook_note("STOP")), "{results:?}");
+    }
+}
+
+/// Subagent hooks 5 — as a process. The parent fires both events, once
+/// each, for an agent that runs in a process of its own exactly as for one
+/// on a thread: the process is handed the task with the start hook's
+/// context, and its report gets the stop hook's.
+#[cfg(unix)]
+#[test]
+fn a_process_subagents_hooks_fire_once_in_its_parent() {
+    let mock = hooked_task_mock(serde_json::json!({"process": true}), false);
+    let joined = Joined::new("hook-subagent-process");
+    std::fs::write(joined.dir.join("atelier.toml"), SUBAGENT_HOOKS).unwrap();
+    let mut cmd = joined.atelier(&mock.base_url());
+    cmd.args(["--print", "go"]).env("ATELIER_TRUST_HOOKS", "1");
+    let out = finish(cmd, None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    let (start, stop) = one_subagents_events(&joined.dir);
+    assert_eq!(start["process"], true);
+    assert_eq!(stop["process"], true);
+    assert_eq!(stop["status"], "done");
+    assert_eq!(stop["steps"], 1);
+    let child = requests_with_system(&mock, GENERAL_MARKER);
+    assert_eq!(
+        messages_of(&child[0], "user"),
+        [format!("CHILD-TASK\n\n{}", hook_note("START"))]
+    );
+    let parent = requests_with_system(&mock, PARENT_MARKER);
+    let results = messages_of(&parent[1], "tool");
+    assert!(
+        results[0].starts_with("CHILD-REPORT") && results[0].ends_with(&hook_note("STOP")),
+        "{results:?}"
+    );
+}
+
 /// Run `git` in `dir` for a test — with an identity for commits, whatever
 /// the machine's own configuration says — and return what it printed.
 fn git_out(dir: &Path, args: &[&str]) -> String {

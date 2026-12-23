@@ -606,13 +606,24 @@ instance takes it up without you is that instance's own setting
 on the asking side can make another instance act. It works under its own
 mode and rules, and its prompts are answered in its own terminal.
 
+## Hooks
+
+Two [hook events](hooks.md#subagent-events) are about subagents.
+`subagent_start` fires when a `task` call is about to start one: a hook can
+refuse it — the call fails with the hook's reason — or add context to its
+task. `subagent_stop` fires when it has ended, with how it ended, and what
+the hook says is appended to the report. Both are told the agent's name,
+the task's description, whether it runs in the background (and its id), in
+a worktree, or as a process; `match` selects by the agent's name. They are
+the hooks of the session that started the subagent, for every kind of
+subagent.
+
+The `task` call itself fires no `pre_tool` or `post_tool`. A subagent's own
+tool calls fire the tool events like the main agent's.
+
 ## With the Claude backend
 
 `task` and these agents belong to Atelier's own loop. Claude Code uses its
 own `Agent` tool and `.claude/agents` outside delegate mode. In delegate
 mode the host uses Atelier's `vm_task` to launch Azusa workers. `/agents`
 still lists what Atelier would run.
-
-## Not yet
-
-- Hook events around a subagent's start and stop.

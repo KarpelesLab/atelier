@@ -2,9 +2,10 @@
 
 A hook is a shell command atelier runs when something happens in a session:
 before a tool call, after one, when you submit a prompt, when the agent
-stops. A hook can just watch (log, notify), and for some events it can
-decide: refuse a tool call, rewrite its arguments, answer an approval
-prompt, add context for the model, or send the agent back to work.
+stops, when a subagent starts or ends. A hook can just watch (log, notify),
+and for some events it can decide: refuse a tool call, rewrite its
+arguments, answer an approval prompt, add context for the model, send the
+agent back to work, or keep a subagent from starting.
 
 Formatting after an edit, protecting a path, and a notification when a turn
 ends are not features of atelier — they are hooks, [shown below](#examples).
@@ -24,7 +25,7 @@ timeout_secs = 30              # optional, default 60
 | Field | Type | Meaning |
 |-------|------|---------|
 | `event` | string | One of the [events](#events) |
-| `match` | string | A regex the **whole** tool name must match (`edit` does not match `multiedit`; write `edit\|multiedit` or `.*edit`). Only for the tool events (`pre_tool`, `post_tool`, `permission_request`); without it the hook runs for every tool |
+| `match` | string | A regex the **whole** tool name must match (`edit` does not match `multiedit`; write `edit\|multiedit` or `.*edit`). For the tool events (`pre_tool`, `post_tool`, `permission_request`); without it the hook runs for every tool. On `subagent_start` and `subagent_stop` it is tried on the agent's name instead (`explore`, `general\|test-fixer`). Ignored on the other events |
 | `command` | string | Run with `sh -c`, in the project root — on your machine, except a project's hook while the [sandbox](sandbox.md#project-hooks) is on, which runs in its guest |
 | `timeout_secs` | integer | The command — and everything it started — is killed after this long (default 60) |
 
@@ -114,6 +115,7 @@ Hooks in your user-global file are yours and need no approval.
 | `ATELIER_EVENT` | the event name |
 | `ATELIER_PROJECT` | the project root |
 | `ATELIER_TOOL` | the tool's name (tool events) |
+| `ATELIER_AGENT` | the agent's name (`subagent_start`, `subagent_stop`) |
 | `ATELIER_FILE` | the file the tool call names — its `path` argument — as an absolute path with `.`/`..` resolved. Unset for tools that take no path (`bash`, `apply_patch`, …) |
 
 ## How a hook answers
@@ -163,7 +165,8 @@ earlier `allow`; a rewrite of the arguments is what the next hook sees.
 | `pre_compact` | older history is about to be summarized | `messages` (how many) | watch |
 | `post_compact` | the summary replaced them | `messages` | watch |
 | `turn_end` | the model gave its final answer for a prompt | `answer` (cut at 16 KiB), `continues` | **`continue`** (or exit 2): the agent is sent back to work, with the reason as a new user message marked `[turn_end hook]` |
-| `subagent_start`, `subagent_stop` | reserved | — | accepted in the file, never fired yet. A [subagent's](agents.md) own tool calls do fire `pre_tool`, `permission_request` and `post_tool`, like the agent's; the `task` call that starts it fires none of them, and its conversation gets no `user_prompt` or `turn_end` |
+| `subagent_start` | a `task` call is about to start a [subagent](agents.md): the call is well-formed and approved, and nothing has been made for it yet | `agent`, `description`, `prompt` (cut at 16 KiB), `background`, `id`, `isolation`, `process` — see [below](#subagent-events) | **block** it (`deny` or exit 2: the subagent does not start, and the `task` call's result is an error with the reason); add **context**, appended to the subagent's task |
+| `subagent_stop` | a subagent has ended: it answered, wrapped up at its step cap, failed, or was stopped | the same, and `status`, `steps`, `report` (cut at 16 KiB), `worktree` | add **context**, appended to the report its parent gets. It has ended, so exit 2 or `deny` can't undo that, and `continue` does not send it back to work: the reason is appended the same way |
 
 Notes on the details:
 
@@ -192,6 +195,70 @@ Notes on the details:
   start slow work in the background (`… &`) — atelier doesn't wait for
   background processes that outlive the hook.
 
+### Subagent events
+
+`subagent_start` and `subagent_stop` are about one run of a
+[subagent](agents.md), and are told what the `task` call said of it:
+
+| Field | Events | Value |
+|-------|--------|-------|
+| `agent` | both | The agent's name (`explore`, `general`, one of yours). Also in `$ATELIER_AGENT`, and what `match` is tried on |
+| `description` | both | The task's description: the few words the transcript shows |
+| `prompt` | both | The task as the model wrote it, cut at 16 KiB — without what a `subagent_start` hook added |
+| `background` | both | `true` for an agent started [in the background](agents.md#in-the-background), `false` for one the turn waits for |
+| `id` | both | A background agent's id (`agent-1`), as `/agents` shows it. Absent in the foreground |
+| `isolation` | both | `"worktree"` when it works in a [git worktree of its own](agents.md#worktree-isolation), else `"none"` |
+| `process` | both | `true` when it runs [as a process of its own](agents.md#as-a-process) |
+| `status` | stop | `done` — it answered; `wrapped-up` — it used up its steps and its answer is the wrap-up report; `failed` — its conversation failed, or its process died; `stopped` — a background agent that was stopped before it answered |
+| `steps` | stop | Model requests it made |
+| `report` | stop | What the session that started it is given, cut at 16 KiB: its final message with the footer and, after a worktree, what is in it — or the error |
+| `worktree` | stop | The path of its worktree, when it left changes in one. Absent when it had none, or changed nothing and the worktree was removed |
+
+```json
+{
+  "event": "subagent_stop",
+  "cwd": "/home/you/project",
+  "session": { "backend": "openai", "model": "qwen3-coder:30b" },
+  "agent": "explore",
+  "description": "map the parser",
+  "prompt": "Find where the parser is and how it is called.",
+  "background": true,
+  "id": "agent-1",
+  "isolation": "none",
+  "process": false,
+  "status": "done",
+  "steps": 6,
+  "report": "The parser is in src/syntax.rs …\n\n[explore agent-1: 6 steps · 412 output tokens]"
+}
+```
+
+- **They are the session's hooks**, fired by the session whose model
+  called `task`, in the project root — whatever the subagent is: on a
+  thread or in a process of its own (which fires neither itself), in the
+  project directory or in a worktree. A subagent's conversation gets no
+  `user_prompt` or `turn_end`; its own tool calls do fire `pre_tool`,
+  `permission_request` and `post_tool`, like the agent's.
+- **The `task` call fires no `pre_tool` or `post_tool`.** These two events
+  stand in their place: `subagent_start` after the [permission
+  rules](permissions.md) have let `task` through (so `allow` has nothing
+  left to decide, and is ignored), `subagent_stop` when there is a report.
+  A call that never starts a subagent — refused by a rule, by you or by a
+  `subagent_start` hook, malformed, past a limit — fires no `subagent_stop`.
+- **Several `task` calls in one step** fire `subagent_start` one after the
+  other, in call order. Their `subagent_stop` hooks run as each subagent
+  ends, possibly at the same time.
+- **Context from `subagent_start`** is added to the end of the subagent's
+  task, in a `<hook-context>` block; the transcript and the approval
+  reviewer still see the task as the model wrote it.
+- **`subagent_stop` fires when the subagent ends**, not when its report is
+  read: for a background agent that can be while you are typing, or
+  several turns later. Its context is part of the report, wherever that
+  goes — the `task` call's result, or the background agent's notice. The
+  project's hooks run if the project is trusted at that moment.
+- A notice about a `subagent_stop` hook (it failed, it timed out) is a line
+  of the subagent's activity; one about a `subagent_start` hook is shown
+  like any other hook's.
+
 ### With the Claude backend
 
 With [`--claude`](claude.md) the Claude Code CLI runs the loop, and atelier
@@ -202,6 +269,7 @@ sees only part of it:
 | `session_start`, `session_end`, `user_prompt`, `turn_end` | fire as above (`turn_end` gets the text of claude's final result; a `continue` is sent to claude as the next user message) |
 | `pre_tool`, `post_tool`, `permission_request` | fire for **atelier's tools** called by claude (the default setup, where they replace claude's own). Not for claude's built-in tools (`ATELIER_CLAUDE_BUILTINS=keep`), subagents' internals, or the MCP servers claude connects itself — use Claude Code's own hooks for those |
 | `pre_compact`, `post_compact` | never: claude compacts its own context |
+| `subagent_start`, `subagent_stop` | never: `task` belongs to atelier's own loop, and claude starts its subagents itself — use Claude Code's own hooks for those |
 
 ## Examples
 
@@ -264,6 +332,36 @@ command = "notify-send atelier \"finished in $(basename \"$ATELIER_PROJECT\")\" 
 
 (On macOS: `osascript -e 'display notification "finished" with title "atelier"'`.)
 It prints nothing and exits 0, so it only watches.
+
+### Keep an agent out of the background
+
+```toml
+[[hooks]]
+event = "subagent_start"
+match = "test-fixer"
+command = '''
+[ "$(jq -r .background)" = true ] || exit 0
+echo "test-fixer asks before it edits: start it in the foreground" >&2
+exit 2
+'''
+```
+
+The `task` call fails with
+`error: blocked by a subagent_start hook: test-fixer asks before …`, and the
+model can start the agent again without `background`.
+
+### Log what subagents did
+
+In your own file, so it covers every project:
+
+```toml
+[[hooks]]
+event = "subagent_stop"
+command = "jq -c '{agent, description, status, steps, worktree}' >> ~/.local/state/atelier-subagents.jsonl"
+```
+
+`jq` writes to the file, not to stdout, so the hook adds nothing to the
+report.
 
 ### Don't stop while the tests fail
 

@@ -78,6 +78,21 @@
 //! [`Link`]; it waits on the process where it would have run the
 //! conversation, and passes on what the process says. See the `process`
 //! module.
+//!
+//! # Hooks
+//!
+//! The `task` call fires no `pre_tool` or `post_tool`: what a hook has to
+//! say about a subagent it says on the two events of its own, which are the
+//! parent's to fire — its hooks, whatever the child's kind.
+//! `subagent_start` is fired on the parent's thread once the call is
+//! approved and well-formed and before anything is made for the child: a
+//! hook can refuse the start, or add context to the task. `subagent_stop`
+//! is fired when the child has ended and its worktree is settled, by the
+//! thread that ran it (so a background agent's end is told when it
+//! happens, not when the session next looks), with a copy of that event's
+//! hooks the job took along ([`Watch`]); what the hooks say is appended to
+//! the report. A child in a process of its own is watched from here like
+//! any other: its process fires neither.
 
 mod background;
 pub(super) mod process;
@@ -96,10 +111,12 @@ use serde_json::Value;
 use super::{Approval, Session, Ui, approvals};
 use crate::agents::{self, Agent, Isolation, TASK_TOOL};
 use crate::context;
+use crate::hooks::{self, Hooks};
 use crate::permissions::{DENIED, reviewer};
 use crate::provider::ToolCall;
 use crate::tools::change::FileChange;
 use crate::tools::task::TaskCall;
+use crate::trust::Trust;
 
 pub(super) use background::{AgentInfo, Background, NOTICE_OPEN, Roster};
 use background::{Rules, Seat};
@@ -347,6 +364,59 @@ struct Job {
     worktree: Option<Worktree>,
     /// Set when it is to run in a process of its own (see `process`).
     process: Option<Process>,
+    /// Set when `subagent_stop` hooks wait for its end.
+    watch: Option<Watch>,
+}
+
+/// What a job takes along to fire `subagent_stop` when its child ends: the
+/// hooks of that event, and the child as its `task` call described it.
+struct Watch {
+    hooks: Hooks,
+    /// Where the project stands when the child ends, which may not be where
+    /// it stood when it started: whether the project's hooks run.
+    trust: Trust,
+    description: String,
+    /// The task as the model wrote it, without what `subagent_start` hooks
+    /// added.
+    prompt: String,
+    /// A background agent's id.
+    id: Option<String>,
+    background: bool,
+    worktree: bool,
+    process: bool,
+}
+
+impl Watch {
+    /// Fire `subagent_stop` for the child of `agent` that ended with
+    /// `outcome`, leaving `worktree` behind if it left one. What the hooks
+    /// have to say about it, for its report.
+    fn stopped(
+        mut self,
+        agent: &str,
+        outcome: &Outcome,
+        worktree: Option<&Path>,
+        link: &Link,
+    ) -> Option<String> {
+        self.hooks.set_trust(self.trust.hooks_state());
+        let subagent = hooks::Subagent {
+            agent,
+            description: &self.description,
+            prompt: &self.prompt,
+            background: self.background,
+            id: self.id.as_deref(),
+            worktree: self.worktree,
+            process: self.process,
+        };
+        let end = hooks::SubagentEnd {
+            status: outcome.status.word(),
+            steps: outcome.steps,
+            report: &outcome.text,
+            worktree,
+        };
+        // Like the notices of the child's own hooks: a line of its activity.
+        let mut notify = |notice: &str| link.activity(clip(&format!("! {notice}")));
+        self.hooks.subagent_stop(&subagent, &end, &mut notify)
+    }
 }
 
 impl Job {
@@ -371,10 +441,22 @@ impl Job {
         };
         // However it ended: what it left in a worktree of its own is part
         // of what it reports.
+        let mut left = None;
         if let Some(worktree) = self.worktree.take() {
+            let dir = worktree.dir().to_path_buf();
             let settled = worktree.settle();
             outcome.text.push_str(&settled.report);
             outcome.line.push_str(&settled.note);
+            // No note, no worktree: it was removed.
+            left = (!settled.note.is_empty()).then_some(dir);
+        }
+        // Hooks: `subagent_stop` may append to what the parent is given.
+        if let Some(watch) = self.watch.take()
+            && let Some(said) =
+                watch.stopped(&self.agent.name, &outcome, left.as_deref(), &self.link)
+        {
+            outcome.text.push_str("\n\n");
+            outcome.text.push_str(&hooks::context_block(&said));
         }
         self.link.done(outcome);
     }
@@ -495,8 +577,18 @@ impl Session {
                     ui.tool_end(&call.name, &text, ok);
                     slots.push(Slot::Settled(text));
                 }
-                Ok(task) => {
+                Ok(mut task) => {
                     ui.tool_start(&call.name, &call.arguments);
+                    let watch = match self.announce_start(&mut task, None, ui) {
+                        Ok(watch) => watch,
+                        // A hook said no: the call fails, and nothing was
+                        // made for it.
+                        Err(msg) => {
+                            ui.tool_end(&call.name, &msg, false);
+                            slots.push(Slot::Settled(msg));
+                            continue;
+                        }
+                    };
                     let id = || self.background.roster().next_id(self.ids_taken());
                     let worktree = match self.isolate(task.isolation, id) {
                         Ok(worktree) => worktree,
@@ -518,7 +610,7 @@ impl Session {
                     let session = self.child(&task.agent, link.clone(), root);
                     let process = task.process.then(|| self.process(false));
                     owns[index] = Own::of(&task.agent, &self.trust, &self.root);
-                    jobs.push((index, session, task, link, worktree, process));
+                    jobs.push((index, session, task, link, worktree, process, watch));
                     slots.push(Slot::Running);
                 }
                 Err(msg) => {
@@ -536,30 +628,33 @@ impl Session {
         let jobs: Vec<Job> = jobs
             .into_iter()
             .enumerate()
-            .map(|(n, (index, session, task, link, worktree, process))| {
-                let label = if several {
-                    format!("{}#{}", task.agent.name, n + 1)
-                } else {
-                    task.agent.name.clone()
-                };
-                ui.info(&format!("⤷ {label}: {}", task.description));
-                if let Some(why) = owns[index].as_ref().and_then(Own::withheld) {
-                    ui.info(&match several {
-                        true => format!("  ⤷ {label} · ! {why}"),
-                        false => format!("  ⤷ ! {why}"),
-                    });
-                }
-                labels[index] = label.clone();
-                Job {
-                    label,
-                    agent: task.agent,
-                    prompt: task.prompt,
-                    session,
-                    link,
-                    worktree,
-                    process,
-                }
-            })
+            .map(
+                |(n, (index, session, task, link, worktree, process, watch))| {
+                    let label = if several {
+                        format!("{}#{}", task.agent.name, n + 1)
+                    } else {
+                        task.agent.name.clone()
+                    };
+                    ui.info(&format!("⤷ {label}: {}", task.description));
+                    if let Some(why) = owns[index].as_ref().and_then(Own::withheld) {
+                        ui.info(&match several {
+                            true => format!("  ⤷ {label} · ! {why}"),
+                            false => format!("  ⤷ ! {why}"),
+                        });
+                    }
+                    labels[index] = label.clone();
+                    Job {
+                        label,
+                        agent: task.agent,
+                        prompt: task.prompt,
+                        session,
+                        link,
+                        worktree,
+                        process,
+                        watch,
+                    }
+                },
+            )
             .collect();
 
         std::thread::scope(|scope| {
@@ -634,7 +729,7 @@ impl Session {
     /// Start `task` in the background: a child on a thread of its own, which
     /// this turn does not wait for. `Ok` is the call's result — the agent's
     /// id and what to expect — and `Err` the reason it was not started.
-    fn start_background(&mut self, task: TaskCall, ui: &mut dyn Ui) -> Result<String, String> {
+    fn start_background(&mut self, mut task: TaskCall, ui: &mut dyn Ui) -> Result<String, String> {
         let max = self.layered().agents.max_background;
         let roster = self.background.roster();
         let seat = roster.start(
@@ -645,6 +740,16 @@ impl Session {
         )?;
         let seat = Arc::new(seat);
         let (id, name) = (seat.id(), task.agent.name.clone());
+        // What the model asked for, before a hook adds to it: what the
+        // approval reviewer is told the agent was started for.
+        let asked = task.prompt.clone();
+        let watch = match self.announce_start(&mut task, Some(&id), ui) {
+            Ok(watch) => watch,
+            Err(msg) => {
+                seat.withdraw();
+                return Err(msg);
+            }
+        };
         let worktree = match self.isolate(task.isolation, || id.clone()) {
             Ok(worktree) => worktree,
             Err(msg) => {
@@ -679,10 +784,7 @@ impl Session {
                 // What the user asked for, and — in place of the
                 // assistant's last text — the task it handed over.
                 context: reviewer::Context {
-                    reply: format!(
-                        "(starting a background subagent with the task:) {}",
-                        task.prompt
-                    ),
+                    reply: format!("(starting a background subagent with the task:) {asked}"),
                     ..approvals::context(&self.history, &self.cli_prompt)
                 },
             }),
@@ -702,6 +804,7 @@ impl Session {
             prompt: task.prompt,
             link,
             worktree,
+            watch,
         };
         let thread = std::thread::Builder::new().name(id.clone());
         if let Err(e) = thread.spawn(move || job.run()) {
@@ -723,6 +826,48 @@ impl Session {
              not wait for it and do not poll — go on with other work, or end your turn if \
              there is nothing else to do."
         ))
+    }
+
+    /// Hooks: `subagent_start`, for a `task` that is about to start — in
+    /// the background when it has an `id`. A hook may refuse it (`Err` is
+    /// then the call's result) or add context, which the child gets at the
+    /// end of its task. `Ok` is what its job takes along for
+    /// `subagent_stop`, when a hook waits for that.
+    fn announce_start(
+        &self,
+        task: &mut TaskCall,
+        id: Option<&str>,
+        ui: &mut dyn Ui,
+    ) -> Result<Option<Watch>, String> {
+        let subagent = hooks::Subagent {
+            agent: &task.agent.name,
+            description: &task.description,
+            prompt: &task.prompt,
+            background: id.is_some(),
+            id,
+            worktree: task.isolation == Isolation::Worktree,
+            process: task.process,
+        };
+        let added = self
+            .hooks
+            .subagent_start(&subagent, &mut |m| ui.notice(m))
+            .map_err(|reason| format!("error: blocked by a subagent_start hook: {reason}"))?;
+        let stop = self.hooks.only(hooks::Event::SubagentStop);
+        let watch = stop.map(|hooks| Watch {
+            hooks,
+            trust: self.trust.clone(),
+            description: task.description.clone(),
+            prompt: task.prompt.clone(),
+            id: id.map(str::to_string),
+            background: subagent.background,
+            worktree: subagent.worktree,
+            process: subagent.process,
+        });
+        if let Some(context) = added {
+            task.prompt.push_str("\n\n");
+            task.prompt.push_str(&hooks::context_block(&context));
+        }
+        Ok(watch)
     }
 
     /// The worktree `isolation` asks for, if it asks for one: a fresh one,
