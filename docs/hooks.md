@@ -219,7 +219,7 @@ Notes on the details:
 | `id` | both | A background agent's id (`agent-1`), as `/agents` shows it. Absent in the foreground |
 | `isolation` | both | `"worktree"` when it works in a [git worktree of its own](agents.md#worktree-isolation), else `"none"` |
 | `process` | both | `true` when it runs [as a process of its own](agents.md#as-a-process) |
-| `status` | stop | `done` — it answered; `wrapped-up` — it used up its steps and its answer is the wrap-up report; `failed` — its conversation failed, its process died, or it could not be started after all (see below); `stopped` — a background agent that was stopped before it answered |
+| `status` | stop | `done` — it answered; `wrapped-up` — it used up its steps and its answer is the wrap-up report; `failed` — its conversation failed, it crashed, its process died, or it could not be started after all (see below); `stopped` — a background agent that was stopped before it answered |
 | `steps` | stop | Model requests it made |
 | `report` | stop | What the session that started it is given, cut at 16 KiB: its final message with the footer and, after a worktree, what is in it — or the error |
 | `worktree` | stop | The path of its worktree, when it left changes in one. Absent when it had none, or changed nothing and the worktree was removed |
@@ -258,7 +258,10 @@ Notes on the details:
 - **Every start the hooks let through has its stop.** A subagent that
   then cannot be started — there is no worktree to give it, say — fails
   the `task` call, and `subagent_stop` fires for it with `status`
-  `failed`, `steps` 0 and the error as `report`.
+  `failed`, `steps` 0 and the error as `report`. One that crashes midway —
+  a fault in atelier, on the subagent's thread — has its stop as well:
+  `status` `failed`, the steps it had taken, and a `report` that opens
+  `error: the subagent crashed`.
 - **Several `task` calls in one step** fire `subagent_start` one after the
   other, in call order. Their `subagent_stop` hooks run as each subagent
   ends, possibly at the same time.

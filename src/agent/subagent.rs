@@ -101,7 +101,9 @@ pub(super) mod process;
 mod rules;
 mod worktree;
 
+use std::any::Any;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -301,7 +303,8 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// The end of a child whose thread died without a word.
+    /// The end of a child whose thread died without a word: what is left to
+    /// say when even [`Job::run_as`] did not get to say how it ended.
     fn crashed(label: &str) -> Self {
         Self {
             status: Status::Failed,
@@ -313,7 +316,7 @@ impl Outcome {
     }
 }
 
-/// The report of a child that panicked.
+/// What opens the report of a child that panicked.
 const CRASHED: &str = "error: the subagent crashed";
 
 /// The ways a child ends.
@@ -451,23 +454,19 @@ impl Watch {
 
 impl Job {
     /// Run the child to its answer and report it. On the child's thread.
-    fn run(mut self) {
-        let remote = match self.process.take() {
-            None => None,
-            Some(process) => match process.run(&self) {
-                Ok(outcome) => Some(outcome),
-                // No process ran it, and nothing was done: here, then.
-                Err(why) => {
-                    self.link.activity(clip(&format!(
-                        "! not in a process of its own, but in this one: {why}"
-                    )));
-                    None
-                }
-            },
-        };
-        let mut outcome = match remote {
-            Some(outcome) => outcome,
-            None => self.converse(),
+    fn run(self) {
+        self.run_as(Self::work)
+    }
+
+    /// [`run`](Self::run), with `work` for what the child does. Whatever
+    /// happens in there, the child ends like any other: a panic is caught
+    /// here and is a failure — with what it left in its worktree, its
+    /// `subagent_stop` and a report for whoever started it — and not a
+    /// thread that is gone without a word.
+    fn run_as(mut self, work: impl FnOnce(&mut Self) -> Outcome) {
+        let mut outcome = match catch_unwind(AssertUnwindSafe(|| work(&mut self))) {
+            Ok(outcome) => outcome,
+            Err(panic) => self.crashed(panic.as_ref()),
         };
         // However it ended: what it left in a worktree of its own is part
         // of what it reports.
@@ -489,6 +488,60 @@ impl Job {
             outcome.text.push_str(&hooks::context_block(&said));
         }
         self.link.done(outcome);
+    }
+
+    /// What the child does: its conversation, in a process of its own when
+    /// it is to have one and here otherwise.
+    fn work(&mut self) -> Outcome {
+        let remote = match self.process.take() {
+            None => None,
+            Some(process) => match process.run(self) {
+                Ok(outcome) => Some(outcome),
+                // No process ran it, and nothing was done: here, then.
+                Err(why) => {
+                    self.link.activity(clip(&format!(
+                        "! not in a process of its own, but in this one: {why}"
+                    )));
+                    None
+                }
+            },
+        };
+        match remote {
+            Some(outcome) => outcome,
+            None => self.converse(),
+        }
+    }
+
+    /// The end of a child whose work panicked — `panic` is what it panicked
+    /// with: a failure that says so, and how far the child had come. Its
+    /// session is not used again.
+    fn crashed(&self, panic: &(dyn Any + Send)) -> Outcome {
+        let said = panic
+            .downcast_ref::<&str>()
+            .map(|said| said.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned());
+        let said = match said.as_deref().map(str::trim) {
+            None | Some("") => String::new(),
+            Some(said) => format!(": {said}"),
+        };
+        let count = self.session.steps();
+        let steps = match count {
+            1 => "1 step".to_string(),
+            n => format!("{n} steps"),
+        };
+        let (_, tokens_out) = self.session.usage();
+        let label = &self.label;
+        Outcome {
+            status: Status::Failed,
+            steps: count,
+            text: format!(
+                "{CRASHED}{said}\n\n(A fault in atelier, not in the task. The agent stopped \
+                 where it was and left no report; whatever it had changed by then stays \
+                 changed.)\n\n[{label}: {steps}]"
+            ),
+            line: clip(&format!("⤶ {label}: crashed after {steps}{said}")),
+            tokens_out,
+        }
     }
 
     /// The child's conversation, from its prompt to how it ended.
@@ -1399,6 +1452,181 @@ mod tests {
         Link {
             stop: Arc::new(AtomicBool::new(false)),
             to: Parent::Waiting { index: 0, events },
+        }
+    }
+
+    /// What a job takes along for a `subagent_stop` hook of the project at
+    /// `root` that keeps what it is told in `stop.json` and answers with a
+    /// note.
+    fn watching(root: &std::path::Path, id: Option<&str>) -> Watch {
+        let stop = crate::settings::HookConfig {
+            event: "subagent_stop".to_string(),
+            matcher: None,
+            command: "cat > stop.json; echo STOP-NOTE".to_string(),
+            timeout_secs: None,
+        };
+        let trust = crate::trust::testing::open(root);
+        Watch {
+            hooks: Hooks::load(root, &[stop], None, trust.hooks_state()),
+            trust,
+            description: "look around".to_string(),
+            prompt: "TASK".to_string(),
+            id: id.map(str::to_string),
+            background: id.is_some(),
+            worktree: false,
+            process: false,
+        }
+    }
+
+    /// What the hook of [`watching`] was told, once it was told something.
+    fn stop_told(root: &std::path::Path) -> Option<Value> {
+        let text = std::fs::read_to_string(root.join("stop.json")).ok()?;
+        Some(serde_json::from_str(&text).expect("the hook's input is JSON"))
+    }
+
+    /// The job of a child of `parent` for the agent `doomed`, which reports
+    /// through `link`.
+    fn doomed(parent: &Session, root: &std::path::Path, label: &str, link: Link) -> Job {
+        let agent = agent_file(root, "doomed", "");
+        let id = match &link.to {
+            Parent::Detached { seat, .. } => Some(seat.id()),
+            _ => None,
+        };
+        Job {
+            label: label.to_string(),
+            session: parent.child(&agent, link.clone(), None),
+            agent,
+            prompt: "TASK".to_string(),
+            link,
+            worktree: None,
+            process: None,
+            watch: Some(watching(root, id.as_deref())),
+        }
+    }
+
+    /// A child that panics, in the foreground: its thread ends in order,
+    /// the `subagent_stop` hooks are told it failed, and the parent has a
+    /// result that says what happened — an error, with the hook's note.
+    #[test]
+    fn a_child_that_panics_in_the_foreground_fails_with_its_stop_and_a_result() {
+        let root = scratch("panic-foreground");
+        let parent = session(&root);
+        let (events, inbox) = mpsc::channel();
+        let link = Link {
+            stop: Arc::new(AtomicBool::new(false)),
+            to: Parent::Waiting { index: 0, events },
+        };
+        let job = doomed(&parent, &root, "doomed", link);
+        let thread = std::thread::spawn(move || {
+            job.run_as(|_| panic!("index out of range (expected in this test)"))
+        });
+        assert!(thread.join().is_ok(), "the panic left the child's thread");
+
+        // The last thing it said is how it ended; then the channel closes.
+        let said: Vec<Event> = inbox.iter().collect();
+        let Some(Event::Done { index: 0, outcome }) = said.last() else {
+            panic!("no end among the {} events", said.len());
+        };
+        assert!(outcome.status == Status::Failed);
+        assert!(
+            outcome.text.starts_with(
+                "error: the subagent crashed: index out of range (expected in this test)\n\n"
+            ),
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("\n\n[doomed: 0 steps]"));
+        assert!(
+            outcome
+                .text
+                .ends_with("<hook-context>\nSTOP-NOTE\n</hook-context>"),
+            "{}",
+            outcome.text
+        );
+        assert_eq!(
+            outcome.line,
+            "⤶ doomed: crashed after 0 steps: index out of range (expected in this test)"
+        );
+
+        let told = stop_told(&root).expect("subagent_stop fired");
+        assert_eq!(told["event"], "subagent_stop");
+        assert_eq!(told["agent"], "doomed");
+        assert_eq!(told["status"], "failed");
+        assert_eq!(told["steps"], 0);
+        assert_eq!(told["background"], false);
+        let report = told["report"].as_str().unwrap();
+        assert!(
+            report.starts_with("error: the subagent crashed: index out of range"),
+            "{report}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same in the background: the agent is not left running, its
+    /// notice says it failed and why, and its stop was fired — with its id.
+    /// A panic that carries no text is a crash all the same.
+    #[test]
+    fn a_child_that_panics_in_the_background_fails_with_its_stop_and_a_notice() {
+        use crate::tools::bash::Audience;
+        for worded in [true, false] {
+            let root = scratch(&format!("panic-background-{worded}"));
+            let parent = session(&root);
+            let roster = parent.background.roster();
+            let seat = roster.start(4, "doomed", "look around", |_| false);
+            let seat = Arc::new(seat.unwrap());
+            let rules = Rules {
+                permissions: Default::default(),
+                own: None,
+                mode: parent.mode,
+                root: root.clone(),
+                tools: builtin_registry(),
+                reviewer: std::sync::Mutex::new(approvals::Detached {
+                    cfg: parent.cfg.clone(),
+                    chatgpt: None,
+                    context: Default::default(),
+                }),
+            };
+            let link = Link {
+                stop: seat.stop_flag(),
+                to: Parent::Detached {
+                    seat,
+                    rules: Arc::new(rules),
+                },
+            };
+            let job = doomed(&parent, &root, "doomed agent-1", link);
+            let thread = std::thread::spawn(move || {
+                job.run_as(|_| match worded {
+                    true => panic!("lost its footing (expected in this test)"),
+                    false => std::panic::panic_any(7_u8),
+                })
+            });
+            assert!(thread.join().is_ok());
+
+            assert_eq!(roster.running(), 0);
+            let told = roster.notices(Audience::Model);
+            assert_eq!(told.len(), 1);
+            let block = &told[0].block;
+            assert!(block.contains("status=\"failed\""), "{block}");
+            let (said, line) = match worded {
+                true => (
+                    "error: the subagent crashed: lost its footing (expected in this test)\n\n",
+                    "⤶ doomed agent-1: crashed after 0 steps: lost its footing (expected in this \
+                     test)",
+                ),
+                false => (
+                    "error: the subagent crashed\n\n",
+                    "⤶ doomed agent-1: crashed after 0 steps",
+                ),
+            };
+            assert!(block.contains(said), "{block}");
+            assert!(block.contains("STOP-NOTE"), "{block}");
+            assert_eq!(told[0].line, line);
+
+            let hook = stop_told(&root).expect("subagent_stop fired");
+            assert_eq!(hook["status"], "failed");
+            assert_eq!(hook["id"], "agent-1");
+            assert_eq!(hook["background"], true);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 

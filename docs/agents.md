@@ -293,6 +293,15 @@ The tool result the main agent gets is the subagent's final message and a
 footer: `[explore: 3 steps · 412 output tokens]`. A subagent's output tokens
 are added to the session's count.
 
+A subagent that **crashes** — a fault in atelier itself, not an error from
+the model's endpoint — ends as a failed one like any other, and takes
+nothing else down with it: you see `⤶ explore: crashed after 2 steps: …`
+with what went wrong, the `task` call fails with a result that says so and
+that whatever the agent had changed by then stays changed, a worktree of its
+own is settled as [when any agent ends](#when-the-agent-ends), and
+[`subagent_stop`](#hooks) fires with `status` `failed`. The turn goes on with
+that result. In the background the same is the agent's notice.
+
 ## In the background
 
 With `background: true`, `task` does not wait. The call returns at once with
@@ -325,7 +334,7 @@ When it ends, its report comes back **as a notification**, the way a finished
   woken**: the block leads your next prompt. Each report is delivered once.
 
 `status` is `done`, `wrapped-up` (it reached its [step cap](#the-step-cap)),
-`failed` (the endpoint errored) or `stopped`.
+`failed` (the endpoint errored, or the agent crashed) or `stopped`.
 
 ### Nobody is asked
 
