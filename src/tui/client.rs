@@ -56,7 +56,7 @@ use super::term::{self, Event, Key};
 use super::workers::{Review, Step};
 use super::{
     CommandNews, KEY_POLL, KeyAction, PROMPT, RawGuard, Renderer, SPINNER_TICK, TYPING_POLL,
-    approval_key, complete, line, question_key, truncate_tail_head,
+    approval_key, complete, host, line, question_key, truncate_tail_head,
 };
 use crate::agent::Approval;
 use crate::own::Live;
@@ -69,6 +69,16 @@ use crate::tools::terminal::CommandInput;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How much of the conversation so far is shown on attaching.
 pub(super) const HISTORY: usize = 200;
+/// How long a terminal waits for a session that restarts to be there
+/// again: the old process is given its time to let go, and the new one
+/// has its servers to connect.
+const RESTART_WAIT: Duration = Duration::from_secs(60);
+/// How often it looks for it.
+const RESTART_POLL: Duration = Duration::from_millis(100);
+/// How long the directory may be nobody's, once the old process is gone,
+/// before the wait is given up: the process that takes its place claims
+/// the session first thing, so none is coming.
+const RESTART_NOBODY: Duration = Duration::from_secs(10);
 /// How long a line the owner was too busy to take waits before it is sent
 /// again.
 const AGAIN: Duration = Duration::from_millis(200);
@@ -116,6 +126,9 @@ enum Sent {
     Status,
     /// `session/stop`: the owner's answer is the session closing.
     Stop,
+    /// `session/restart`: the owner's answer is the session closing, to
+    /// be there again.
+    Restart,
     /// `owner/status`, for what the strip says of the owner's jobs.
     Owner,
     /// `commands/list`, for the names Tab completes.
@@ -144,6 +157,9 @@ struct Can {
     typing: bool,
     /// `session/stop`: `/stop` ends the session from here.
     stop: bool,
+    /// `session/restart`: `/restart` starts the session again, on the
+    /// atelier that is installed now.
+    restart: bool,
 }
 
 impl Can {
@@ -155,6 +171,7 @@ impl Can {
             loops: can("loops"),
             typing: can("typing"),
             stop: can("stop"),
+            restart: can("restart"),
         }
     }
 }
@@ -229,6 +246,10 @@ struct Link {
     partial: Vec<u8>,
     /// What the owner answers, of what the keys and screens ask for.
     can: Can,
+    /// The session closed to be started again (`session/closed`, reason
+    /// `restarting`), asked for by this front end: this terminal is to be
+    /// on it again once it is there.
+    restarting: Option<String>,
     /// A screen to put up, now that its answer is here.
     open: Option<Open>,
     /// The review screen, between two things it asked for.
@@ -600,6 +621,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         typing: false,
         partial: Vec::new(),
         can: Can::default(),
+        restarting: None,
         open: None,
         review: None,
         ended: false,
@@ -648,11 +670,13 @@ pub fn run(live: &Live) -> Result<u8> {
     attend(live).map(|_| 0)
 }
 
-/// [`run`], telling how it ended: whether the user left a session that
-/// goes on (`false`: the session ended, or left this remote, and the last
+/// [`run`], telling how it ended: the session the user left, when it goes
+/// on — the one that was attached to, or the one a restart put in its
+/// place (`None`: the session ended, or left this remote, and the last
 /// line said how).
-pub(super) fn attend(live: &Live) -> Result<bool> {
-    let mut link = open(live, true)?;
+pub(super) fn attend(live: &Live) -> Result<Option<Live>> {
+    let mut live = live.clone();
+    let mut link = open(&live, true)?;
     let history = link.call("session/history", json!({ "limit": HISTORY }))?;
     link.look();
 
@@ -678,7 +702,23 @@ pub(super) fn attend(live: &Live) -> Result<bool> {
     show_history(&mut r, &history);
     r.refresh()?;
 
-    let left = pump(&mut r, &mut link)?;
+    let left = loop {
+        let left = pump(&mut r, &mut link)?;
+        // The session is being started again: this terminal goes with it.
+        let Some(by) = link.restarting.take() else {
+            break left;
+        };
+        match reattach(&mut r, &live, &link, &by)? {
+            Ok((next, new)) => {
+                live = next;
+                link = new;
+                link.look();
+                r.status = link.status();
+                r.refresh()?;
+            }
+            Err(line) => break Some(line),
+        }
+    };
     // The terminal as it was found, then the last word.
     r.commit_pending_if_any();
     r.refresh()?;
@@ -686,7 +726,95 @@ pub(super) fn attend(live: &Live) -> Result<bool> {
     if let Some(line) = &left {
         eprintln!("{line}");
     }
-    Ok(left.is_none())
+    Ok(left.is_none().then_some(live))
+}
+
+/// The session of `was` closed to be started again, asked for at `by`: wait
+/// for the one that takes its place in the same directory, and attach to
+/// it. What this terminal shows stays; the turn that was running, the
+/// question that was up and what waited for the session went with the old
+/// process. The error is the last word when there is nothing to come back
+/// to: the user left meanwhile, or no session came.
+fn reattach(
+    r: &mut Renderer,
+    was: &Live,
+    link: &Link,
+    by: &str,
+) -> Result<std::result::Result<(Live, Link), String>> {
+    let root = std::path::PathBuf::from(link.session["cwd"].as_str().unwrap_or_default());
+    let at = match by == link.me {
+        true => String::new(),
+        false => format!(" (asked at {})", link.whose(by)),
+    };
+    // Nothing of the old session is still going on, or asked.
+    r.commit_pending_if_any();
+    r.working = None;
+    r.progress = None;
+    r.approval_pending = false;
+    r.question = None;
+    r.command_ended();
+    r.push_line(
+        format!(
+            "! the session is restarting{at}: this terminal comes back to it by itself · \
+             Ctrl-C leaves instead"
+        ),
+        true,
+    );
+    r.status = " the session is restarting…".to_string();
+    r.refresh()?;
+    let deadline = Instant::now() + RESTART_WAIT;
+    // Since when the directory is nobody's, with the old process gone.
+    let mut nobody: Option<Instant> = None;
+    loop {
+        match term::poll(RESTART_POLL)? {
+            Some(Event::Key(Key::Ctrl('c' | 'd'))) => {
+                return Ok(Err(
+                    "left while the session was restarting: `atelier` in this directory comes \
+                     back to it."
+                        .to_string(),
+                ));
+            }
+            Some(Event::Resize) => r.refresh()?,
+            // (Nothing is there to take what is typed meanwhile.)
+            Some(_) | None => {}
+        }
+        // The one that takes its place: another process, which takes
+        // remotes once its session is up.
+        match crate::own::find(&root) {
+            Ok(Some(next)) => {
+                nobody = None;
+                if next.record.pid != was.record.pid
+                    && crate::own::takes_remotes(&next)
+                    && let Ok(new) = open(&next, true)
+                {
+                    r.push_line(
+                        format!(
+                            "── the session is back: atelier {}, {} ──",
+                            next.record.version, new.owner
+                        ),
+                        true,
+                    );
+                    return Ok(Ok((next, new)));
+                }
+            }
+            Ok(None) if !crate::own::alive(was.record.pid) => {
+                nobody.get_or_insert_with(Instant::now);
+            }
+            Ok(None) | Err(_) => {}
+        }
+        let gone = nobody.is_some_and(|since| since.elapsed() >= RESTART_NOBODY);
+        if gone || Instant::now() >= deadline {
+            // What the process that was to host it had to say.
+            let why = match crate::manager::restart_said(was.record.pid) {
+                Some(said) => format!(":\n{said}\n"),
+                None => ". ".to_string(),
+            };
+            return Ok(Err(format!(
+                "the session did not come back{why}`atelier --continue` starts it here, in the \
+                 conversation it held."
+            )));
+        }
+    }
 }
 
 /// The conversation so far, as the transcript would have it.
@@ -1162,6 +1290,29 @@ fn end_session(r: &mut Renderer, link: &mut Link) {
     link.request("session/stop", json!({}), Sent::Stop);
 }
 
+/// `/restart [--force]`: ask the owner to start the session again on the
+/// atelier that is installed now, where it can be asked. This terminal
+/// comes back to the session by itself (see [`reattach`]).
+fn restart_session(r: &mut Renderer, link: &mut Link, line: &str) {
+    let force = match host::restart_asked(line) {
+        Some(Ok(force)) => force,
+        Some(Err(usage)) => return r.push_line(format!("! {usage}"), false),
+        None => return,
+    };
+    if !link.can.restart {
+        r.push_line(
+            "! this session is not restarted from here: it runs in a terminal of its own (quit \
+             it there and start `atelier --continue`), or the atelier that owns it is from \
+             before it could be asked to. It goes on."
+                .into(),
+            false,
+        );
+        return;
+    }
+    r.push_line("! restarting the session…".into(), true);
+    link.request("session/restart", json!({ "force": force }), Sent::Restart);
+}
+
 /// A line was entered.
 fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
     if line.is_empty() {
@@ -1182,6 +1333,12 @@ fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
     if command == Some("/stop") {
         r.push_line(format!("{PROMPT}{line}"), false);
         end_session(r, link);
+        return Next::Stay;
+    }
+    // So is starting it again, which says what it would interrupt.
+    if command == Some("/restart") {
+        r.push_line(format!("{PROMPT}{line}"), false);
+        restart_session(r, link, line);
         return Next::Stay;
     }
     // A command needs the session, which is the turn's: it waits for the
@@ -1340,6 +1497,12 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                 _ => {}
             }
         }
+        // It is being started again: this terminal waits for it (see
+        // `attend`).
+        "session/closed" if params["reason"] == "restarting" && !link.request_only => {
+            link.restarting = Some(params["by"].as_str().unwrap_or("terminal").to_string());
+            return Next::Leave(None);
+        }
         "session/closed" => {
             let line = match params["reason"].as_str() {
                 Some("taken_over") => format!(
@@ -1493,6 +1656,27 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
         ),
         // Its answer is the session closing.
         (Sent::Stop, None) => {}
+        // Refused: something would be interrupted (and what), or nothing
+        // there can start it again.
+        (Sent::Restart, Some(_)) => {
+            let running: Vec<&str> = error
+                .and_then(|e| e["data"]["running"].as_array())
+                .map(|running| running.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            r.push_line(
+                match running.is_empty() {
+                    true => format!("! not restarted: {}", why.unwrap_or_default()),
+                    false => format!(
+                        "! not restarted: it would interrupt {}. `/restart --force` restarts \
+                         all the same; otherwise ask again once that is over",
+                        running.join(", ")
+                    ),
+                },
+                false,
+            );
+        }
+        // Its answer is the session closing, to be there again.
+        (Sent::Restart, None) => {}
         (Sent::Steer(line), Some(_)) => {
             link.taken(&line);
             r.push_line(format!("! {}", why.unwrap_or_default()), false);
@@ -1602,7 +1786,7 @@ mod tests {
     fn only_what_the_owner_says_it_answers_is_asked() {
         let now = json!({
             "steer": true, "workers": true, "unsteer": true, "loops": true,
-            "typing": true, "stop": true,
+            "typing": true, "stop": true, "restart": true,
         });
         let all = Can {
             workers: true,
@@ -1610,6 +1794,7 @@ mod tests {
             loops: true,
             typing: true,
             stop: true,
+            restart: true,
         };
         assert_eq!(Can::of(&now), all);
         let before = json!({ "steer": true, "interrupt": true, "shared": true });
@@ -1618,6 +1803,9 @@ mod tests {
         let some = json!({ "workers": true, "unsteer": true, "loops": false, "stop": "yes" });
         let can = Can::of(&some);
         assert!(can.workers && can.unsteer && !can.loops && !can.typing && !can.stop);
+        // A session that runs in a terminal of its own answers that it
+        // cannot be started again from a front end.
+        assert!(!can.restart && !Can::of(&json!({ "restart": false })).restart);
     }
 
     #[test]

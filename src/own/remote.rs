@@ -45,6 +45,29 @@ pub fn closing() -> bool {
     hub().is_some_and(|hub| hub.closing())
 }
 
+/// Start the session again in the process that hosts it, for the front end
+/// `by` (`None`: the session's own interface): see `session/restart`.
+/// Asked by the session's own loop, in the command that asks. The error
+/// says why not — nothing here can, or something would be interrupted and
+/// `force` is not given.
+pub fn restart(by: Option<u64>, force: bool) -> Result<(), Failure> {
+    match hub() {
+        Some(hub) => hub.restart(&origin(by), force, true, || ()),
+        None => Err(Failure::new(
+            crate::rpc::code::METHOD_NOT_FOUND,
+            "this process owns no session",
+        )),
+    }
+}
+
+/// `text` stays true of the session: tell every terminal on it, now and
+/// as each attaches.
+pub fn standing(text: &str) {
+    if let Some(hub) = hub() {
+        hub.standing(text);
+    }
+}
+
 /// `[session] idle_exit` is `after`, and `standing` says whether something
 /// of the session's own waits to go on: whether the session is to end by
 /// itself now, nobody having been on it and nothing having gone on in it

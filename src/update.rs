@@ -43,6 +43,147 @@ const MAX_BINARY: u64 = 512 * 1024 * 1024;
 /// interface.
 static NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
+/// The program this process runs, as it was on disk when the process
+/// started: where, and which file that was.
+#[cfg_attr(not(tui), allow(dead_code))]
+struct Started {
+    path: PathBuf,
+    file: Identity,
+}
+
+/// What tells one file at a path from the one that replaced it: where the
+/// system has them, the device and the inode — a rename over the path is a
+/// new one — and always the size and the time it was last written.
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    place: (u64, u64),
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Identity {
+    fn of(path: &Path) -> Option<Identity> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unixlike)]
+        let place = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unixlike))]
+        let place = (0, 0);
+        Some(Identity {
+            place,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+static STARTED: std::sync::OnceLock<Option<Started>> = std::sync::OnceLock::new();
+
+/// What [`replaced`] has seen at the program's path so far.
+#[cfg_attr(not(tui), allow(dead_code))]
+struct Seen {
+    /// The file found there at the last look, when it was not the one
+    /// that was started.
+    last: Option<Identity>,
+    /// The one that has been told of.
+    told: Option<Identity>,
+}
+
+#[cfg_attr(not(tui), allow(dead_code))]
+impl Seen {
+    /// One more look found `now` where `started` was: whether that is news
+    /// to tell. Each file that turns up there is news once, and only when
+    /// two looks in a row found it: one that is still being written is not
+    /// one to describe, or to run.
+    fn news(&mut self, started: &Identity, now: Identity) -> bool {
+        if now == *started {
+            *self = Seen {
+                last: None,
+                told: None,
+            };
+            return false;
+        }
+        if self.told.as_ref() == Some(&now) {
+            return false;
+        }
+        if self.last.as_ref() != Some(&now) {
+            self.last = Some(now);
+            return false;
+        }
+        self.told = Some(now);
+        true
+    }
+}
+
+#[cfg_attr(not(tui), allow(dead_code))]
+static SEEN: Mutex<Seen> = Mutex::new(Seen {
+    last: None,
+    told: None,
+});
+
+/// An interface of this process watches the program's file itself
+/// ([`replaced`]), and says what it finds better than the background check
+/// can.
+static WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Remember which program this process is, as the process starts: before
+/// anything can have replaced the file.
+pub fn note_started() {
+    STARTED.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        let file = Identity::of(&path)?;
+        Some(Started { path, file })
+    });
+}
+
+/// Where the program this process runs was started from: what is there now
+/// is the installed atelier, which may be a newer one.
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) fn started_exe() -> Option<PathBuf> {
+    Some(STARTED.get()?.as_ref()?.path.clone())
+}
+
+/// Whether the program on disk is no longer the one this process runs —
+/// atelier was updated, by itself or by hand, while the session went on:
+/// what it is now, in words, for a notice. `Some` once for each file that
+/// turns up there (see [`Seen::news`]).
+#[cfg_attr(not(tui), allow(dead_code))]
+pub(crate) fn replaced() -> Option<String> {
+    WATCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let started = STARTED.get()?.as_ref()?;
+    let now = Identity::of(&started.path)?;
+    if !SEEN.lock().ok()?.news(&started.file, now) {
+        return None;
+    }
+    Some(match version_of(&started.path) {
+        Some(version) if version != VERSION => {
+            format!("atelier {version} is installed, and this session runs {VERSION}")
+        }
+        Some(_) => format!(
+            "another build of atelier {VERSION} has been installed since this session started"
+        ),
+        None => "the atelier program on disk has changed since this session started".to_string(),
+    })
+}
+
+/// The version the program at `path` says it is (`--version`).
+#[cfg_attr(not(tui), allow(dead_code))]
+fn version_of(path: &Path) -> Option<String> {
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let mut words = said.split_whitespace();
+    (out.status.success() && words.next() == Some("atelier"))
+        .then(|| words.next().map(str::to_string))
+        .flatten()
+}
+
 /// `atelier --version` text.
 pub fn version_line() -> String {
     match TARGET {
@@ -96,6 +237,11 @@ pub fn spawn_background_check() {
             let _ = record_check(p, SystemTime::now());
         }
         let notice = match outcome {
+            // (An interface that watches the program's file says so
+            // itself, with how to restart: see `replaced`.)
+            Ok(Outcome::Installed { .. }) if WATCHED.load(std::sync::atomic::Ordering::Relaxed) => {
+                None
+            }
             Ok(Outcome::Installed { to, .. }) => Some(format!(
                 "atelier {to} installed — restart atelier to use it"
             )),
@@ -345,6 +491,67 @@ pub(crate) fn record_check(stamp: &Path, now: SystemTime) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that replaced the one a session runs is news once, and
+    /// only when it has been there for two looks: not while it is being
+    /// written, not again at every look, and again when yet another takes
+    /// its place — or the first one comes back and goes again.
+    #[test]
+    fn a_program_that_replaced_the_running_one_is_news_once() {
+        let file = |inode: u64, len: u64| Identity {
+            place: (1, inode),
+            len,
+            modified: None,
+        };
+        let started = file(10, 500);
+        let mut seen = Seen {
+            last: None,
+            told: None,
+        };
+        assert!(!seen.news(&started, started.clone()));
+        // Written in place: it grows between two looks.
+        assert!(!seen.news(&started, file(11, 100)));
+        assert!(!seen.news(&started, file(11, 480)));
+        assert!(seen.news(&started, file(11, 480)));
+        assert!(!seen.news(&started, file(11, 480)));
+        // Another one, renamed into place.
+        assert!(!seen.news(&started, file(12, 520)));
+        assert!(seen.news(&started, file(12, 520)));
+        assert!(!seen.news(&started, file(12, 520)));
+        // The first one again, then the second again.
+        assert!(!seen.news(&started, started.clone()));
+        assert!(!seen.news(&started, file(12, 520)));
+        assert!(seen.news(&started, file(12, 520)));
+    }
+
+    /// What `--version` says is read as `atelier <version> …`, and
+    /// anything else is no version.
+    #[test]
+    fn the_installed_program_is_asked_its_version() {
+        let dir = std::env::temp_dir().join(format!("atelier-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let said = [
+            (
+                script("new", "echo 'atelier 9.8.7 (x86_64-linux)'"),
+                Some("9.8.7"),
+            ),
+            (script("other", "echo 'something else 1.0'"), None),
+            (script("failing", "echo 'atelier 1.0.0'; exit 3"), None),
+            (dir.join("missing"), None),
+        ]
+        .map(|(path, want)| (version_of(&path), want.map(str::to_string)));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (got, want) in said {
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn versions() {

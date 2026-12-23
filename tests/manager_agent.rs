@@ -795,6 +795,72 @@ fn it_is_not_left_to_end_while_a_session_it_sent_work_to_is_at_it() {
     assert!(ateliers_in(&home).is_empty());
 }
 
+/// `/restart` is the operator's for the Manager agent too. The process
+/// that hosts it starts it again — on the atelier that is installed, in
+/// the conversation it had — and what comes back is the Manager agent:
+/// listed as it, with its tools, and the one the next order goes to.
+#[test]
+fn it_is_the_manager_agent_again_after_a_restart() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mock = model();
+    let home = home("restart");
+    let (code, out, err) = order(&mock, &home, &["anything new?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "heard: anything new?");
+    let pid = agent_pid(&home);
+    wait_until("the agent's own turn to be over", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+
+    // A front end of its session asks, as `/restart` at a terminal does.
+    let owner = agent(&home).expect("the Manager agent to be running");
+    let mut stream = UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({ "client": { "name": "test", "version": "1" } }),
+        ),
+        (2, "session/restart", json!({})),
+    ] {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stream, "{request}").unwrap();
+    }
+    let said: Vec<Value> = (reader.lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect();
+    let hello = said.iter().find(|m| m["id"] == 1).expect("an answer");
+    assert_eq!(hello["result"]["capabilities"]["restart"], true, "{hello}");
+    let closed = (said.iter().find(|m| m["method"] == "session/closed")).expect("its closing");
+    assert_eq!(closed["params"]["reason"], "restarting", "{closed}");
+
+    wait_until("the process that hosted it to be gone", || !alive(pid));
+    wait_until("the Manager agent to be back", || {
+        agent(&home).is_some_and(|owner| {
+            owner["pid"] != pid && owner_status(&owner).is_some_and(|s| s["remote"] == true)
+        })
+    });
+    let again = agent_pid(&home);
+    let row = agent_row(&mock, &home);
+    assert_eq!(row["pid"], again, "{row}");
+
+    // The next order goes to it, and it has its tools and what was said.
+    let before = mock.requests();
+    let (code, out, err) = order(&mock, &home, &["and now?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "heard: and now?");
+    assert_eq!(agent_pid(&home), again);
+    let bodies = mock.bodies();
+    let last = (bodies[before..].iter())
+        .find(|b| from_agent(&serde_json::from_str(b).unwrap()))
+        .expect("a request of the Manager agent's");
+    has(last, "anything new?");
+    has(last, "heard: anything new?");
+    end(&home);
+}
+
 // -------------------------------------------------------- the dashboard
 
 const UP: &[u8] = b"\x1b[A";

@@ -228,10 +228,11 @@ Result:
   | `loops` | [`loops/stop`](#a-terminals-keys-and-screens) | `false` | `true` |
   | `typing` | [`session/typing`](#a-terminals-keys-and-screens) | `false` | `true` |
   | `stop` | [`session/stop`](#leaving-and-the-owner-leaving) | `false` | `true` |
+  | `restart` | [`session/restart`](#leaving-and-the-owner-leaving) | `false` | `true` where the session runs in the background, `false` where it runs in a terminal's own process |
 
   `serve` starts no turn of its own — it has no [loop](loops.md) to end
   and nobody's typing to wait for — and ending its session is
-  [`shutdown`](#shutdown). On a shared session all five are `false` for a
+  [`shutdown`](#shutdown). On a shared session all six are `false` for a
   remote that may only answer requests.
 
 ### `turn/start`
@@ -1171,6 +1172,13 @@ carries it on.
 the remote that asked, as events name it. The session is saved and its
 process exits; nobody carries it on.
 
+`{"reason": "restarting", "by": "remote-2"}`, on a shared session that
+runs in the background: a remote had it [started
+again](#leaving-and-the-owner-leaving) with `session/restart`. The session
+is saved and its process exits; another process takes the session of the
+same directory, in the same conversation. Find it as the first one was
+found, and attach again.
+
 ## Errors
 
 Failures are JSON-RPC error objects, `{"code", "message", "data"?}`. The
@@ -1589,6 +1597,7 @@ too.
 | `loops/stop` | `loops` | none | `{"stopped": true}`: every [`/loop`](loops.md) is ended — what Ctrl-C at an empty prompt does between turns. `false` when there was none. The line saying so (`⏰ stopped 1 loop(s)`) is an `event/info` |
 | `session/typing` | `typing` | `{"typing": true}` | `{}`. Somebody has a line under way at this remote (`false`: no longer) |
 | [`session/stop`](#leaving-and-the-owner-leaving) | `stop` | none | The session ends, for everybody |
+| [`session/restart`](#leaving-and-the-owner-leaving) | `restart` | `{"force": false}` | The session ends for everybody, and is started again by the process that hosted it |
 
 - **`workers/list` and `workers/view` read through the session's worker
   tools**, as `/workers` does, and what its rules ask about is put to
@@ -1680,6 +1689,38 @@ nothing in the session. A remote that means to end it says so:
   the session lets go, `owner/status` reports `remote: false`, and an
   `initialize` fails with `-32011` (`the session is stopping`).
 
+A session that runs in the background can be started again where it is —
+on the atelier that is on disk now, which may be a newer one than the
+session was started as (see [When atelier is updated under
+it](sessions.md#when-atelier-is-updated-under-it)):
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `session/restart` | `{"force": false}` | `{"grace_ms": 2000}`: the session ends as `session/stop` ends one, and the process that hosted it starts a new one in its place, with the backend it was started with, in the conversation it holds and the mode it is in. What `/restart` sends from atelier's remote terminal. Advertised as `capabilities.restart` |
+
+- **Without `force` it is refused while something would be interrupted**:
+  `-32001`, with what in `data.running`, each as a few words — `["turn 4",
+  "1 background job"]`. A turn, a command, a background job, a subagent, a
+  worker, a background task of a Claude or Codex backend and a request
+  that waits for its answer count. With `"force": true` the session ends
+  all the same, as `session/stop` ends one.
+- **Every remote is sent `session/closed` with the reason `restarting`**,
+  the one that asked included, and its connection is closed. The new
+  process claims the session once the old one is gone: it is found as the
+  first was — its owner's record has another `pid` and another socket —
+  and takes remotes once `owner/status` reports `remote: true`. atelier's
+  remote terminal waits for that and attaches again by itself.
+- **`-32601` where nothing can start the session again**: a session that
+  runs in a terminal's own process (its `capabilities.restart` is
+  `false`), a remote that may only answer requests, an owner from before
+  the method. `-32002` on a connection that has not attached.
+
+A session whose program was replaced on disk says so to its terminals: an
+[`event/idle`](#eventidle) of kind `notice`, sent once to every remote
+that attached with `"terminal": true` and to each that attaches later,
+after what it is sent to [catch up](#catching-up). `owner/status` reports
+the version the session runs (`version`).
+
 When the session ends for its remotes, they are told and the connection is
 closed:
 
@@ -1687,6 +1728,7 @@ closed:
 |---|---|
 | `{"reason": "ended"}` | The owner quit |
 | `{"reason": "stopped", "by": "remote-2"}` | A remote ended the session with `session/stop`; `by` is that remote, as events name it. It is saved, and nobody has it: `atelier --continue` carries it on in a new one |
+| `{"reason": "restarting", "by": "remote-2"}` | A remote had the session started again with `session/restart`. Another process takes it, in the same directory and conversation: attach to that one |
 | `{"reason": "taken_over", "by": "pid 4188 on /dev/pts/5"}` | Another atelier took the session over; attach to that one, if it takes remotes |
 
 An owner that is killed says nothing: the connection just closes.

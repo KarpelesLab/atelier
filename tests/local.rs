@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -958,14 +958,14 @@ impl Drop for Term {
 /// The process that owns the session of `dir`, as the coordinator has it:
 /// its pid and what kind of process it is.
 #[cfg(all(tui, target_os = "linux"))]
-fn owner_of(bench: &Bench, dir: &Path) -> Option<(u32, String)> {
+fn owner_of(bench: &Bench, dir: &std::path::Path) -> Option<(u32, String)> {
     let listed = bench.run(&["manager", "--json"]);
     let listed: serde_json::Value = serde_json::from_str(&listed).ok()?;
     let dir = dir.canonicalize().ok()?;
     let session = listed["sessions"].as_array()?.iter().find(|s| {
         s["project"]
             .as_str()
-            .is_some_and(|project| Path::new(project) == dir)
+            .is_some_and(|project| std::path::Path::new(project) == dir)
     })?;
     Some((
         u32::try_from(session["pid"].as_u64()?).ok()?,

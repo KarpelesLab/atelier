@@ -327,7 +327,13 @@ fn stop_coordinator(dir: &Path) {
 /// environment or the real home leaking in, and its coordinator and
 /// sockets in a directory of the test's own.
 fn atelier(base_url: &str, cwd: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(BIN);
+    atelier_at(Path::new(BIN), base_url, cwd, args)
+}
+
+/// [`atelier`], of the program at `exe`: where a test installs one of its
+/// own.
+fn atelier_at(exe: &Path, base_url: &str, cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(cwd)
         .env("ATELIER_BASE_URL", base_url)
@@ -5715,4 +5721,312 @@ fn a_background_session_survives_its_terminal_hanging_up() {
     assert_eq!(back.exit(), 0);
     wait_until("the session's process to be gone", || !alive(host));
     assert!(ateliers_in(&dir).is_empty());
+}
+
+// ------------------------------------------- a session outlives its binary
+
+/// A session in the background outlives the atelier it was started from.
+/// Once the program on disk is another one, every terminal on the session
+/// is told, once — and so is one that attaches later — with what to do
+/// about it: `/restart`. That says what it would interrupt and does
+/// nothing, unless it is forced; then the process that hosts the session
+/// starts it again on the program that is installed, with the flags it had
+/// and in the conversation and the mode it was in, what it had started is
+/// stopped, and every terminal comes back to it by itself. A program is
+/// told the session is restarting, and finds it again where it was.
+#[test]
+fn a_background_session_is_told_of_a_newer_atelier_and_restarts_on_it() {
+    let mock = Mock::scripted(|n, body| {
+        let said = last_user(body);
+        match said.split_whitespace().last() {
+            _ if after_tool(body) => answer("started"),
+            Some(gate) if gate.starts_with("go-") => tool_calls(&[(
+                &format!("call_{n}"),
+                "bash",
+                json!({
+                    "command": format!(
+                        "echo $$ > job.pid; while [ ! -e {gate} ]; do sleep 0.02; done"
+                    ),
+                    "background": true,
+                }),
+            )]),
+            Some(word) => answer(&format!("re: {word}")),
+            None => answer("re"),
+        }
+    });
+    let dir = project("outlive");
+    let _managed = Managed(&dir);
+    // The atelier that is installed: a copy of this one, where the test
+    // can put another in its place.
+    let bin = dir.with_extension("home").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join("atelier");
+    std::fs::copy(BIN, &installed).unwrap();
+
+    let mut first = Term::spawn(atelier_at(&installed, &mock.base_url(), &dir, &[]));
+    first.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    let exe = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    assert_eq!(exe(host), installed);
+    first.line("say one");
+    first.wait_for("re: one");
+    wait_idle(&dir);
+    let before = Remote::connect(&dir).result("owner/status", json!({}));
+    assert!(before["conversation_id"].is_string(), "{before}");
+    assert_eq!(before["mode"], "yolo", "{before}");
+
+    // Another atelier is installed over it, as an update installs one: a
+    // new file, renamed into place. (It says it is a later version, and is
+    // this one for the rest.)
+    let newer = bin.join("atelier.new");
+    std::fs::write(
+        &newer,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'atelier 99.0.0 (a test)';;\n\
+             *) exec '{BIN}' \"$@\";;\nesac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&newer, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(&newer, &installed).unwrap();
+    let told = "atelier 99.0.0 is installed, and this session runs";
+    first.wait_for(told);
+    first.wait_for("/restart starts this session again on it, in the conversation it holds");
+
+    // A terminal that attaches later is told too, and a program is not
+    // (it reads `initialize`); nobody is told twice.
+    let mut second = Term::start(&mock, &dir, &[]);
+    second.wait_for("remote control of the session of pid");
+    second.wait_for(told);
+    let mut program = Remote::attach(&dir, false);
+    let hello = Remote::connect(&dir).result(
+        "initialize",
+        json!({"client": {"name": "test", "version": "1"}}),
+    );
+    assert_eq!(hello["capabilities"]["restart"], true, "{hello}");
+    thread::sleep(Duration::from_secs(5));
+    for (term, which) in [(&first, "first"), (&second, "second")] {
+        assert_eq!(term.raw().matches(told).count(), 1, "the {which} terminal");
+    }
+    assert!(
+        !program
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.to_string().contains("99.0.0")),
+        "a program was sent a line that is for terminals"
+    );
+
+    // Something is running, and the mode is another than it started in.
+    first.line("work go-job");
+    first.wait_for("started");
+    wait_idle(&dir);
+    wait_until("the job to say which process it is", || {
+        std::fs::read_to_string(dir.join("job.pid")).is_ok_and(|pid| pid.ends_with('\n'))
+    });
+    let job: u32 = std::fs::read_to_string(dir.join("job.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(job));
+    first.line("/mode auto-edit");
+    wait_until("the mode to be the one asked for", || {
+        Remote::connect(&dir).result("owner/status", json!({}))["mode"] == "auto-edit"
+    });
+
+    // A restart would interrupt the job: it says so, and nothing happens.
+    let refused = program.call("session/restart", json!({}));
+    assert_eq!(refused["error"]["code"], -32001, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["running"],
+        json!(["1 background job"]),
+        "{refused}"
+    );
+    second.line("/restart");
+    second.wait_for(
+        "not restarted: it would interrupt 1 background job. `/restart --force` restarts all \
+         the same",
+    );
+    second.line("/restart now");
+    second.wait_for("usage: /restart [--force]");
+    assert!(alive(host) && alive(job));
+    assert_eq!(background(&dir), host);
+
+    // Forced, it restarts: everybody is told, and the terminals come back.
+    second.line("/restart --force");
+    let closed = program.notification("session/closed");
+    assert_eq!(closed["reason"], "restarting", "{closed}");
+    let by = closed["by"].as_str().unwrap_or_default();
+    assert!(
+        by.starts_with("remote-") && by != format!("remote-{}", program.number),
+        "{closed}"
+    );
+    program.closed();
+    first.wait_for("the session is restarting (asked at remote ");
+    second.wait_for("the session is restarting: this terminal comes back to it by itself");
+    first.wait_for("── the session is back: atelier ");
+    second.wait_for("── the session is back: atelier ");
+    wait_until("the process that hosted it to be gone", || !alive(host));
+    wait_until("what it had started to be stopped", || !alive(job));
+    let again = background(&dir);
+    assert_ne!(again, host);
+    // On the program that is installed now, in the conversation and the
+    // mode it was in, with both terminals on it.
+    assert_eq!(exe(again), Path::new(BIN));
+    let mut asking = Remote::connect(&dir);
+    wait_until("both terminals to be back on the session", || {
+        asking.result("owner/status", json!({}))["remotes"] == 2
+    });
+    let after = asking.result("owner/status", json!({}));
+    assert_eq!(
+        after["conversation_id"], before["conversation_id"],
+        "{after}"
+    );
+    assert_eq!(after["mode"], "auto-edit", "{after}");
+    assert_eq!(after["kind"], "managed", "{after}");
+    let requests = mock.requests();
+    first.line("say two");
+    first.wait_for("re: two");
+    second.wait_for("re: two");
+    wait_idle(&dir);
+    let sent = mock.body(requests);
+    assert!(
+        sent.contains("say one") && sent.contains("re: one"),
+        "{sent}"
+    );
+    // It runs what is installed: there is nothing to tell any more.
+    thread::sleep(Duration::from_secs(5));
+    for term in [&first, &second] {
+        assert_eq!(term.raw().matches(told).count(), 1);
+    }
+
+    second.line("/stop");
+    assert_eq!(second.exit(), 0);
+    assert_eq!(first.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(again));
+    assert!(ateliers_in(&dir).is_empty());
+}
+
+/// A turn that runs is what a restart would interrupt, and it says which.
+/// Forced, the turn is stopped as `/stop` stops one, with the command it
+/// was running, and the session comes back in the conversation the turn
+/// was in, the terminals with it.
+#[test]
+fn a_forced_restart_interrupts_the_turn_that_runs() {
+    let mock = Mock::scripted(|n, body| {
+        if after_tool(body) {
+            return answer("finished");
+        }
+        let said = last_user(body);
+        match said.split_whitespace().last() {
+            Some("hold") => gated_bash(&format!("call_{n}")),
+            Some(word) => answer(&format!("re: {word}")),
+            None => answer("re"),
+        }
+    });
+    let dir = project("restart-turn");
+    let _managed = Managed(&dir);
+    let mut first = Term::start(&mock, &dir, &[]);
+    first.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    first.line("say one");
+    first.wait_for("re: one");
+    wait_idle(&dir);
+    let mut second = Term::start(&mock, &dir, &[]);
+    second.wait_for("remote control of the session of pid");
+    let held = Remote::connect(&dir).result("owner/status", json!({}))["conversation_id"].clone();
+
+    first.line("please hold");
+    wait_until("the command to start", || dir.join("started").exists());
+    second.line("/restart");
+    second.wait_for("not restarted: it would interrupt turn 2. `/restart --force` restarts");
+    assert_eq!(background(&dir), host);
+    assert!(alive(host));
+
+    second.line("/restart --force");
+    first.wait_for("── the session is back: atelier ");
+    second.wait_for("── the session is back: atelier ");
+    wait_until("the process that hosted it to be gone", || !alive(host));
+    let again = background(&dir);
+    assert_ne!(again, host);
+    // The command went with the turn: letting it go now changes nothing.
+    std::fs::write(dir.join("go"), "").unwrap();
+    let mut asking = Remote::connect(&dir);
+    wait_until("both terminals to be back on the session", || {
+        asking.result("owner/status", json!({}))["remotes"] == 2
+    });
+    let after = asking.result("owner/status", json!({}));
+    assert_eq!(after["conversation_id"], held, "{after}");
+    assert_eq!(after["busy"], false, "{after}");
+    let requests = mock.requests();
+    second.line("say two");
+    second.wait_for("re: two");
+    first.wait_for("re: two");
+    wait_idle(&dir);
+    let sent = mock.body(requests);
+    assert!(
+        sent.contains("say one") && sent.contains("please hold"),
+        "{sent}"
+    );
+    assert!(!first.text().contains("finished"), "{}", first.text());
+
+    first.line("/stop");
+    assert_eq!(first.exit(), 0);
+    assert_eq!(second.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(again));
+    assert!(ateliers_in(&dir).is_empty());
+}
+
+/// A session that runs in a terminal of its own is not started again from
+/// a front end: it says so in `initialize`, refuses `session/restart`, and
+/// `/restart` typed there, or at a terminal attached to it, says what to do
+/// instead. It is told of a newer atelier all the same, with that.
+#[test]
+fn a_session_in_its_own_terminal_is_restarted_by_hand() {
+    let mock = echo();
+    let dir = project("outlive-fg");
+    let bin = dir.with_extension("home").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join("atelier");
+    std::fs::copy(BIN, &installed).unwrap();
+    let mut owner = Term::spawn(atelier_at(
+        &installed,
+        &mock.base_url(),
+        &dir,
+        &["--foreground"],
+    ));
+    wait_owner(&dir, owner.pid());
+    owner.wait_for("/help for commands");
+
+    let mut program = Remote::connect(&dir);
+    let hello = program.result(
+        "initialize",
+        json!({"client": {"name": "test", "version": "1"}}),
+    );
+    assert_eq!(hello["capabilities"]["restart"], false, "{hello}");
+    let refused = program.call("session/restart", json!({"force": true}));
+    assert_eq!(refused["error"]["code"], -32601, "{refused}");
+    owner.line("/restart");
+    owner.wait_for("is not restarted from inside");
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session of pid");
+    remote.line("/restart --force");
+    remote.wait_for("this session is not restarted from here");
+    assert!(alive(owner.pid()));
+
+    // Another build of the same version takes its place on disk.
+    let newer = bin.join("atelier.new");
+    std::fs::copy(BIN, &newer).unwrap();
+    std::fs::rename(&newer, &installed).unwrap();
+    let told = "has been installed since this session started: quit and start `atelier \
+                --continue`";
+    owner.wait_for(told);
+    remote.wait_for(told);
+
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
 }

@@ -19,7 +19,7 @@ use std::sync::mpsc::Sender;
 
 use serde_json::{Value, json};
 
-use super::{PROMPT, Renderer, TuiUi, build_status};
+use super::{Front, PROMPT, Renderer, TuiUi, build_status};
 use crate::agent::{Approval, Session};
 use crate::events;
 use crate::own::remote::{self, Answered, Asked, Held, Inbound, Snapshot};
@@ -65,6 +65,74 @@ pub(super) fn snapshot(session: &Session) -> Snapshot {
 
 pub(super) fn publish(session: &Session) {
     remote::publish(|| snapshot(session));
+}
+
+/// How often a session looks at whether the atelier on disk is still the
+/// one it runs.
+const OUTLIVED_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A session outlives the program it was started from: atelier updates
+/// itself, or is installed again, while the session goes on. Once the
+/// program on disk is another one than this process runs, every front end
+/// is told — those there now, and each terminal that attaches later —
+/// with what to do about it: `/restart` where the session runs in the
+/// background, quitting and starting again where it runs in a terminal.
+/// Looked at between turns, now and then.
+pub(super) fn outlived(r: &mut Renderer) -> std::io::Result<()> {
+    let now = std::time::Instant::now();
+    if r.outlived
+        .is_some_and(|at| now.duration_since(at) < OUTLIVED_CHECK)
+    {
+        return Ok(());
+    }
+    r.outlived = Some(now);
+    let Some(what) = crate::update::replaced() else {
+        return Ok(());
+    };
+    let text = match r.front {
+        Front::Managed => format!(
+            "{what}: /restart starts this session again on it, in the conversation it holds \
+             (/restart --force when something is running)"
+        ),
+        Front::Terminal | Front::Repl => format!(
+            "{what}: quit and start `atelier --continue` to go on with this conversation on it"
+        ),
+    };
+    remote::standing(&text);
+    match r.front {
+        Front::Managed => {}
+        Front::Repl => eprintln!("{text}"),
+        Front::Terminal => {
+            r.push_line(format!("! {text}"), true);
+            r.refresh()?;
+        }
+    }
+    Ok(())
+}
+
+/// `/restart`, as a line of the session's: `None` when `line` is another
+/// one, whether it is forced, or what is wrong with it.
+pub(super) fn restart_asked(line: &str) -> Option<Result<bool, String>> {
+    let mut words = line.split_whitespace();
+    if words.next() != Some("/restart") {
+        return None;
+    }
+    Some(match (words.next(), words.next()) {
+        (None, _) => Ok(false),
+        (Some("--force" | "-f" | "force"), None) => Ok(true),
+        _ => Err("usage: /restart [--force]".to_string()),
+    })
+}
+
+/// `/restart` where the session is hosted in the background: have the
+/// host start it again on the atelier that is installed, in the
+/// conversation it holds. `by`: the remote that asked. Agreed to, the
+/// session is on its way out (`own::yielding`); the error says why it was
+/// not — something would be interrupted, and it was not forced.
+pub(super) fn restart(session: &Session, by: Option<u64>, force: bool) -> Result<(), String> {
+    // Where it goes on from is what the session holds now.
+    publish(session);
+    remote::restart(by, force).map_err(|failure| failure.message)
 }
 
 /// How often a session with no terminal looks at whether it has been left

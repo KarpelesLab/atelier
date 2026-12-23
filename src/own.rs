@@ -337,6 +337,10 @@ pub enum Start {
 /// it was asked to end instead (`/stop` at one of its front ends), when it
 /// has.
 pub fn taken_over_line(by: &str) -> String {
+    if restarting() {
+        let by = by.replace("remote-", "remote ");
+        return format!("this session is restarting (/restart at {by}).");
+    }
     if stopped() && by == IDLE {
         return "this session ended by itself: nobody was attached to it and nothing ran in it \
                 for as long as `[session] idle_exit` allows."
@@ -566,6 +570,40 @@ mod imp {
     /// than taken over: [`yielding`] says by whom either way.
     pub(crate) fn stopped() -> bool {
         owner().is_some_and(|hub| hub.stopped())
+    }
+
+    /// Whether this process's session is on its way out to be started
+    /// again (`/restart`): it was asked to end, and [`restarted`] starts
+    /// the next one.
+    pub(crate) fn restarting() -> bool {
+        owner().is_some_and(|hub| hub.restarting())
+    }
+
+    /// Have `hook` start this process's session again when it is asked to
+    /// restart: for the process that hosts a session in the background.
+    /// Without one, a session cannot be restarted from a front end.
+    #[cfg_attr(not(tui), allow(dead_code))]
+    pub(crate) fn on_restart(hook: impl Fn() + Send + Sync + 'static) {
+        if let Some(hub) = owner() {
+            hub.on_restart(Box::new(hook));
+        }
+    }
+
+    /// The session has let go: start it again if that is why it did
+    /// ([`on_restart`]).
+    #[cfg_attr(not(tui), allow(dead_code))]
+    pub(crate) fn restarted() {
+        if let Some(hub) = owner() {
+            hub.restarted();
+        }
+    }
+
+    /// Where a session that is started again goes on from: the
+    /// conversation this one holds, if it has one, and the mode it is in,
+    /// as it last said them.
+    #[cfg_attr(not(tui), allow(dead_code))]
+    pub(crate) fn resume_point() -> (Option<String>, Option<String>) {
+        owner().map_or((None, None), |hub| hub.resume_point())
     }
 
     /// A lightweight probe without attaching or receiving history.
@@ -1176,6 +1214,9 @@ mod imp {
         false
     }
     pub(crate) fn stopped() -> bool {
+        false
+    }
+    pub(crate) fn restarting() -> bool {
         false
     }
     pub fn relay(_: &Live) -> Result<u8> {

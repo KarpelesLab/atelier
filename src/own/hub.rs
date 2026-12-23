@@ -298,6 +298,12 @@ enum Running {
     Busy,
 }
 
+/// A notice that stands, as a remote is sent it: one of the session's own
+/// between two turns.
+fn standing(text: &str) -> String {
+    notification("event/idle", json!({ "kind": "notice", "text": text }))
+}
+
 fn busy(running: Running) -> Failure {
     match running {
         Running::Turn(turn) => Failure {
@@ -414,6 +420,9 @@ pub(super) struct Hub {
     record: Record,
     socket: Option<PathBuf>,
     state: Mutex<State>,
+    /// Held while the session is started again ([`Hub::restarted`]): the
+    /// exit that does not wait for the session waits for that.
+    relaunch: Mutex<()>,
 }
 
 /// A program can share pending questions and approvals while keeping
@@ -474,6 +483,17 @@ struct State {
     missed: VecDeque<(Instant, Value)>,
     /// `[session] idle_exit`, while it is set ([`Hub::unattended`]).
     unattended: Option<Unattended>,
+    /// The session was asked to restart (`session/restart`): it lets go
+    /// as one that was asked to end, and whoever hosts it starts it again
+    /// ([`Hub::on_restart`]).
+    restarting: bool,
+    /// How the process that hosts the session starts it again, where it
+    /// can: called once the session has let go, or could not in time.
+    on_restart: Option<Arc<Hook>>,
+    /// Something about the session that stays true and that every
+    /// terminal on it is to be told: those attached when it is found out,
+    /// and each that attaches later ([`Hub::standing`]).
+    standing: Option<String>,
 }
 
 /// A session that ends itself once nobody has used it for a time: what its
@@ -634,6 +654,7 @@ impl Hub {
             record,
             socket: path,
             state: Mutex::new(State::default()),
+            relaunch: Mutex::new(()),
         });
         if let Some(listener) = listener {
             let accepting = Arc::clone(&hub);
@@ -765,6 +786,22 @@ impl Hub {
                 let grace = super::YIELD_GRACE.as_millis() as u64;
                 remote.respond(id, json!({ "grace_ms": grace }));
                 self.yield_to(&origin(Some(remote.id())), true);
+                return Ok(Accepted::Later);
+            }
+            // A front end has the session started again by the process
+            // that hosts it — on the program that is installed now, in the
+            // conversation it holds: refused while something would be
+            // interrupted, unless it is forced.
+            "session/restart" => {
+                if *attached != Sharing::Full {
+                    return Err(Failure::new(code::NOT_INITIALIZED, "initialize first"));
+                }
+                let grace = super::YIELD_GRACE.as_millis() as u64;
+                let by = origin(Some(remote.id()));
+                self.restart(&by, params["force"] == true, false, || {
+                    // Answered before the session closes on everybody.
+                    remote.respond(id, json!({ "grace_ms": grace }));
+                })?;
                 return Ok(Accepted::Later);
             }
             "initialize" => return self.attach(remote, attached, id, params),
@@ -1038,6 +1075,7 @@ impl Hub {
                     "loops": full,
                     "typing": full,
                     "stop": full,
+                    "restart": full && state.on_restart.is_some(),
                 },
                 "shared": {
                     "remote": remote.id(),
@@ -1078,6 +1116,11 @@ impl Hub {
         if terminal {
             for line in state.take_missed() {
                 remote.send(&line);
+            }
+            // And what stays true of the session, which those who were
+            // attached when it was found out were told then.
+            if let Some(text) = &state.standing {
+                remote.send(&standing(text));
             }
         }
         state.remotes.insert(remote.id(), Arc::clone(remote));
@@ -1247,7 +1290,11 @@ impl Hub {
     /// the remotes, wake the interface, and end the process if it has not
     /// ended by itself in a while.
     fn let_go(self: &Arc<Self>, hooks: Vec<Arc<Hook>>, by: &str, stopped: bool) {
-        let reason = if stopped { "stopped" } else { "taken_over" };
+        let reason = match (lock(&self.state).restarting, stopped) {
+            (true, _) => "restarting",
+            (false, true) => "stopped",
+            (false, false) => "taken_over",
+        };
         self.close_remotes(reason, Some(by));
         for hook in hooks {
             hook();
@@ -1272,6 +1319,8 @@ impl Hub {
             if stopped {
                 super::takeover::stop_own();
             }
+            // One that was to restart does, from where it got to.
+            hub.restarted();
             // A script's run was cut short, and should hear of it; the
             // others ended as on a quit.
             let status = match hub.record.kind {
@@ -1280,6 +1329,154 @@ impl Hub {
             };
             std::process::exit(status.into());
         });
+    }
+
+    /// Have `hook` start the session again when it is asked to restart
+    /// (`session/restart`): by a process that hosts a session in the
+    /// background, which is the kind that can — the hook runs once the
+    /// session has let go, in this process's last moments.
+    pub(super) fn on_restart(&self, hook: Hook) {
+        lock(&self.state).on_restart = Some(Arc::new(hook));
+    }
+
+    /// Whether the session is on its way out to be started again.
+    pub(super) fn restarting(&self) -> bool {
+        lock(&self.state).restarting
+    }
+
+    /// The conversation the session holds, if it has one, and its mode, as
+    /// last published: where one started in its place goes on from.
+    pub(super) fn resume_point(&self) -> (Option<String>, Option<String>) {
+        let state = lock(&self.state);
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        (
+            text(&state.snapshot.status["conversation_id"]),
+            text(&state.snapshot.describe["mode"]),
+        )
+    }
+
+    /// The session has let go, and was to restart: start it again
+    /// ([`on_restart`](Self::on_restart)). Once, whoever gets here first —
+    /// the session's own way out, or the exit that does not wait for it.
+    pub(super) fn restarted(&self) {
+        // Whoever comes second waits until the first has started it.
+        let _one = lock(&self.relaunch);
+        let hook = {
+            let mut state = lock(&self.state);
+            if !state.restarting {
+                return;
+            }
+            state.on_restart.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// What a restart now would interrupt, each as a few words: a turn, a
+    /// command, what the session started and is still running, a request
+    /// that waits for its answer. `within`: asked by the session's own
+    /// loop, in the command that asks — which is not one it interrupts.
+    fn would_interrupt(&self, within: bool) -> Vec<String> {
+        let status = self.status();
+        let count = |what: &str| status[what].as_u64().unwrap_or(0);
+        let many = |n: u64, one: &str, more: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {more}")),
+        };
+        let state = lock(&self.state);
+        let running = match state.running {
+            Some(Running::Turn(turn)) => Some(format!("turn {turn}")),
+            Some(Running::Busy) if within => None,
+            Some(Running::Busy) => Some("a command".to_string()),
+            None if state.turn => Some("a turn".to_string()),
+            None => None,
+        };
+        let background = state.snapshot.status["background"].as_u64().unwrap_or(0);
+        let asked = state.pending.len() as u64;
+        [
+            running,
+            many(count("jobs"), "background job", "background jobs"),
+            many(count("agents"), "subagent", "subagents"),
+            many(count("workers"), "worker", "workers"),
+            many(
+                background,
+                "background task of the backend",
+                "background tasks of the backend",
+            ),
+            many(
+                asked,
+                "request waiting for an answer",
+                "requests waiting for an answer",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// `by` asks for the session to be started again by the process that
+    /// hosts it. Refused where nothing can do that, and — unless `force`
+    /// — while something would be interrupted, with what
+    /// (`data.running`). Otherwise `agreed` is called, and the session
+    /// lets go as one that was asked to end: every front end is told it
+    /// is restarting, and the host starts it again once it has. `within`:
+    /// see [`would_interrupt`](Self::would_interrupt).
+    pub(super) fn restart(
+        self: &Arc<Self>,
+        by: &str,
+        force: bool,
+        within: bool,
+        agreed: impl FnOnce(),
+    ) -> Result<(), Failure> {
+        if lock(&self.state).on_restart.is_none() {
+            return Err(Failure::new(
+                rpc::code::METHOD_NOT_FOUND,
+                "only a session that runs in the background restarts itself: this one is \
+                 restarted where it runs, by quitting it and starting atelier again",
+            ));
+        }
+        let running = self.would_interrupt(within);
+        if !force && !running.is_empty() {
+            return Err(Failure {
+                code: code::TURN_RUNNING,
+                message: format!(
+                    "not restarted: it would interrupt {}. Ask again with force to restart \
+                     all the same, or once that is over",
+                    running.join(", ")
+                ),
+                data: Some(json!({ "running": running })),
+            });
+        }
+        let hooks = {
+            let mut state = lock(&self.state);
+            if state.yielding.is_some() || state.closing {
+                return Err(Failure::new(code::NO_REMOTE, "the session is ending"));
+            }
+            agreed();
+            state.yielding = Some(by.to_string());
+            state.stopped = true;
+            state.restarting = true;
+            state.on_yield.clone()
+        };
+        self.let_go(hooks, by, true);
+        Ok(())
+    }
+
+    /// `text` stays true of the session from now on (the program it runs
+    /// has been replaced on disk): every terminal on it is told now, and
+    /// each that attaches later is told as it does.
+    pub(super) fn standing(&self, text: &str) {
+        let targets = {
+            let mut state = lock(&self.state);
+            state.standing = Some(text.to_string());
+            state.targets(true)
+        };
+        let line = standing(text);
+        for remote in targets {
+            remote.send(&line);
+        }
     }
 
     /// Tell the remotes the session is over for them, and let them go.

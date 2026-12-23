@@ -269,8 +269,65 @@ atelier — remote control of the session of pid 4021
   idle_exit`](#when-it-ends-by-itself) has it end once it has been left
   alone for a time you choose.
 
-After an update, a session that is running goes on as the version it was
-started as; `/stop`, then `atelier --continue`, restarts it as the new one.
+#### When atelier is updated under it
+
+A session that is running goes on as the program it was started as: an
+update — atelier's own, or one you install — replaces the file on disk,
+not the process. The session notices, between two turns and within a few
+seconds, and says so at every terminal on it, once, and at each terminal
+that attaches later:
+
+```text
+! atelier 0.9.0 is installed, and this session runs 0.8.2: /restart starts this session again on it, in the conversation it holds (/restart --force when something is running)
+```
+
+When the version is the same — a build from source, say — it is `another
+build of atelier 0.8.2 has been installed since this session started`.
+What is watched is the file the session's process was started from: an
+installation that puts the new program somewhere else is not seen, and
+`/restart` then starts the one it was started from again.
+
+**`/restart`**, at any terminal on the session, starts it again, update or
+no update:
+
+- **The session is saved and ends as `/stop` ends one** — its servers,
+  background jobs and subagents stop — and the process that hosted it
+  starts a new one in its place: the program that is on disk now, in the
+  same directory and environment, with the backend it was started with
+  (`--claude`, `--codex`, `--local`), in the conversation the session
+  holds and the mode it is in — the ones `/resume`, `/new` or `/mode` left
+  it with, not the ones it started with.
+- **Every terminal on it comes back to it by itself.** Each says `the
+  session is restarting: this terminal comes back to it by itself · Ctrl-C
+  leaves instead`, keeps what it shows, and attaches to the new process as
+  soon as its session is up: `── the session is back: atelier 0.9.0, pid
+  5120 ──`. That takes as long as a start takes. A terminal gives up when
+  no process has taken the session ten seconds after the old one is gone,
+  or when the session is not up within a minute; it then says what the new
+  process had to say for itself, and that `atelier --continue` starts the
+  session in the conversation it held. A program attached to the session
+  is told it is restarting ([`session/closed`](protocol.md#sessionclosed))
+  and finds it again where it found it.
+- **It does nothing while something would be interrupted, and says what**:
+  `not restarted: it would interrupt turn 4, 1 background job. `/restart
+  --force` restarts all the same; otherwise ask again once that is over`.
+  A turn, a command, a background job, a subagent, a
+  [worker](worker-review.md), a background task of a Claude or Codex
+  backend, and a question or an approval that waits for its answer all
+  count.
+- **`/restart --force` restarts all the same.** The turn is stopped as
+  `/stop` stops one, and so is everything else; a session that cannot let
+  go within two seconds ends where it is, and the new one holds the
+  conversation as it was last saved. A message sent to the turn that the
+  turn had not taken is lost with it; a command typed behind the turn at a
+  terminal waits there, and runs in the session that comes back.
+
+The [Manager agent](manager.md) restarts the same way, and what comes back
+is the Manager agent. A session that runs [in a terminal's own
+process](#in-the-terminals-own-process---foreground) is not restarted from
+inside: it is told of the newer atelier with what to do instead (`quit and
+start `atelier --continue` to go on with this conversation on it`), and
+`/restart` there says the same.
 
 #### When it ends by itself
 
@@ -425,9 +482,11 @@ Fixed the off-by-one in `parser::nested`.
   leaves echo on; a password is read without).
 - **Slash commands run in the owner**, where the session and its settings
   live: `/model`, `/mode`, `/compact`, `/new`, `/mcp add`, `/agents`, a
-  custom command — each changes the one session, for both terminals. Four
+  custom command — each changes the one session, for both terminals. Five
   are the terminal's own: `/quit` (also `/exit`, `/detach`, Ctrl-D) leaves
-  the remote and nothing else; `/stop` ends the session; `/config` is the
+  the remote and nothing else; `/stop` ends the session; `/restart` has a
+  session in the background [started again](#when-atelier-is-updated-under-it);
+  `/config` is the
   settings screen on the remote's own terminal, showing the owner's
   settings and saving where the owner's screen saves (its auto-approve row
   switches the session's mode, as `/mode yolo` does, and writes no file);

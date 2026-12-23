@@ -386,6 +386,101 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
 #[cfg(tui)]
 const ATTENDED: &str = "--attended";
 
+/// The host's own flag, with a pid: it takes the place of the host of
+/// that pid, which let go of the session to be started again
+/// ([`relaunch`]), and claims the session once that one is gone.
+#[cfg(tui)]
+const AFTER: &str = "--after";
+
+/// How long a host that takes another's place waits for it to be gone: as
+/// long as one that cannot let go is given before it ends where it is,
+/// and then some.
+#[cfg(tui)]
+const AFTER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait for the host `pid`, which is on its way out, to be gone and the
+/// session of `root` to be nobody's — or for [`AFTER_PATIENCE`].
+#[cfg(tui)]
+fn wait_out(pid: u32, root: &Path) {
+    let deadline = std::time::Instant::now() + AFTER_PATIENCE;
+    let held = || {
+        own::alive(pid)
+            || own::find(root)
+                .ok()
+                .flatten()
+                .is_some_and(|live| live.record.pid == pid)
+    };
+    while held() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Start the session of `root` again in a new host, on the atelier that
+/// is installed now: for a host whose session was asked to restart and has
+/// let go (see `own::on_restart`). `flags` are the session's flags this
+/// host was started with; the new one is given them with the conversation
+/// this session holds in place of the one they named, and the mode it is
+/// in — what `/resume`, `/new` or `/mode` changed since is what is carried
+/// on. Nobody is there to show what it says while starting, or to be
+/// asked: as when Manager starts one.
+#[cfg(tui)]
+fn relaunch(root: &Path, flags: &[String]) {
+    let (conversation, mode) = own::resume_point();
+    let args = crate::cli::parse(flags).map(|mut cli| {
+        cli.saved = conversation.map(|id| (id, false));
+        cli.resume = false;
+        cli.live = None;
+        if let Some(mode) = mode.and_then(|m| crate::permissions::Mode::parse(&m).ok()) {
+            cli.mode = Some(mode);
+        }
+        let mut args = vec![AFTER.to_string(), std::process::id().to_string()];
+        args.extend(cli.session_args());
+        args
+    });
+    let started = args.map_err(anyhow::Error::msg).and_then(|args| {
+        // The program that is installed now, not the one this process
+        // has been since before it was replaced.
+        let exe = match crate::update::started_exe() {
+            Some(exe) => exe,
+            None => crate::app::helper_exe()?,
+        };
+        spawn_as(&exe, root, &args, false)
+    });
+    match started {
+        // On its own from here: it outlives this process. What it writes
+        // while starting stays where it is, for a terminal that waits for
+        // the session and has to say why none came ([`restart_said`]);
+        // the next start takes the file away.
+        Ok((child, log)) => {
+            drop(child);
+            std::mem::forget(log);
+        }
+        Err(e) => eprintln!("atelier: the session could not be started again: {e:#}"),
+    }
+}
+
+/// What the host that was to take the place of the host `pid` wrote while
+/// it started (see [`relaunch`]): why no session came, when none did. Its
+/// last lines, for a terminal that waited for it.
+#[cfg(tui)]
+pub(crate) fn restart_said(pid: u32) -> Option<String> {
+    let dir = coord::runtime_dir()?;
+    let prefix = format!("host-{pid}-");
+    let mut said = String::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".log"))
+        {
+            said.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+        }
+    }
+    let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+    let last = &lines[lines.len().saturating_sub(6)..];
+    (!last.is_empty()).then(|| last.join("\n"))
+}
+
 /// One line to whoever started this process.
 #[cfg(tui)]
 fn tell(message: Value) -> std::io::Result<()> {
@@ -402,9 +497,17 @@ fn host_main(args: &[String]) -> u8 {
         [first, rest @ ..] if first == ATTENDED => (true, rest),
         _ => (false, args),
     };
+    let (after, args) = match args {
+        [first, pid, rest @ ..] if first == AFTER => (pid.parse::<u32>().ok(), rest),
+        _ => (None, args),
+    };
     // The session of the Manager agent's directory is the Manager agent.
     agent::host_here();
-    match crate::app::finish(host(args, attended)) {
+    let ended = crate::app::finish(host(args, attended, after));
+    // It let go to be started again (`/restart`): what it started is
+    // stopped and the session is nobody's, so the next host can have it.
+    own::restarted();
+    match ended {
         Ok(()) => 0,
         // Said on stdout, which whoever started this reads; once the
         // session was up nobody does, and losing a front end does not end
@@ -415,6 +518,11 @@ fn host_main(args: &[String]) -> u8 {
                 None => json!({ "error": format!("{e:#}") }),
             };
             let _ = tell(message);
+            // Nobody reads that of a host that takes another's place:
+            // said where the terminals that wait for it look.
+            if after.is_some() {
+                eprintln!("the session could not be started again: {e:#}");
+            }
             crate::headless::EXIT_ERROR
         }
     }
@@ -524,7 +632,7 @@ impl crate::agent::Ui for Startup {
 /// that waits to show the session, and is gone for good if it goes before
 /// the session is up.
 #[cfg(tui)]
-fn host(args: &[String], attended: bool) -> Result<()> {
+fn host(args: &[String], attended: bool, after: Option<u32>) -> Result<()> {
     let cli = crate::cli::parse(args).map_err(anyhow::Error::msg)?;
     ensure!(
         cli.print.is_none()
@@ -555,6 +663,9 @@ fn host(args: &[String], attended: bool) -> Result<()> {
         None => eprintln!("{line}"),
     };
     let root = std::env::current_dir()?;
+    if let Some(pid) = after {
+        wait_out(pid, &root);
+    }
     let took_over = match own::start(&root, own::Kind::Managed, cli.live, false)? {
         own::Start::Go { took_over } => {
             // The session that ran here before ended by itself: said to
@@ -573,6 +684,9 @@ fn host(args: &[String], attended: bool) -> Result<()> {
                     }
                 ));
             }
+            // This session can be started again from a front end.
+            let (root, flags) = (root.clone(), args.to_vec());
+            own::on_restart(move || relaunch(&root, &flags));
             took_over
         }
         // Somebody else got there first: the starter looks again.
@@ -740,16 +854,27 @@ fn spawn(
     args: &[String],
     attended: bool,
 ) -> Result<(std::process::Child, Option<Log>)> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
     ensure!(
         !coord::disabled(),
         "coordinator disabled by {}",
         coord::ENV_DISABLE
     );
+    spawn_as(&crate::app::helper_exe()?, project, args, attended)
+}
+
+/// [`spawn`], of the atelier at `exe`.
+#[cfg(tui)]
+fn spawn_as(
+    exe: &Path,
+    project: &Path,
+    args: &[String],
+    attended: bool,
+) -> Result<(std::process::Child, Option<Log>)> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
     let dir = std::path::absolute(coord::runtime_dir().context("no coordinator directory")?)?;
     let (log, stderr) = Log::create(&dir).unzip();
-    let mut cmd = Command::new(crate::app::helper_exe()?);
+    let mut cmd = Command::new(exe);
     cmd.args(["manager", "--host"]);
     if attended {
         cmd.arg(ATTENDED);

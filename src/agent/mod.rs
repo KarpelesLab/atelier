@@ -450,6 +450,10 @@ const HELP: &[(&str, &str)] = &[
         "/stop",
         "end the session, with its turn, jobs and agents; it is saved",
     ),
+    (
+        "/restart [--force]",
+        "start a session in the background again on the atelier\nthat is installed now, in the same conversation",
+    ),
 ];
 
 /// Interpret one line of input: run it if it is a slash command (rendering
@@ -548,6 +552,14 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
                 return Dispatch::Quit;
             }
         }
+        // (A session in the background is started again by the process
+        // that hosts it, on the atelier that is installed now, and its
+        // terminals come back to it: that `/restart` does not get here.)
+        "/restart" => ui.info(
+            "this session runs where it was started, and is not restarted from inside: to run \
+             the atelier that is installed now, quit and start `atelier --continue`, which \
+             picks this conversation up",
+        ),
         "/help" => {
             for l in help_lines() {
                 ui.info(&l);

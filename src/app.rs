@@ -79,6 +79,8 @@ pub fn run(args: &[String]) -> Result<u8> {
     if args.first().map(String::as_str) == Some(sandbox::HELPER) {
         return Ok(sandbox::helper_main(&args[1..]));
     }
+    // Which program this is, before an update can replace it on disk.
+    update::note_started();
     // Anywhere among the options (what follows a bare `--` is a prompt).
     if args
         .iter()

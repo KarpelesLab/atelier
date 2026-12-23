@@ -125,8 +125,8 @@ mod workers;
 /// user leaves — and then the last line says that the session goes on, how
 /// to come back to it and how to end it.
 pub fn remote(live: &crate::own::Live) -> Result<u8> {
-    if client::attend(live)? {
-        eprintln!("{}", left_line(live));
+    if let Some(live) = client::attend(live)? {
+        eprintln!("{}", left_line(&live));
     }
     Ok(0)
 }
@@ -436,6 +436,21 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
                 TuiUi { r: &mut r }.info(&format!("{e:#}").replace(char::is_control, " "));
             }
             agent::Dispatch::Handled
+        } else if front == Front::Managed
+            && let Some(asked) = host::restart_asked(&trimmed)
+        {
+            // The process that hosts the session starts it again (a
+            // terminal attached to it asks its owner directly, turn or no
+            // turn: this is for whatever else sends the line). Agreed to,
+            // the session is on its way out: seen at the top of the loop.
+            let by = match &from {
+                From::Remote(asked) => Some(asked.remote),
+                From::Typed | From::Session | From::Steered(_) => None,
+            };
+            if let Err(why) = asked.and_then(|force| host::restart(&session, by, force)) {
+                TuiUi { r: &mut r }.info(&why);
+            }
+            agent::Dispatch::Handled
         } else {
             let mut ui = TuiUi { r: &mut r };
             agent::dispatch(&mut session, &trimmed, &mut ui)
@@ -717,6 +732,8 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
                     remote::event("info", || events::text(&line));
                 }
             }
+            // The atelier on disk is no longer the one this session runs.
+            host::outlived(r)?;
             if heard
                 && let Some(notice) = crate::update::take_notice().or_else(crate::own::take_notice)
             {
@@ -1479,6 +1496,9 @@ struct Renderer {
     /// said of a `[session] idle_exit` that is no time (see
     /// [`host::unattended`]).
     unattended: (Option<Instant>, Option<String>),
+    /// When the session last looked at whether the atelier on disk is
+    /// still the one it runs (see [`host::outlived`]).
+    outlived: Option<Instant>,
     /// The full screen of this terminal's that is up: the keys are its
     /// own, and nothing is drawn under it (see [`screen`]).
     screen: Option<screen::Up>,
@@ -1511,6 +1531,7 @@ impl Renderer {
             turn_error: None,
             greeting: Vec::new(),
             unattended: (None, None),
+            outlived: None,
             screen: None,
             settings: None,
         }
