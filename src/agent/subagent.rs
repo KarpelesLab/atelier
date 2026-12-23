@@ -112,7 +112,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{Approval, Session, Ui, approvals};
+use super::{Approval, Session, Ui, approvals, jobs};
 use crate::agents::{self, Agent, Isolation, TASK_TOOL};
 use crate::context;
 use crate::hooks::{self, Hooks};
@@ -1054,6 +1054,18 @@ impl Session {
         let roster = self.background.roster();
         self.usage_out += roster.take_tokens_out();
         roster
+    }
+
+    /// The session is ending, and nobody will look in on it again — a
+    /// headless run past its last prompt, a served session whose client is
+    /// leaving. Stop its background agents, as dropping the session would,
+    /// give them as long to wind down, and show `ui` what there is left to
+    /// show: how each ended, and what the approval reviewer decided about
+    /// their calls since the last look — verdicts that would otherwise be
+    /// in the audit log and nowhere else.
+    pub fn close_background(&mut self, ui: &mut dyn Ui) {
+        self.background.close();
+        jobs::announce(&self.roster(), &self.root, ui);
     }
 
     /// A session for one run of `agent`, reporting through `link`, working

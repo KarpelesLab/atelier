@@ -988,6 +988,11 @@ impl Server {
             self.shared.wire.fail(id, failure);
             return false;
         }
+        // What the background agents still have to show — how they ended,
+        // the approval reviewer's verdicts on their calls — goes out ahead
+        // of the answer: after it the client has stopped listening.
+        let mut ui = ServeUi::new(&self.shared, &self.session, Scope::Idle);
+        self.session.close_background(&mut ui);
         self.shared.wire.respond(id, json!({}));
         true
     }

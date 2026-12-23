@@ -576,7 +576,11 @@ written the way it writes:
 
 Exit cleanly: the session is closed (`session_end` hooks run), `bash`
 background jobs are stopped, and the process exits with status 0 after
-answering `{}`.
+answering `{}`. [Background subagents](agents.md#in-the-background) are
+stopped before the answer, and given up to 3 seconds to wind down: what
+they leave to be shown — the approval reviewer's verdicts on their calls,
+the line saying how each ended — is sent as [`event/idle`](#eventidle)
+ahead of the `{}`.
 
 Params: `{"force": false}` (optional).
 

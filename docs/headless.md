@@ -77,7 +77,7 @@ don't know: the set will grow.
 | `tool_end` | `name`, `ok`, `output`, `truncated`? | A tool finished; `ok` is false for an error result. `output` is cut to 16 KiB, with `"truncated": true` when it was |
 | `question` | `id`, `question`, `options`, `multi_select`, `allow_other` | The model asked the user something (the [`ask` tool](tools.md#ask)) and the run is waiting for an `answer` line on stdin. Only with `--input-format stream-json`; see [Questions](#questions) |
 | `file_change` | `tool`, `path`, `relative_path`?, `kind`, `diff`?, `added`?, `removed`?, `truncated`?, `binary`? | A tool (`write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit`) wrote, created or deleted a file — sent after the write, between that call's `tool_start` and `tool_end`, and not at all for a call that was refused or failed. `kind` is `created`, `modified` or `deleted`; `diff` is the change as a unified diff (capped at 64 KiB, `"truncated": true` when cut or when the file is too large to compare; none for a `"binary": true` file). Files changed by `bash` are not reported. The same payload as [`event/file_change`](protocol.md#eventfile_change), which has the details |
-| `approval` | `tool`, `arguments`, `decision`, `by`?, `risk`?, `reason`? | A tool call needed approval. Without `by`: the run itself refused it, there being nobody to ask — `decision` is `"denied"`, and a `tool_end` with `ok: false` follows, without a `tool_start`. With `"by": "reviewer"`: the [approval reviewer](permissions.md#the-approval-reviewer)'s verdict, with its `reason` and (when it gave a valid verdict) its `risk` (`low`, `medium`, `high`, `critical`) — `decision` is `"allowed"` (the call runs: `tool_start` follows), `"denied"` (`tool_end` with `ok: false` follows) or `"escalated"` (the reviewer left the call open or gave no usable verdict; the `"denied"` event without `by` follows). The verdict on a call of a [background subagent](agents.md#nobody-is-asked) comes after an `info` event naming the agent (`⤷ the background agent general agent-1 asked to run:`), when the run next looks at its agents — between two steps, or as a turn ends — so it can trail the call it judged, and nothing of that call follows it: a subagent's calls are not streamed |
+| `approval` | `tool`, `arguments`, `decision`, `by`?, `risk`?, `reason`? | A tool call needed approval. Without `by`: the run itself refused it, there being nobody to ask — `decision` is `"denied"`, and a `tool_end` with `ok: false` follows, without a `tool_start`. With `"by": "reviewer"`: the [approval reviewer](permissions.md#the-approval-reviewer)'s verdict, with its `reason` and (when it gave a valid verdict) its `risk` (`low`, `medium`, `high`, `critical`) — `decision` is `"allowed"` (the call runs: `tool_start` follows), `"denied"` (`tool_end` with `ok: false` follows) or `"escalated"` (the reviewer left the call open or gave no usable verdict; the `"denied"` event without `by` follows). The verdict on a call of a [background subagent](agents.md#nobody-is-asked) comes after an `info` event naming the agent (`⤷ the background agent general agent-1 asked to run:`), when the run next looks at its agents — between two steps, or as a turn ends — so it can trail the call it judged, and nothing of that call follows it: a subagent's calls are not streamed. Verdicts given once the last turn is over are sent [before the run ends](#background-agents-at-the-end-of-a-run) |
 | `info` | `text` | Informational output, e.g. the risk signals of a call that needs approval, or the progress lines of a [subagent](agents.md) (`⤷ explore: …`, its tool calls, `⤶ explore: done (7 steps)`) between the `task` call's `tool_start` and `tool_end`. A subagent's own text, reasoning and tool results are not streamed |
 | `notice` | `text` | Out-of-band status, e.g. the schema retry, or an error from background work |
 | `review` | `text` | A note from the [subconscious reviewer](review.md), when it is on |
@@ -111,8 +111,30 @@ The last event of each prompt in `stream-json`, and the whole output in
 | `duration_ms` | Wall-clock time of the prompt |
 | `usage.context_tokens` | Prompt + completion tokens of the last request, i.e. the conversation's size |
 | `usage.output_tokens` | Tokens the model generated for this prompt |
+| `approvals` | Present when a tool call needed approval since the previous `result`: what was decided about each, in order — the fields of the [`approval`](#events-stream-json) events, without `type`. In `json` this is where they are; in `stream-json` they have also been sent as events |
 
 Usage numbers are 0 when the endpoint doesn't report usage.
+
+### Background agents at the end of a run
+
+A [background subagent](agents.md#in-the-background) that is still running
+when the last prompt is answered is **stopped**: a headless run does not
+wait for it, and its report is not delivered. What it leaves to be shown is
+shown before the run ends — the [approval
+reviewer](permissions.md#the-approval-reviewer)'s verdicts on its calls
+since the last turn, each after the line naming the agent, then the line
+saying how the agent ended (`⤶ general agent-1: stopped (2 steps)`):
+
+- A one-shot run shows them **before its `result`**, which is the last
+  thing it prints: `approval` and `info` events in `stream-json`, lines on
+  stderr otherwise, and the verdicts in the result's `approvals`.
+- With `--input-format stream-json` every `result` is printed as soon as
+  its prompt is done, so they **follow the last `result`** — as events in
+  `stream-json`, on stderr in the other formats.
+
+The agents are given 3 seconds to wind down — each ends at its next step,
+after the tool call it is in — and the run does not wait longer: an agent
+that takes more is not reported.
 
 ## Commands that ask for input
 
@@ -445,5 +467,5 @@ When [Claude Code](claude.md) is selected, the same flags apply with a few diffe
   stream-json` each result is printed as soon as its prompt is done, so
   events from background work may follow the last result. (atelier's own
   loop does the opposite with its [background
-  agents](agents.md#in-the-background): those still running when the last
-  prompt is answered are stopped, their reports undelivered.)
+  agents](#background-agents-at-the-end-of-a-run): those still running when
+  the last prompt is answered are stopped, their reports undelivered.)

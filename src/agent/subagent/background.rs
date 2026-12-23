@@ -86,6 +86,8 @@ and why, so that the agent that started you can run it or ask the user.";
 #[derive(Default)]
 pub(in crate::agent) struct Background {
     roster: Roster,
+    /// The agents were stopped and waited for already.
+    closed: bool,
 }
 
 impl Background {
@@ -94,12 +96,21 @@ impl Background {
     pub(in crate::agent) fn roster(&self) -> Roster {
         self.roster.clone()
     }
+
+    /// The session is ending: stop the agents and give them a moment to
+    /// wind down. Once — the drop that follows a close does not wait again
+    /// for an agent that did not make it.
+    pub(in crate::agent) fn close(&mut self) {
+        if !std::mem::replace(&mut self.closed, true) {
+            self.roster.stop_all();
+            self.roster.wait_idle(EXIT_GRACE);
+        }
+    }
 }
 
 impl Drop for Background {
     fn drop(&mut self) {
-        self.roster.stop_all();
-        self.roster.wait_idle(EXIT_GRACE);
+        self.close();
     }
 }
 

@@ -2355,3 +2355,95 @@ fn the_user_backend_changes_only_for_new_sessions() {
     let mut client = Client::ready(&mock, &dir, &[]);
     assert_eq!(client.ok("session/status", json!({}))["backend"], "codex");
 }
+
+/// A client that leaves is first told what it would otherwise never hear.
+/// A background subagent's call is with the approval reviewer when
+/// `shutdown` arrives: the session stops the agent, and the reviewer's
+/// verdict — given on the agent's thread, shown when the session looks —
+/// goes out as `event/idle` ahead of the answer to `shutdown`, and so does
+/// the agent's end.
+#[cfg(unix)]
+#[test]
+fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
+    let over = Arc::new(AtomicBool::new(false));
+    let parent_done = Arc::clone(&over);
+    let mock = Mock::scripted(move |_, body| {
+        if body.contains("You are atelier's approval reviewer") {
+            // Not before the turn is over and `shutdown` is on its way.
+            let since = std::time::Instant::now();
+            while !over.load(Ordering::SeqCst) && since.elapsed() < DEADLINE {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(600));
+            return answer(
+                &json!({"decision": "allow", "risk": "low", "reason": "writes one file"})
+                    .to_string(),
+            );
+        }
+        let request: Value = serde_json::from_str(body).expect("a JSON body");
+        let messages = request["messages"].as_array().expect("messages");
+        let system = messages[0]["content"].as_str().unwrap_or_default();
+        let prompted = messages.last().is_some_and(|m| m["role"] == "user");
+        match (system.contains("general-purpose agent"), prompted) {
+            (true, true) => tool_call("call_1", "bash", json!({"command": "echo one > a.txt"})),
+            (true, false) => answer("child done"),
+            (false, true) => tool_call(
+                "call_task",
+                "task",
+                json!({"agent": "general", "prompt": "make a.txt", "background": true}),
+            ),
+            (false, false) => {
+                parent_done.store(true, Ordering::SeqCst);
+                answer("parent done")
+            }
+        }
+    });
+    let dir = unique_dir("shutdown-verdict");
+    let user = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("atelier.toml"),
+        "[permissions.reviewer]\nenabled = true\n",
+    )
+    .unwrap();
+    let mut client = Client::ready(&mock, &dir, &[]);
+
+    let turn = client.start_turn("have it made");
+    assert_eq!(client.turn_ended(&turn)["status"], "completed");
+    let id = client.request("shutdown", json!({}));
+    let response = client.response(&id);
+    assert_eq!(response["result"], json!({}), "{response}");
+
+    // Everything was received before the answer: nothing follows it.
+    let idle = |kind: &str| {
+        let found = client.log.iter().position(|m| {
+            m["method"] == "event/idle" && m["params"]["kind"] == kind && {
+                let text = m["params"]["text"].as_str().unwrap_or_default();
+                kind != "info" || text.starts_with("⤶ general agent-1: stopped")
+            }
+        });
+        found.unwrap_or_else(|| client.fail(&format!("no event/idle of kind {kind}")))
+    };
+    let (verdict, ended) = (idle("approval"), idle("info"));
+    let reviewed = &client.log[verdict]["params"];
+    assert_eq!(reviewed["by"], "reviewer", "{reviewed}");
+    assert_eq!(reviewed["decision"], "allowed");
+    assert_eq!(reviewed["tool"], "bash");
+    assert_eq!(reviewed["arguments"]["command"], "echo one > a.txt");
+    let whose = &client.log[verdict - 1]["params"];
+    assert_eq!(
+        whose["text"], "⤷ the background agent general agent-1 asked to run:",
+        "{whose}"
+    );
+    let answered = client.log.iter().position(|m| m["id"] == id).unwrap();
+    assert!(
+        verdict < ended && ended < answered,
+        "{:?}",
+        client.methods()
+    );
+    assert!(client.exited().success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap().trim(),
+        "one"
+    );
+}

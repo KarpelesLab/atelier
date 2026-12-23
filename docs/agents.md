@@ -378,9 +378,13 @@ prompt, or with your next prompt. So it can trail the call it judged, but
 it comes before the line that says the agent ended; in `/agents` it is the
 agent's activity until its next call. The [audit
 log](permissions.md#the-audit-log) has every verdict the moment it is
-given. A headless run that ends with an agent still running stops that
-agent; a verdict given after the run's last turn ended is in the audit log
-only.
+given. A [headless run](headless.md#background-agents-at-the-end-of-a-run)
+that ends with an agent still running stops that agent, and shows what is
+left to show before it ends: the verdicts given since its last turn, then
+the line saying the agent was stopped. So does a [served
+session](protocol.md#shutdown) whose client sends `shutdown`. A client that
+just closes its end is not there to be told, and the audit log is where
+those verdicts are.
 
 ### Listing and stopping
 

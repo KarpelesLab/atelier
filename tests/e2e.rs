@@ -8504,3 +8504,115 @@ fn a_worktree_subagent_is_held_by_the_sessions_path_rules_wherever_it_runs() {
         );
     }
 }
+
+/// The approval reviewer 8 — a verdict that comes when the run is all but
+/// over. The parent starts a background agent and ends its turn without
+/// waiting; the agent's `bash` call is still with the reviewer then. The
+/// run stops the agent on its way out, and what the reviewer decided
+/// meanwhile is part of the run's output all the same: in `stream-json` an
+/// `approval` event — after the line naming the agent, before the
+/// `result` that closes the stream — and in `json`, where the result is
+/// all there is on stdout, an entry of its `approvals`.
+#[cfg(unix)]
+#[test]
+fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
+    for format in ["stream-json", "json"] {
+        let over = Arc::new(AtomicBool::new(false));
+        let parent_done = Arc::clone(&over);
+        let mock = Mock::by_body(Arc::new(move |body| {
+            let system = system_message(body);
+            if system.contains(REVIEWER_MARKER) {
+                // Not before the parent has its last answer, and then a
+                // moment more: the turn is over when the verdict is given.
+                let since = Instant::now();
+                while !over.load(Ordering::SeqCst) && since.elapsed() < PATIENCE {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                thread::sleep(Duration::from_millis(400));
+                return text_response(&verdict("allow", "low", "writes the file the task names"));
+            }
+            let results = messages_of(&request(body), "tool").len();
+            if system.contains(GENERAL_MARKER) {
+                return match results {
+                    0 => json_tool_call(
+                        "call_bash",
+                        "bash",
+                        serde_json::json!({"command": "echo made > made.txt"}),
+                    ),
+                    _ => text_response("CHILD-REPORT"),
+                };
+            }
+            match results {
+                0 => json_tool_call(
+                    "call_task",
+                    "task",
+                    serde_json::json!({
+                        "agent": "general",
+                        "prompt": "make the file made.txt",
+                        "background": true,
+                    }),
+                ),
+                _ => {
+                    parent_done.store(true, Ordering::SeqCst);
+                    text_response("parent done")
+                }
+            }
+        }));
+        let dir = trusted_project(&format!("reviewer-late-{format}"), &reviewer_toml(""));
+        let out = run_atelier_setenv(
+            &mock.base_url(),
+            &dir,
+            &["-p", "--output-format", format, "have the file made"],
+            None,
+            &[("ATELIER_APPROVE", None)],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{format}: {stderr}");
+        assert_eq!(cwd_audit_decisions(&dir), ["allow"], "{format}: {stderr}");
+        // The call the reviewer allowed ran before the agent was stopped.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("made.txt")).unwrap(),
+            "made\n"
+        );
+
+        let events = json_lines(&out);
+        let result = events.last().unwrap();
+        assert_eq!(result["type"], "result", "{format}: {events:?}");
+        assert_eq!(result["result"], "parent done");
+        // In the result, in both formats.
+        let kept = result["approvals"].as_array().expect("approvals");
+        assert_eq!(kept.len(), 1, "{format}: {result}");
+        assert_eq!(kept[0]["by"], "reviewer");
+        assert_eq!(kept[0]["decision"], "allowed");
+        assert_eq!(kept[0]["tool"], "bash");
+        assert_eq!(kept[0]["arguments"]["command"], "echo made > made.txt");
+        assert_eq!(kept[0]["reason"], "writes the file the task names");
+        assert!(kept[0].get("type").is_none(), "{result}");
+
+        let whose = "⤷ the background agent general agent-1 asked to run:";
+        if format == "json" {
+            // Nothing but the result on stdout; the rest is on stderr.
+            assert_eq!(events.len(), 1, "{events:?}");
+            let said = stderr.find(whose).expect("whose call it was");
+            let verdict = stderr
+                .find("⚖ reviewer allowed bash (low)")
+                .expect("the verdict");
+            let ended = stderr.find("⤶ general agent-1: stopped").expect("its end");
+            assert!(said < verdict && verdict < ended, "{stderr}");
+            continue;
+        }
+        let at = |found: &dyn Fn(&serde_json::Value) -> bool| {
+            let place = events.iter().position(found);
+            place.unwrap_or_else(|| panic!("{events:?}"))
+        };
+        let said = at(&|e| e["type"] == "info" && e["text"] == whose);
+        let verdict = at(&|e| e["type"] == "approval");
+        let ended = at(&|e| {
+            let text = e["text"].as_str().unwrap_or_default();
+            e["type"] == "info" && text.starts_with("⤶ general agent-1: stopped")
+        });
+        assert_eq!(verdict, said + 1, "{events:?}");
+        assert!(verdict < ended && ended < events.len() - 1, "{events:?}");
+        assert_eq!(of_type(&events, "approval").len(), 1, "{events:?}");
+    }
+}

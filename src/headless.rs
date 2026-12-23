@@ -112,6 +112,13 @@ pub struct Options {
 /// claude started (subagents, background shells) and renders its reports
 /// before the result: exiting earlier would end the claude process and kill
 /// that work.
+///
+/// Atelier's own background subagents end with the run, and are not waited
+/// for beyond the moment they are given to stop. What they still have to
+/// show then — how they ended, the approval reviewer's verdicts on their
+/// calls — is shown before the run is over
+/// ([`Session::close_background`]): ahead of a one-shot's result, which
+/// carries the verdicts too.
 pub fn run(mut session: Session, opts: Options) -> u8 {
     session.set_max_steps(opts.max_turns);
     if opts.goal.is_some() {
@@ -125,6 +132,7 @@ pub fn run(mut session: Session, opts: Options) -> u8 {
         asks: opts.output == OutputFormat::StreamJson && opts.input == InputFormat::StreamJson,
         questions: 0,
         backlog: VecDeque::new(),
+        approvals: Vec::new(),
     };
     if opts.output == OutputFormat::StreamJson {
         emit(&init_event(&session));
@@ -146,6 +154,9 @@ pub fn run(mut session: Session, opts: Options) -> u8 {
             {
                 outcome.end = End::Error(format!("{e:#}"));
             }
+            // Nothing follows the result: what the background agents have
+            // left to show comes before it.
+            session.close_background(&mut ui);
             ui.result(&outcome)
         }
         InputFormat::StreamJson => {
@@ -163,12 +174,15 @@ pub fn run(mut session: Session, opts: Options) -> u8 {
                 // ones were written expecting it to have worked.
                 let code = ui.result(&outcome);
                 if code != 0 {
+                    session.close_background(&mut ui);
                     return code;
                 }
             }
             // Here the reports follow the last result instead: the parent
             // was told its prompt is done as soon as it was.
-            match session.wait_background(&mut ui) {
+            let waited = session.wait_background(&mut ui);
+            session.close_background(&mut ui);
+            match waited {
                 Ok(()) => 0,
                 Err(e) => {
                     ui.notice(&format!("{e:#}"));
@@ -491,8 +505,9 @@ fn init_event(session: &Session) -> Value {
     })
 }
 
-/// The `result` event for a finished prompt.
-fn result_event(o: &Outcome) -> Value {
+/// The `result` event for a finished prompt, during which `approvals` were
+/// decided.
+fn result_event(o: &Outcome, approvals: Vec<Value>) -> Value {
     let mut v = json!({
         "type": "result",
         "subtype": o.end.subtype(),
@@ -510,6 +525,9 @@ fn result_event(o: &Outcome) -> Value {
     }
     if let Some(s) = &o.structured {
         v["structured"] = s.clone();
+    }
+    if !approvals.is_empty() {
+        v["approvals"] = Value::Array(approvals);
     }
     v
 }
@@ -548,6 +566,10 @@ struct HeadlessUi {
     /// Input lines that arrived while a question was waiting and weren't
     /// its answer: prompts sent ahead, served before stdin is read again.
     backlog: VecDeque<String>,
+    /// What was decided about the calls that needed approval since the last
+    /// result — the payloads of the `approval` events — for the next one:
+    /// the `json` format has no other place for them.
+    approvals: Vec<Value>,
 }
 
 impl HeadlessUi {
@@ -562,6 +584,7 @@ impl HeadlessUi {
             asks: false,
             questions: 0,
             backlog: VecDeque::new(),
+            approvals: Vec::new(),
         }
     }
 
@@ -590,9 +613,22 @@ impl HeadlessUi {
                     eprintln!("Error: {m}");
                 }
             }
-            OutputFormat::Json | OutputFormat::StreamJson => emit(&result_event(outcome)),
+            OutputFormat::Json | OutputFormat::StreamJson => {
+                emit(&result_event(outcome, std::mem::take(&mut self.approvals)));
+            }
         }
         outcome.end.exit_code()
+    }
+
+    /// An approval was decided: keep it for the result, and say so now
+    /// where events are spoken.
+    fn approval(&mut self, decided: Value) {
+        if self.streaming() {
+            emit(&typed("approval", decided.clone()));
+        }
+        if self.format != OutputFormat::Text {
+            self.approvals.push(decided);
+        }
     }
 }
 
@@ -684,14 +720,11 @@ impl Ui for HeadlessUi {
         if crate::manager::requests::enabled() {
             return crate::manager::requests::approval(tool, arguments, || false);
         }
-        if self.streaming() {
-            emit(&json!({
-                "type": "approval",
-                "tool": tool,
-                "arguments": events::arguments(arguments),
-                "decision": "denied",
-            }));
-        }
+        self.approval(json!({
+            "tool": tool,
+            "arguments": events::arguments(arguments),
+            "decision": "denied",
+        }));
         Approval::Deny
     }
 
@@ -709,11 +742,10 @@ impl Ui for HeadlessUi {
     }
 
     fn approval_reviewed(&mut self, review: &crate::permissions::reviewer::Record) {
-        if self.streaming() {
-            emit(&typed("approval", review.event()));
-        } else {
+        if !self.streaming() {
             eprintln!("{}", review.line());
         }
+        self.approval(review.event());
     }
 
     /// Only a parent process on both ends of `stream-json` can be asked:
@@ -815,15 +847,18 @@ mod tests {
 
     #[test]
     fn result_event_shape() {
-        let ok = result_event(&Outcome {
-            end: End::Success,
-            answer: "{\"n\":1}".to_string(),
-            structured: Some(json!({"n": 1})),
-            steps: 2,
-            duration_ms: 7,
-            context_tokens: 15,
-            output_tokens: 5,
-        });
+        let ok = result_event(
+            &Outcome {
+                end: End::Success,
+                answer: "{\"n\":1}".to_string(),
+                structured: Some(json!({"n": 1})),
+                steps: 2,
+                duration_ms: 7,
+                context_tokens: 15,
+                output_tokens: 5,
+            },
+            Vec::new(),
+        );
         assert_eq!(
             ok,
             json!({
@@ -837,11 +872,14 @@ mod tests {
                 "usage": {"context_tokens": 15, "output_tokens": 5},
             })
         );
-        let limit = result_event(&Outcome::failed(End::MaxTurns));
+        // What was decided about its approvals is there when there was any.
+        let denied = json!({"tool": "bash", "arguments": {}, "decision": "denied"});
+        let limit = result_event(&Outcome::failed(End::MaxTurns), vec![denied.clone()]);
         assert_eq!(limit["subtype"], "max_turns");
         assert_eq!(limit["is_error"], true);
         assert!(limit["error"].as_str().unwrap().contains("--max-turns"));
         assert!(limit.get("structured").is_none());
+        assert_eq!(limit["approvals"], json!([denied]));
     }
 
     #[test]

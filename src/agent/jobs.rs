@@ -37,7 +37,8 @@
 //! verdict was given on the agent's thread, where there is no [`Ui`]; it is
 //! shown on the same occasions as the ends are — and when a turn ends — as
 //! what a verdict on the session's own call is, an `approval` event where
-//! the interface speaks events.
+//! the interface speaks events. A session that ends where nobody will look
+//! again shows what is left on its way out (`Session::close_background`).
 
 use std::path::{Path, PathBuf};
 
