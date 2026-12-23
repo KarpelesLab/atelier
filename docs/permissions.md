@@ -696,12 +696,16 @@ read-only run: it can investigate and report, and change nothing. In
 
 ## Subagents
 
-A [subagent](agents.md) has no rules of its own. Every call it makes is
-decided by the session that started it — the same rules, the same defaults,
-the same prompt (after a line naming the agent that asks), the same
-"always". So a subagent can never do what the main agent could not. `task`
-itself is a tool like any other in rules: `deny = ["task"]` switches
-subagents off.
+Every call a [subagent](agents.md) makes is decided by the session that
+started it, under its rules plus those of the agent's own file
+([rules of its own](agents.md#rules-of-its-own)) — the same defaults, the
+same prompt (after a line naming the agent that asks), the same "always".
+The two sets of rules are joined for that agent's calls: a deny or an ask
+from either one applies, so what the session denies no subagent can do. An
+agent file's `allow` counts only where the file is yours — a user-global
+one, or a project's once you have accepted it through `/trust` — and never
+for a plugin's. `task` itself is a tool like any other in rules:
+`deny = ["task"]` switches subagents off.
 
 A subagent started [in the background](agents.md#in-the-background) cannot
 prompt anyone: the rules and the mode — as they were when it started —
