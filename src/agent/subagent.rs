@@ -1272,6 +1272,22 @@ mod tests {
         root
     }
 
+    /// A directory of a test's own, removed when the test ends — passed or
+    /// not. Declared before whatever works in it, so that it goes last.
+    pub(super) struct Cleared(pub(super) PathBuf);
+
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// [`scratch`], and the guard that removes it.
+    fn cleared(name: &str) -> (PathBuf, Cleared) {
+        let root = scratch(name);
+        (root.clone(), Cleared(root))
+    }
+
     fn session(root: &std::path::Path) -> Session {
         Session::new(
             Config::from_env(false),
@@ -1410,7 +1426,7 @@ mod tests {
     /// for the user's prompt.
     #[test]
     fn under_a_cli_backend_work_that_ends_while_idle_starts_a_turn() {
-        let root = scratch("idle-ended");
+        let (root, _cleared) = cleared("idle-ended");
         let mut ui = Lines::default();
         let mut own = session(&root);
         own.cfg.backend = crate::config::Backend::OpenAi;
@@ -1444,14 +1460,13 @@ mod tests {
         assert!(session.idle_tick(false, &mut ui).is_none());
         session.turn_ended(true, &mut ui);
         assert!(session.idle_tick(false, &mut ui).is_none());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A turn that starts first carries the notice, and no turn is owed
     /// after it: the prompt the user was typing, or a loop that was due.
     #[test]
     fn a_turn_that_starts_first_settles_what_ended() {
-        let root = scratch("idle-settled");
+        let (root, _cleared) = cleared("idle-settled");
         let mut ui = Lines::default();
         let mut session = on_a_cli(session(&root));
         ends_while_idle(&mut session, &mut ui);
@@ -1474,7 +1489,6 @@ mod tests {
             "{:?}",
             ui.0
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A turn started for work that ended may start work whose end starts
@@ -1482,7 +1496,7 @@ mod tests {
     /// for wakes, until the user types.
     #[test]
     fn turns_for_what_ended_stop_at_the_cap_until_the_user_types() {
-        let root = scratch("idle-cap");
+        let (root, _cleared) = cleared("idle-cap");
         let mut ui = Lines::default();
         let mut session = on_a_cli(session(&root));
         let ends = |session: &mut Session, ui: &mut Lines| {
@@ -1523,7 +1537,6 @@ mod tests {
             ui.0.iter().rfind(|l| l.starts_with('⏰')).unwrap(),
             "⏰ a turn for what ended in the background (1 of 5 without you)"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Dropping the session stops the agents it started.
@@ -1674,7 +1687,7 @@ mod tests {
     /// result that says what happened — an error, with the hook's note.
     #[test]
     fn a_child_that_panics_in_the_foreground_fails_with_its_stop_and_a_result() {
-        let root = scratch("panic-foreground");
+        let (root, _cleared) = cleared("panic-foreground");
         let parent = session(&root);
         let (events, inbox) = mpsc::channel();
         let link = Link {
@@ -1724,7 +1737,6 @@ mod tests {
             report.starts_with("error: the subagent crashed: index out of range"),
             "{report}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The same in the background: the agent is not left running, its
@@ -1734,7 +1746,7 @@ mod tests {
     fn a_child_that_panics_in_the_background_fails_with_its_stop_and_a_notice() {
         use crate::tools::bash::Audience;
         for worded in [true, false] {
-            let root = scratch(&format!("panic-background-{worded}"));
+            let (root, _cleared) = cleared(&format!("panic-background-{worded}"));
             let parent = session(&root);
             let roster = parent.background.roster();
             let seat = roster.start(4, "doomed", "look around", |_| false);
@@ -1791,7 +1803,6 @@ mod tests {
             assert_eq!(hook["status"], "failed");
             assert_eq!(hook["id"], "agent-1");
             assert_eq!(hook["background"], true);
-            let _ = std::fs::remove_dir_all(&root);
         }
     }
 

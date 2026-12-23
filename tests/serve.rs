@@ -2356,6 +2356,20 @@ fn the_user_backend_changes_only_for_new_sessions() {
     assert_eq!(client.ok("session/status", json!({}))["backend"], "codex");
 }
 
+/// A directory of a test's own and what atelier kept next to it (see
+/// [`Client::spawn_env`]), removed when the test ends — passed or not.
+/// Declared before the client that works in it, so that it goes last.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for kept in ["state", "run", "data", "home"] {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(kept));
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A client that leaves is first told what it would otherwise never hear.
 /// A background subagent's call is with the approval reviewer when
 /// `shutdown` arrives: the session stops the agent, and the reviewer's
@@ -2398,7 +2412,8 @@ fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
             }
         }
     });
-    let dir = unique_dir("shutdown-verdict");
+    let scratch = Scratch(unique_dir("shutdown-verdict"));
+    let dir = scratch.0.clone();
     let user = dir.join(".no-user-config/atelier");
     std::fs::create_dir_all(&user).unwrap();
     std::fs::write(

@@ -8393,6 +8393,20 @@ fn a_damaged_saved_conversation_never_starts_a_context_free_turn() {
     assert_eq!(mock.requests(), 1);
 }
 
+/// A directory of a test's own and what atelier kept next to it (see
+/// [`atelier`]), removed when the test ends — passed or not. Declared
+/// before whatever works in it, so that it goes last.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for kept in ["state", "run", "data", "home"] {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(kept));
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Worktree isolation — the rules hold where the agent works. An agent in
 /// a worktree of its own is somewhere else than the project the session's
 /// path rules were written for, and they hold all the same: for the file
@@ -8404,8 +8418,15 @@ fn a_damaged_saved_conversation_never_starts_a_context_free_turn() {
 #[test]
 fn a_worktree_subagent_is_held_by_the_sessions_path_rules_wherever_it_runs() {
     for kind in ["foreground", "background", "process"] {
-        let joined = Joined::new(&format!("worktree-rules-{kind}"));
+        // As `Joined::new` sets one up, in a directory that goes with the
+        // test — after the coordinator `joined` stops.
+        let base = Scratch(unique_dir(&format!("worktree-rules-{kind}")));
+        let joined = Joined {
+            dir: base.0.join("proj"),
+            coord: base.0.join("run"),
+        };
         let dir = joined.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
         git_out(&dir, &["init", "--quiet"]);
         std::fs::write(dir.join("a.txt"), "committed\n").unwrap();
         std::fs::write(dir.join("secret.txt"), "SECRET\n").unwrap();
@@ -8558,7 +8579,10 @@ fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
                 }
             }
         }));
-        let dir = trusted_project(&format!("reviewer-late-{format}"), &reviewer_toml(""));
+        let scratch = Scratch(unique_dir(&format!("reviewer-late-{format}")));
+        let dir = scratch.0.clone();
+        std::fs::write(dir.join("atelier.toml"), reviewer_toml("")).unwrap();
+        trust_project(&dir);
         let out = run_atelier_setenv(
             &mock.base_url(),
             &dir,

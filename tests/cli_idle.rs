@@ -103,8 +103,18 @@ fn heard(mut from: impl Read + Send + 'static) -> (Arc<Mutex<String>>, JoinHandl
     (said, reader)
 }
 
-/// A session under test and its home: neither outlives the test, however
-/// it ends.
+/// A test's home — the fixture, the project, and the temporary directory
+/// of the session under test — removed when the test ends, passed or not.
+struct Home(PathBuf);
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The session under test, which does not outlive the test either.
+/// Declared after its [`Home`], so that it ends first.
 struct Run {
     child: Child,
     home: PathBuf,
@@ -112,11 +122,14 @@ struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // The job first: it would wait out its minute.
+        // The job first, which would wait out its minute: let it go, and
+        // give it the moment it takes to see that.
         let _ = fs::write(self.home.join("release"), "");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.home);
+        if self.child.try_wait().ok().flatten().is_none() {
+            thread::sleep(Duration::from_millis(200));
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -137,8 +150,12 @@ fn wait_for(what: &str, state: &dyn Fn() -> String, done: impl Fn() -> bool) {
 /// started. The CLI's answer is shown, and the session is at its prompt
 /// again, with nothing more to start.
 fn a_job_that_ends_while_idle_starts_a_turn(backend: &str, script: &str) {
-    let home = support::home(&format!("{backend}-idle"));
+    let kept = Home(support::home(&format!("{backend}-idle")));
+    let home = kept.0.clone();
     fs::create_dir_all(home.join("project")).unwrap();
+    // What the session keeps in its temporary directory (the relay's
+    // socket) goes with the home; the name is short, for the socket's path.
+    fs::create_dir_all(home.join("t")).unwrap();
     let cli = home.join("tool");
     fs::write(&cli, format!("#!/bin/sh\nset -eu\n{RELAY}\n{script}\n")).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -147,6 +164,7 @@ fn a_job_that_ends_while_idle_starts_a_turn(backend: &str, script: &str) {
         .env_clear()
         .env("HOME", &home)
         .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("TMPDIR", home.join("t"))
         .env("ATELIER_NO_COORDINATOR", "1")
         .env("ATELIER_STATE_DIR", home.join("state"))
         .env("ATELIER_CODEX_BIN", &cli)
@@ -158,8 +176,10 @@ fn a_job_that_ends_while_idle_starts_a_turn(backend: &str, script: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut run = Run { child, home };
-    let home = run.home.clone();
+    let mut run = Run {
+        child,
+        home: home.clone(),
+    };
     let mut stdin = run.child.stdin.take().unwrap();
     let (stdout, out) = heard(run.child.stdout.take().unwrap());
     let (stderr, err) = heard(run.child.stderr.take().unwrap());

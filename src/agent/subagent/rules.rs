@@ -564,6 +564,7 @@ mod tests {
 
     use super::*;
     use crate::agent::Session;
+    use crate::agent::subagent::tests::Cleared;
     use crate::agents;
     use crate::config::Config;
     use crate::permissions::Mode;
@@ -1113,6 +1114,7 @@ mod tests {
     #[test]
     fn in_a_worktree_the_rules_hold_for_the_file_there_and_for_the_projects() {
         let (root, global) = dirs("place");
+        let _cleared = Cleared(root.parent().unwrap().to_path_buf());
         let worktree = root.parent().unwrap().join("state/worktrees/agent-1");
         let (p, w) = (root.display(), worktree.display());
         let trust = crate::trust::testing::open(&root);
@@ -1226,7 +1228,6 @@ mod tests {
             panic!("plan mode let a write through");
         };
         assert!(why.starts_with("error: plan mode: write"), "{why}");
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// "Always" at the prompt for a call made in a worktree saves the rule
@@ -1236,6 +1237,7 @@ mod tests {
     #[test]
     fn always_in_a_worktree_saves_the_projects_rule() {
         let (root, _) = dirs("always");
+        let _cleared = Cleared(root.parent().unwrap().to_path_buf());
         let worktree = root.parent().unwrap().join("state/worktrees/agent-1");
         let trust = crate::trust::testing::open(&root);
         let place = Place::new(&root, Some(&worktree));
@@ -1283,6 +1285,5 @@ mod tests {
         assert_eq!(came, Came::Asked);
         assert_eq!(ui.asked.len(), 1);
         assert_eq!(ui.saved, ["bash(cargo test *)"]);
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }
