@@ -1145,6 +1145,18 @@ being available. `kind` is the event it would have been in a turn (`info`,
 
 None of it starts a turn; the model hears of it with the next prompt.
 
+A backend that reports by itself — claude, on work it left running —
+streams its text as in a turn (`"kind": "text"`, a piece at a time), and
+no `turn/ended` follows, since no turn of the session's ran. Its end is
+`{"kind": "end"}`: what was said up to there is whole, and the last line of
+it is finished even without a line end. Text that comes after belongs to
+the next report.
+
+```json
+{"jsonrpc":"2.0","method":"event/idle","params":{"kind":"text","text":"The build finished: 3 warnings"}}
+{"jsonrpc":"2.0","method":"event/idle","params":{"kind":"end"}}
+```
+
 ### `request/cancelled`
 
 `{"id": 7, "reason": "timeout"}` or `"interrupted"`: the request with that

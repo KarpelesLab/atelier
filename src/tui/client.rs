@@ -1579,6 +1579,13 @@ fn event(r: &mut Renderer, link: &mut Link, kind: &str, params: &Value, text: &s
         "activity" => r.emit_block(text, true),
         "notice" => r.emit_block(&format!("! {text}"), false),
         "review" => r.emit_block(&format!("💭 {text}"), true),
+        // What the session was saying by itself is complete (a backend
+        // done reporting on its background work): the line it stopped on
+        // is whole, and a blank one follows, as after a turn.
+        "end" => {
+            r.commit_pending_if_any();
+            r.push_line(String::new(), false);
+        }
         "delivered" => {
             link.taken(text);
             r.commit_pending_if_any();

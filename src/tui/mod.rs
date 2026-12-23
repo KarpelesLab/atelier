@@ -714,6 +714,9 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             r.poll(wait)?
         };
         let Some(event) = event else {
+            // Who came or went during the wait, before what was said
+            // with them there.
+            host::note_remotes(r);
             if session.poll_background(&mut TuiUi { r: &mut *r }) {
                 if r.front != Front::Terminal {
                     host::publish(session);
@@ -2217,7 +2220,13 @@ impl Ui for TuiUi<'_> {
         self.r.emit_block(&format!("{mark} {preview}"), true);
         let _ = self.r.refresh();
     }
+    /// Outside a turn of the session's: a backend's own turn ended —
+    /// claude is done reporting on work it had left running. The remotes
+    /// are told where it ends (no `turn/ended` does that for them), so the
+    /// line it stopped on is whole there too, and the next thing said
+    /// does not go on from it.
     fn turn_end(&mut self) {
+        remote::event("end", || serde_json::json!({}));
         self.r.commit_pending_if_any();
         // A blank line separates turns in the scrollback.
         self.r.push_line(String::new(), false);

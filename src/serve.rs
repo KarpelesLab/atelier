@@ -1178,6 +1178,16 @@ impl Ui for ServeUi<'_> {
         self.emit("file_change", event);
     }
 
+    /// A turn of the session's ends with `turn/ended`. Between two of
+    /// them, a backend's own turn ended — claude is done reporting on
+    /// work it had left running — and the client is told where: what was
+    /// said up to here is whole.
+    fn turn_end(&mut self) {
+        if matches!(self.scope, Scope::Idle) {
+            self.emit("end", json!({}));
+        }
+    }
+
     fn info(&mut self, text: &str) {
         self.emit("info", events::text(text));
     }

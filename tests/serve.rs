@@ -812,6 +812,71 @@ fn a_search_with_paths_left_out_is_asked_about_by_the_rule_that_asks() {
     );
 }
 
+/// A stand-in for the `claude` CLI: it answers one prompt, and then, when
+/// the test says, reports on work it had left running — a turn of its own,
+/// whose text ends without a line end.
+const REPORTING_CLAUDE: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+IFS= read -r user
+uuid=$(printf '%s' "$user" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+say() {
+    echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}}"
+    echo "{\"type\":\"assistant\",\"uuid\":\"$2\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$1\"}]}}"
+    echo "{\"type\":\"result\",\"result\":\"$1\",\"num_turns\":1}"
+}
+echo '{"type":"system","subtype":"init","session_id":"fixture","model":"fixture"}'
+echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$uuid\"}"
+say "on it" a
+echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\"$uuid\"}"
+while [ ! -e "$here/report" ]; do sleep 0.02; done
+say "the build is done" r
+read -r next || exit 0
+"#;
+
+/// What a backend says by itself between two turns — claude reporting on
+/// work it left running — is `event/idle` text, and so is its end: no
+/// `turn/ended` follows what was no turn of the client's, and without it a
+/// client could not tell a report that stopped from one still arriving.
+#[test]
+fn what_a_backend_says_between_turns_is_followed_by_its_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = Mock::scripted(|_, _| answer("unused"));
+    let dir = unique_dir("idle-report");
+    let cli = dir.join("claude-cli");
+    std::fs::write(&cli, REPORTING_CLAUDE).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut client = Client::ready_with(
+        &mock,
+        &dir,
+        &[],
+        &[
+            ("ATELIER_BACKEND", "claude"),
+            ("ATELIER_CLAUDE_BIN", cli.to_str().unwrap()),
+        ],
+    );
+    let turn = client.start_turn("start the build");
+    assert_eq!(client.turn_ended(&turn)["status"], "completed");
+    assert_eq!(client.text(), "on it");
+
+    std::fs::write(dir.join("report"), "").unwrap();
+    let said = client.notification("event/idle");
+    assert_eq!(said["kind"], "text", "{said}");
+    assert_eq!(said["text"], "the build is done", "{said}");
+    let end = client.notification("event/idle");
+    assert_eq!(end, json!({"kind": "end"}));
+    // It was no turn of the client's: none ended.
+    assert_eq!(
+        client
+            .methods()
+            .iter()
+            .filter(|m| *m == "turn/ended")
+            .count(),
+        1
+    );
+    assert_eq!(mock.requests(), 0);
+}
+
 /// An approval nobody answers is a denial once `--approval-timeout` runs
 /// out, and the client is told the request is no longer open.
 #[test]

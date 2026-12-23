@@ -6121,3 +6121,106 @@ fn what_is_pasted_answers_a_question_asked_between_turns() {
     owner.line("/quit");
     assert_eq!(owner.exit(), 0);
 }
+
+// ------------------------------------- what a backend says between turns
+
+/// A stand-in for the `claude` CLI: it answers one prompt, and then, when
+/// the test says, reports twice on work it had left running — each report
+/// a turn of its own, whose text ends without a line end.
+const REPORTING_CLAUDE: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+IFS= read -r user
+uuid=$(printf '%s' "$user" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+say() {
+    echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}}"
+    echo "{\"type\":\"assistant\",\"uuid\":\"$2\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$1\"}]}}"
+    echo "{\"type\":\"result\",\"result\":\"$1\",\"num_turns\":1}"
+}
+echo '{"type":"system","subtype":"init","session_id":"fixture","model":"fixture"}'
+echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$uuid\"}"
+say "on it" a
+echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\"$uuid\"}"
+for n in 1 2; do
+    while [ ! -e "$here/report-$n" ]; do sleep 0.02; done
+    say "report $n: the build is done" "r$n"
+done
+read -r next || exit 0
+"#;
+
+/// What a backend says by itself between two turns — claude reporting on
+/// work it left running — is whole at every front end once it is said: a
+/// terminal attached to the session ends the line and leaves a blank one,
+/// as the owner's terminal does, so the next report does not go on where
+/// the last one stopped; and a program is told where each one ends.
+#[test]
+fn what_a_backend_says_between_turns_is_whole_at_every_front_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = echo();
+    let dir = project("idle-report");
+    let cli = dir.join("claude-cli");
+    std::fs::write(&cli, REPORTING_CLAUDE).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = atelier(&mock.base_url(), &dir, &["--foreground", "--claude"]);
+    cmd.env("ATELIER_CLAUDE_BIN", &cli);
+    let mut owner = Term::spawn(cmd);
+    wait_owner(&dir, owner.pid());
+    owner.wait_for("/help for commands");
+    owner.line("start the build");
+    owner.wait_for("on it");
+    wait_idle(&dir);
+
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session of pid");
+    let mut program = Remote::attach(&dir, false);
+    for n in 1..=2 {
+        std::fs::write(dir.join(format!("report-{n}")), "").unwrap();
+        let said = format!("report {n}: the build is done");
+        owner.wait_for(&said);
+        remote.wait_for(&said);
+        // A program is sent the text, and then where it ends.
+        let idle = |program: &mut Remote, what: &str| {
+            program.next(what, |m| m["method"] == "event/idle")["params"].clone()
+        };
+        let text = idle(&mut program, "the report");
+        assert_eq!(text["kind"], "text", "{text}");
+        assert_eq!(text["text"], said, "{text}");
+        let end = idle(&mut program, "its end");
+        assert_eq!(end["kind"], "end", "{end}");
+    }
+    // The second report did not go on where the first one stopped, at the
+    // owner's terminal or at the remote one: each is a line of its own,
+    // with a blank one after it.
+    wait_idle(&dir);
+    thread::sleep(Duration::from_millis(500));
+    // (And the owner's transcript has who was there for them before them.)
+    let shown = owner.raw();
+    let at = |needle: &str| {
+        shown
+            .find(needle)
+            .unwrap_or_else(|| panic!("no {needle}: {shown:?}"))
+    };
+    assert!(
+        at("· remote 2 attached") < at("report 1: the build is done"),
+        "{shown:?}"
+    );
+    for (term, which) in [(&owner, "the owner's"), (&remote, "the remote")] {
+        let raw = term.raw();
+        assert!(!raw.contains("donereport"), "{which} terminal: {raw:?}");
+        for n in 1..=2 {
+            // (As the interface writes a line it will not draw again:
+            // to its end, and the blank one.)
+            let whole = format!("report {n}: the build is done\x1b[0m\r\n\x1b[0m\r\n");
+            assert!(
+                raw.contains(&whole),
+                "report {n} is not a line of its own with a blank one after it at {which} \
+                 terminal: {raw:?}"
+            );
+        }
+    }
+
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}

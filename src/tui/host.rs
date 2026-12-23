@@ -210,6 +210,25 @@ fn came_or_went(r: &mut Renderer, inbound: &Inbound) -> bool {
     true
 }
 
+/// Note the remotes that came or went, as far as that is the next thing
+/// to look at: before what the session says by itself, which they were
+/// there for — the transcript has both in the order they happened.
+pub(super) fn note_remotes(r: &mut Renderer) {
+    r.inbox.extend(remote::inbox());
+    let mut any = false;
+    while matches!(
+        r.inbox.front(),
+        Some(Inbound::Joined { .. } | Inbound::Left { .. })
+    ) {
+        if let Some(inbound) = r.inbox.pop_front() {
+            any |= came_or_went(r, &inbound);
+        }
+    }
+    if any {
+        let _ = r.refresh();
+    }
+}
+
 /// What remotes asked for while the session is idle. Returns the first
 /// line among it that is to be served as typed; what follows it waits in
 /// `r.inbox` for the next look.
