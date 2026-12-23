@@ -119,6 +119,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[sandbox] network` | both | yours, then the project's (once trusted) | |
 | `[sandbox] root` | yours only | | it decides what of the host the guest can read |
 | `[local]` | yours only | | what to download and run is not a repository's to choose |
+| `[manager]` | yours only | | whether an agent may answer your sessions' tool approvals is not a repository's to choose |
 | `[[diagnostics]]` | the project's only | | checkers run the project's build (`cargo check` runs build scripts), and a list replaces detection: one list for every project would be wrong for most |
 
 The **backend** row in `/config` writes your user file.
@@ -725,6 +726,25 @@ Put the table in your user-global `atelier.toml` to make it your choice
 for every project. A project's counts only once the project is
 [trusted](trust.md): whether peers may set an instance to work is not a
 repository's to decide.
+
+## `[manager]`
+
+What an agent may decide in your place through the
+[Manager tools](manager-tools.md) (`atelier manager mcp`).
+
+```toml
+[manager]
+approvals = false   # keep tool approvals to yourself (default: true)
+```
+
+| Field       | Type    | Meaning |
+|-------------|---------|---------|
+| `approvals` | boolean | `true` (default): the tools may answer a session's pending tool approval — once, always or deny. `false`: `session_approve` reports what is asked and leaves the decision to you, as `atelier manager mcp --no-approvals` does |
+
+The table is read from your user-global `atelier.toml` only. A project's
+`[manager]` is ignored, trusted or not: it can neither hand your approvals
+to an agent nor take them away. Questions (the `ask` tool) can always be
+answered through the tools. See [Approvals](manager-tools.md#approvals).
 
 ## `[[hooks]]`
 

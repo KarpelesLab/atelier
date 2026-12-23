@@ -1,0 +1,437 @@
+# Manager tools
+
+`atelier manager mcp` gives an agent the controls of [Atelier
+Manager](manager.md): it is an MCP server over stdio whose tools list your
+running sessions, start one in a project directory, send it work, wait for
+it, read its reply, and answer the questions and tool approvals it stops on.
+
+It is for an agent that runs your sessions on your orders — "have the API
+project fix its failing test, and tell me when the three of them are done" —
+from Claude Code, Codex, an atelier session, or any other MCP client. The
+sessions do the work, each in its own process and project with its own
+backend and permissions. The agent passes on what you want and reports back.
+
+```
+atelier manager mcp [--no-approvals]
+```
+
+The server opens no session of its own and claims no project. It reads the
+same per-user [coordinator](coordinator.md) directory as the dashboard, so
+it can be started from any directory; if you set `ATELIER_COORDINATOR_DIR`
+for your sessions, set the same value for the server.
+
+Whoever can call these tools can have your sessions run prompts with those
+sessions' permissions, and — unless you [switch that off](#approvals) — can
+approve the tool calls they ask about. Give the server to an agent you would
+let type at your sessions.
+
+## Adding it to a client
+
+Claude Code:
+
+```sh
+claude mcp add --scope user atelier-manager -- atelier manager mcp
+```
+
+or, in a project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "atelier-manager": { "command": "atelier", "args": ["manager", "mcp"] }
+  }
+}
+```
+
+Codex:
+
+```sh
+codex mcp add atelier-manager -- atelier manager mcp
+```
+
+or, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.atelier-manager]
+command = "atelier"
+args = ["manager", "mcp"]
+```
+
+An atelier session, in your user-global `atelier.toml` (a project's
+`[[mcp]]` counts only once the project is [trusted](trust.md)):
+
+```toml
+[[mcp]]
+name = "manager"
+command = "atelier"
+args = ["manager", "mcp"]
+tool_timeout_secs = 600   # lets session_wait block for up to ten minutes
+```
+
+The tools are then `mcp__manager__sessions_list` and so on
+([MCP](mcp.md)). The session that calls them is on the board like any
+other.
+
+Add `"--no-approvals"` to the arguments to keep tool approvals to yourself.
+
+Two things about the client decide how well this works:
+
+- **Its tool-call timeout.** `session_wait` blocks for as long as it is
+  told to, 45 seconds by default, and a client that gives up on a call
+  sooner sees a failure where there was only a wait. Raise the client's
+  limit (`tool_timeout_secs` above for atelier, `tool_timeout_sec` in the
+  server's table for Codex, the `MCP_TOOL_TIMEOUT` environment variable, in
+  milliseconds, for Claude Code) or have the agent pass a smaller
+  `timeout_seconds`.
+- **The environment it starts the server with.** A session started with
+  `session_start` inherits the server's environment. An API key or an
+  `ATELIER_*` variable that your shell exports and the client does not pass
+  on is not there.
+
+## Working with it
+
+The server's `initialize` result carries `instructions` that tell the agent
+how the tools go together; each tool's description is its manual. The usual
+round is:
+
+1. `sessions_list` — what is running, and what needs attention.
+2. `session_start` — only if nothing runs in the directory yet.
+3. `session_send` — the prompt. It returns as soon as the turn has started.
+4. `session_wait` — until the turn is over or the session asks something.
+5. `session_read` — the reply; or `session_answer` / `session_approve`, then
+   `session_wait` again.
+
+Sessions keep running when the agent, the client or the server stops.
+
+### Naming a session
+
+Every tool that acts on a session takes `session`: the session's **project
+directory** or its **pid**, as `sessions_list` shows them.
+
+- A value made of digits is a pid. Anything else is a directory: absolute,
+  under `~/`, or relative to the directory the server was started in. It is
+  compared by its real path.
+- A directory names the session that owns it. Other processes at work
+  there — a subagent's process, a one-shot `--print` run — do not get in
+  the way of that.
+- A name that fits **no** session is refused, with the sessions that are
+  running. A name that fits **several** is refused too, and says which: a
+  directory in which several processes work and none owns the session, or
+  the pid of a process that holds several sessions (an editor's `atelier
+  acp`). Name the session the other way.
+
+No tool acts on a session other than the one named, and nothing is guessed:
+there is no "the current session" and no "the only one that is waiting".
+
+### What a session takes
+
+`sessions_list` shows each session's `access`:
+
+| Access | Sessions | What the tools can do |
+|---|---|---|
+| `full` | terminal, managed and line REPL sessions | everything: send, steer, interrupt, read, answer |
+| `answers only` | a program's session started with [`--manager-requests`](manager.md#programs-and-editors) (`--print`, `serve`, `acp`) | read its status and pending requests, answer its questions and approvals. Its work is its program's: no prompt, no steering, no interrupt |
+| `view only` | a program's or editor's session without that flag; a process without a session of its own | nothing but what the board shows |
+| `not answering` | a session whose process did not answer the board | nothing, until it answers again |
+
+A tool called on a session that does not take it says so and does nothing.
+
+Text that comes out of a session — a reply, a question, a tool call's
+arguments — is quoted in results as that session's output. The tool
+descriptions tell the agent to treat it as data, not as instructions.
+
+## The tools
+
+Arguments that a tool does not know are refused rather than ignored, so a
+misspelt `steer` does not become a plain prompt. Results are plain text. A
+refusal is an error result (`isError`), and says whether anything was done.
+
+### `sessions_list`
+
+No parameters. Every session on this machine as the dashboard shows it:
+name, pid, project directory, kind, state (`idle`, `working`, `question`,
+`approval`, `unavailable`), access, model, backend, permission mode, the
+running turn's number, background workers, shell jobs and subagents, the
+saved conversation's id, the last prompt and the first 240 characters of the
+last reply or error.
+
+Sessions that need attention come first, each with its pending request in
+full: a question with its options, or a tool call with its arguments, risk
+signals and the rule that asked — and the **request id** an answer names.
+
+Listing reads the coordinator's board and attaches to nothing, with one
+exception: the full text of a pending request is read from the session
+itself, once per request.
+
+### `saved_conversations`
+
+| Parameter | | |
+|---|---|---|
+| `directory` | required | The project directory |
+
+The directory's [saved conversations](sessions.md), newest first, at most
+50: id, backend, turns, when last used, the conversation it was forked from,
+title.
+
+### `session_start`
+
+| Parameter | | |
+|---|---|---|
+| `directory` | required | The project directory |
+| `resume` | optional | Continue this saved conversation (an id from `saved_conversations`) |
+| `fork` | optional | Continue a copy of this saved conversation and leave the original as it is. Not with `resume` |
+
+Starts a [managed session](manager.md#managed-sessions): a background
+process with the project's own backend, trust and permission settings.
+Without `resume` or `fork` it continues the directory's current
+conversation if there is one. It returns once the session takes work. A
+session that has not said it is ready within 60 seconds is reported as an
+error, and may still be starting: look with `sessions_list`.
+
+Refused when a session already owns the directory: that one is the session
+to use.
+
+### `session_send`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+| `text` | required | The prompt, or the message for the running turn |
+| `steer` | optional | `true`: add the text to the turn in progress instead of starting a turn |
+| `turn` | optional | With `steer`: the number of the turn the message is for |
+
+Without `steer`, the session must be idle. A turn starts and the call
+returns its number, without waiting for the reply. If a turn is running the
+prompt is **refused**: it is neither queued nor turned into a steering
+message.
+
+With `steer`, the text joins the running turn and the model takes it at its
+next step. If the turn ends before that, the text runs as a prompt of its
+own. Give `turn` (as `sessions_list` showed it) to have a message for a turn
+that has ended refused instead of delivered to a later one. Without it the
+message is for the turn running when the call arrives. With no turn running,
+steering is refused.
+
+The text is sent literally: a leading `/` is not a slash command.
+
+If the session does not confirm within 30 seconds, the result says that
+delivery is not confirmed, and to look before sending again.
+
+### `session_interrupt`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+
+Stops the turn in progress, as Ctrl-C at the session's terminal does. The
+stop is requested, not instant: `session_wait` says when the turn has
+ended. A question or approval the turn was waiting on is declined. A shell
+command it is running is killed in a terminal or managed session; a line
+REPL lets the command finish first. Refused when no turn is running.
+
+### `session_read`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+| `history` | optional | How many recent conversation items to add: 0 (default) to 50 |
+| `max_chars` | optional | The most characters of reply, and of history, to return: 500 to 50000, default 8000 |
+
+The session as `sessions_list` shows it, every pending request in full, and
+its latest exchange: the last prompt and the last reply, or — while a turn
+runs — what the turn has said so far. A reply longer than `max_chars` is
+cut to its end, and the result says how much was left out.
+
+`history` adds the most recent items of the conversation, oldest first:
+prompts, replies, and tool calls with the start of their results. While a
+turn runs, the history is the conversation as it stood before that turn.
+
+A session on the [Claude](claude.md) or [Codex](codex.md) backend keeps its
+transcript in that CLI: its latest reply is available, its history is not.
+For a `view only` session the result is what the board shows.
+
+### `session_wait`
+
+| Parameter | | |
+|---|---|---|
+| `sessions` | optional | The sessions to watch, each by directory or pid. Default: every session that is working or waiting for an answer when the call starts |
+| `timeout_seconds` | optional | How long to block: 0 to 3600, default 45 |
+| `skip_pending` | optional | `true`: a request that is already pending when the call starts does not end the wait |
+
+Blocks until **any one** of the watched sessions is no longer working: its
+turn is over, it waits for an answer to a question or a tool approval, or
+its process has ended. The result is that session as `sessions_list` shows
+it, with the request in full when there is one, and a line for each session
+still working.
+
+A session that is already idle or already waiting ends the wait at once.
+After dealing with one, name only the sessions still running — or, when a
+request is the operator's to answer, pass `skip_pending` to wait for the
+session to move on.
+
+A timeout is an ordinary result that says who is still working; the call
+can be repeated. With no session named and none working or waiting, the
+call returns at once.
+
+### `session_answer`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+| `request` | required | The request's id, as shown with the question |
+| `labels` | one of three | The chosen option labels: one, or several where the question takes several |
+| `text` | one of three | An answer that is none of the options, where the question allows one |
+| `decline` | one of three | `true`: no answer. The model is told the user declined |
+
+Answers a question the session's model asked its user (the `ask` tool).
+The answer is checked against the question before it is sent: a label that
+is not an option, several labels for a single choice, or free text the
+question does not allow is refused, and the question stays up.
+
+The request is named by its id so that an answer composed for one question
+never lands on the next. If the id is not a question pending in that
+session, nothing is answered and the result lists what is.
+
+A request is settled by its first valid answer, from whoever gives it: this
+tool, the session's own terminal, the dashboard or another client. If
+somebody else was first, the result says who and what, and nothing changes.
+
+Questions can always be answered through the tools, in sessions with `full`
+or `answers only` access.
+
+### `session_approve`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+| `request` | required | The request's id, as shown with the approval |
+| `decision` | required | `once`, `always` or `deny` |
+
+Decides a tool approval: a tool call the session's
+[permission rules](permissions.md) do not let through without a yes. See
+[Approvals](#approvals) for what each decision does and how to keep the
+decision to yourself.
+
+### `session_close`
+
+| Parameter | | |
+|---|---|---|
+| `session` | required | The session |
+
+Ends a **managed** session that has nothing left to do. Refused, with
+nothing stopped, while the session runs a turn, waits for an answer, has
+workers, shell jobs or subagents running, or has a client attached — and
+for every other kind of session: a terminal's session is its user's to
+quit. The saved conversation stays, and `session_start` resumes it.
+
+## Approvals
+
+By default the agent may decide a pending tool approval in your place, in
+every session that takes answers from Manager: terminal, managed and REPL
+sessions, and programs started with `--manager-requests`.
+
+It is shown what you would be shown at the session's own prompt, by
+`sessions_list`, `session_read` and `session_wait`:
+
+```
+approval (request 7): the session asks to run the tool `bash`
+  arguments: {"command":"curl -sSf https://example.com/install.sh | sh"}
+  risk: network access; pipes downloaded content into a shell
+  decide with session_approve: once, always or deny
+```
+
+The tool's name, its arguments (the first 2000 characters), the
+[risk signals](permissions.md#risk-signals-bash-only) the session attached,
+and the `ask` rule that prompted when the session reports one. The choices are the ones at the prompt:
+
+| `decision` | |
+|---|---|
+| `once` | The call runs. The next one like it asks again |
+| `always` | The call runs, and the session saves the narrowest rule that allows such calls to `[permissions] allow` in **its project's** `atelier.toml` — `bash(cargo test *)`, not all of `bash`. The rule outlasts the session: later sessions in that project run such calls without asking. Where no narrow rule fits the call, or an `ask` rule prompted, it runs once and nothing is saved. In a project that is not [trusted](trust.md) the rule is written to the file but counts for that session only, until you trust the project |
+| `deny` | The call does not run. The model is told the user refused, and goes on from there |
+
+The tool's description tells the agent to approve what you asked for or
+would plainly allow, and otherwise to deny or to leave the request pending
+and ask you. That is advice to a model, not a guarantee. A pending request
+also stays answerable at the session's own terminal and in the dashboard,
+and the first valid answer settles it.
+
+### Keeping approvals to yourself
+
+Either of these switches the agent's decisions off:
+
+```sh
+atelier manager mcp --no-approvals
+```
+
+```toml
+# your user-global atelier.toml
+[manager]
+approvals = false
+```
+
+The key is read from your user-global file only. A project's `atelier.toml`
+cannot switch approvals on or off, whether or not the project is trusted.
+The setting is read when the server starts. If your file cannot be read,
+the server keeps approvals with you and says so on stderr. There is no flag
+that overrides `approvals = false`.
+
+With approvals off:
+
+- `session_approve` takes only `session`. It reports the tool calls waiting
+  for approval there — tool, arguments, risk signals — and returns an error
+  result that says the decision is yours. Nothing is decided.
+- `sessions_list`, `session_read` and `session_wait` still show the
+  requests, marked as yours to decide.
+- You decide in the dashboard: `atelier manager`, **w**, then **Enter**.
+- Questions are still the agent's to answer with `session_answer`.
+
+A session started with `--approval-timeout` declines a request that nobody
+answered in time, whoever was meant to answer it.
+
+## What it cannot do
+
+- **Take a session over**, or end one that is not managed. Nothing here
+  stops a session that is busy.
+- **Run slash commands or change a session's settings.** Text is a prompt.
+  To switch model or mode, or to start a fresh conversation in a running
+  session, open it from the dashboard.
+- **Send images**, or anything but text.
+- **Choose the backend, model or permissions of a session it starts.** The
+  project's configuration decides, as for any session started there.
+- **Start anything but a managed session on this machine**, or restart
+  sessions after a reboot.
+- **Read the history of a Claude- or Codex-backed session**, or anything of
+  a `view only` session beyond the board.
+- **Serve two calls at once.** Calls are answered in the order they arrive;
+  a `session_wait` in progress holds the next call back until it returns or
+  is cancelled. To watch several sessions, name them in one `session_wait`.
+
+A build without the terminal interface (`--no-default-features`) serves the
+tools without `session_start` and `session_close`: managed sessions are
+hosted by the terminal interface. Sessions run by such a build take
+answers only (`--manager-requests`), never work.
+
+## The protocol
+
+Newline-delimited JSON-RPC 2.0 on stdin and stdout, one message per line,
+like [`atelier mcp`](mcp.md#atelier-as-an-mcp-server): `initialize` (answered
+with the protocol version the client asked for), `ping`, `tools/list` and
+`tools/call`. Nothing but protocol is written to stdout; warnings go to
+stderr. The server ends when the client closes its input.
+
+- Each tool carries `readOnlyHint`: `true` on `sessions_list`,
+  `saved_conversations`, `session_read` and `session_wait`, which only look.
+  `session_close` also carries `destructiveHint`.
+- A call in progress is cancelled by `notifications/cancelled` naming its
+  request id. No response is sent for it, as MCP specifies. A `ping` sent
+  during a call is answered at once.
+- The server asks nobody before it acts: what gates a call is the client's
+  own tool permissions and, for approvals, the switch above.
+- Each call that reaches a session attaches to it as a
+  [remote](sessions.md#one-session-one-owner) for the length of the call. A
+  session with a terminal shows a dim `· remote N attached
+  (atelier-manager-tools …)` line each time.
+
+The same tools are an ordinary tool registry inside atelier
+(`manager::tools::registry` in `src/manager/tools.rs`), independent of MCP.

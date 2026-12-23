@@ -9,7 +9,8 @@ To start work, press **n**, enter a project directory and press Enter. A blank
 line uses the current directory. Relative paths and `~/` work too. When the
 session is ready, press **m**, type your request and press Enter. You can
 leave with **q** while it runs. Reopen Manager and press **w** to find the
-next session that needs you.
+next session that needs you. To have an agent do this for you, give it the
+same controls as [MCP tools](manager-tools.md): `atelier manager mcp`.
 
 | Key | In the dashboard |
 |---|---|
