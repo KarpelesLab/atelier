@@ -2580,6 +2580,17 @@ mod tests {
         assert_eq!(walk(&p, "glob", Some("/home/me")), NoRule);
         // Some of what is below `src` is not all of it.
         assert_eq!(walk(&p, "tree", Some("src")), NoRule);
+        // A pattern for everything is one, as it was on the JSON arguments.
+        for all in ["grep(*)", "grep(**)", "grep(/**)"] {
+            let p = policy(&[all], &[], &[]);
+            for start in [None, Some("src"), Some("/etc"), Some("../..")] {
+                assert_eq!(walk(&p, "grep", start), Allow, "{all} from {start:?}");
+            }
+            let p = policy(&[], &[], &[all]);
+            for start in [None, Some("src/a.rs"), Some("/etc")] {
+                assert_eq!(walk(&p, "grep", start), Deny, "{all} from {start:?}");
+            }
+        }
         // Deny and ask come first, here as everywhere.
         let p = policy(&["grep(src/**)"], &["grep(src/gen/**)"], &["grep(*.pem)"]);
         assert_eq!(walk(&p, "grep", Some("src/lib")), Deny);
@@ -3821,7 +3832,7 @@ mod tests {
         // A fetch that was refused leaves nothing to go by.
         let mut gate = Gate::new("redirect-refused", perms(&[], &[], &["web_fetch"]));
         assert!(approve(&mut gate, false, &mut ui).is_err());
-        assert!(redirect::take(&gate.dir, &start).is_none());
+        assert!(redirect::take(&start).is_none());
         assert_eq!(ui.asked, 0);
     }
 
@@ -3886,7 +3897,7 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(refused.unwrap_err(), "error: nobody to ask");
-        assert!(redirect::take(&gate.dir, &start).is_none());
+        assert!(redirect::take(&start).is_none());
     }
 
     /// What an MCP call looks like is said above its prompt, as for `bash`.

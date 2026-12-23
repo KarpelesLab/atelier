@@ -369,6 +369,12 @@ whose approval is not shown its hooks, and where the rules and the HTTP
 client do not read the same host out of an address. A `web_fetch` run by a
 [subagent in a process of its own](agents.md) is approved in the parent
 process and knows nothing of the rules: it stops at every redirect too.
+And where the same URL was approved under different rules or modes and not
+yet fetched under each — two agents with
+[rules of their own](agents.md#rules-of-its-own) asking for one address at
+once — a redirect is followed, or refused, only if every one of them says
+so: atelier cannot tell which approval is whose call, so the hop ends the
+fetch, and the call for its address is judged under that agent's rules.
 
 Only HTTP redirects are followed: a page that sends a browser elsewhere
 (`<meta http-equiv="refresh">`, a script) is returned as the page it is.

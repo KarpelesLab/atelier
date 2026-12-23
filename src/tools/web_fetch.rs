@@ -103,10 +103,7 @@ impl Tool for WebFetchTool {
 
         // What the call was approved under, which its redirects go by. A
         // call nobody approved has none, and follows none.
-        let clearance = ctx
-            .approved
-            .then(|| redirect::take(ctx.project_root, url))
-            .flatten();
+        let clearance = ctx.approved.then(|| redirect::take(url)).flatten();
         let (response, landed) = match fetch(method, url, &args, clearance.as_ref())? {
             Fetched::Page { response, landed } => (response, landed),
             Fetched::Halted(told) => return Ok(told),
