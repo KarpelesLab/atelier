@@ -8846,6 +8846,105 @@ fn a_subagents_search_leaves_out_what_the_rules_name_wherever_it_runs() {
     }
 }
 
+/// Subagents in plan mode — a command the project's `[plan] reads` vouches
+/// for runs for a subagent as it does for the session, once the project
+/// is trusted: whichever kind of subagent it is, and above all one in the
+/// background, whose calls the rules decide without the session. In a
+/// project that is not trusted, the entry does not count for it either.
+#[cfg(unix)]
+#[test]
+fn a_subagent_in_plan_mode_runs_what_the_projects_plan_reads_vouch_for() {
+    let kinds = [
+        ("foreground", false, false, true),
+        ("background", true, false, true),
+        ("process", false, true, true),
+        ("background-process", true, true, true),
+        ("background-untrusted", true, false, false),
+    ];
+    for (kind, background, process, trusted) in kinds {
+        let base = Scratch(unique_dir(&format!("plan-reads-agent-{kind}")));
+        let joined = Joined {
+            dir: base.0.join("proj"),
+            coord: base.0.join("run"),
+        };
+        let dir = joined.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("busy.txt"), "busy\n").unwrap();
+        // The allow rule is the user's own, in force either way: what the
+        // project adds is its word that the command only reads.
+        let user = dir.join(".no-user-config/atelier");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(
+            user.join("atelier.toml"),
+            "[permissions]\nallow = [\"bash(expr *)\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("atelier.toml"), "[plan]\nreads = [\"expr *\"]\n").unwrap();
+        if trusted {
+            trust_project(&dir);
+        }
+
+        let started = Instant::now();
+        let mock = Mock::by_body(Arc::new(move |body| {
+            let results = messages_of(&request(body), "tool").len();
+            if system_message(body).contains(GENERAL_MARKER) {
+                return match results {
+                    0 => json_tool_call(
+                        "call",
+                        "bash",
+                        serde_json::json!({"command": "expr 40 + 2"}),
+                    ),
+                    _ => text_response("CHILD-REPORT"),
+                };
+            }
+            match results {
+                0 => json_tool_call(
+                    "call_task",
+                    "task",
+                    serde_json::json!({
+                        "agent": "general",
+                        "prompt": "CHILD-TASK",
+                        "background": background,
+                        "process": process,
+                    }),
+                ),
+                n if background && !body.contains(AGENT_NOTICE) => busy_step(started, n),
+                _ => text_response("parent done"),
+            }
+        }));
+        let mut cmd = match process {
+            true => joined.atelier(&mock.base_url()),
+            false => atelier(&mock.base_url(), &dir),
+        };
+        cmd.args([
+            "-p",
+            "--mode",
+            "plan",
+            "--output-format",
+            "stream-json",
+            "go",
+        ]);
+        let out = finish(cmd, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{kind}: {stderr}");
+
+        let child = requests_with_system(&mock, GENERAL_MARKER);
+        let results = messages_of(child.last().expect("the agent ran"), "tool");
+        assert_eq!(results.len(), 1, "{kind}: {results:?}");
+        let ran = &results[0];
+        match trusted {
+            true => assert!(
+                ran.contains("42") && !ran.starts_with("error:"),
+                "{kind}: {ran}"
+            ),
+            false => assert!(
+                ran.starts_with("error: plan mode: bash is not available"),
+                "{kind}: {ran}"
+            ),
+        }
+    }
+}
+
 /// Subagents and the directory tools — the plain case: an agent with no
 /// rules of its own, working in the project directory. Its search runs
 /// under the session's rules as the session's own would: without the paths

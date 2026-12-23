@@ -199,11 +199,10 @@ Entries in your own file (`$XDG_CONFIG_HOME/atelier/atelier.toml`) always
 count. A project's `[plan] reads` is the repository's word for what a
 program does, in the one mode that promises nothing changes: it is a
 [gated setting](trust.md), shown entry by entry when you are asked to trust
-the project, and not counted before. The two lists add up. One place takes
-your own file's entries only: the calls of a [background
-subagent](agents.md#in-the-background), which are decided without the
-session — a command only the project vouches for is refused there in plan
-mode.
+the project, and not counted before. The two lists add up, for the session
+and for every [subagent](agents.md) it starts — one [in the
+background](agents.md#in-the-background) goes by the list as it stood when
+the agent started.
 
 When the list has entries, a plan-mode refusal names them, so the model
 knows what it could have run instead:

@@ -546,6 +546,10 @@ pub(super) struct Rules {
     /// The agent's own rules, whose denials are made in its name.
     pub(super) own: Option<Own>,
     pub(super) mode: Mode,
+    /// The project's `[plan] reads` as they applied when the agent started
+    /// — a trusted project's — for plan mode to let through what they
+    /// vouch for; the user's own are the policy's already.
+    pub(super) reads: Vec<String>,
     /// The project, and the agent's worktree when it has one: a call made
     /// there is also read as the same call in the project (see `rules`).
     pub(super) place: Place,
@@ -568,7 +572,7 @@ impl Rules {
         arguments: &str,
         show: &mut dyn FnMut(Shown),
     ) -> Result<Option<Arc<Screen>>, String> {
-        let policy = Policy::load(&self.permissions);
+        let policy = Policy::load(&self.permissions).vouching(&self.reads);
         self.decide_under(&policy, tool, arguments, show)
     }
 
@@ -853,6 +857,7 @@ mod tests {
             },
             own: None,
             mode,
+            reads: Vec::new(),
             place,
             tools: crate::tools::builtin_registry(),
             reviewer: Mutex::new(Detached {

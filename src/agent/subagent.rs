@@ -936,6 +936,7 @@ impl Session {
             },
             own,
             mode: self.mode,
+            reads: self.trust.plan_reads(&self.settings.plan.reads),
             place: Place::new(&self.root, root),
             tools: self.tools.filtered(|tool| task.agent.allows(tool)),
             reviewer: std::sync::Mutex::new(approvals::Detached {
@@ -1815,6 +1816,7 @@ mod tests {
                 permissions: Default::default(),
                 own: None,
                 mode: parent.mode,
+                reads: Vec::new(),
                 place: Place::new(&root, None),
                 tools: builtin_registry(),
                 reviewer: std::sync::Mutex::new(approvals::Detached {
