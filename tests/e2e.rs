@@ -8640,3 +8640,56 @@ fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
         assert_eq!(of_type(&events, "approval").len(), 1, "{events:?}");
     }
 }
+
+/// Agents — an `effort` that names no variant is found before the agent is
+/// called. `atelier doctor` reports the file as skipped, with the names it
+/// could have used, and a session's `task` tool does not offer the agent:
+/// not in its description, not among the names a call may give. An agent
+/// whose `effort` is a variant of the (trusted) project's own is offered.
+#[test]
+fn an_agent_whose_effort_names_no_variant_is_reported_and_not_offered() {
+    let mock = Mock::start(always("done"));
+    let dir = unique_dir("effort-names-no-variant");
+    let _scratch = Scratch(dir.clone());
+    let agents = dir.join(".atelier/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let file = |effort: &str| format!("---\ndescription: Thinks.\neffort: {effort}\n---\nBody\n");
+    std::fs::write(agents.join("deep.md"), file("high")).unwrap();
+    std::fs::write(agents.join("mine.md"), file("careful")).unwrap();
+    std::fs::write(agents.join("typo.md"), file("hihg")).unwrap();
+    let toml = "[variant.careful]\nreasoning_effort = \"high\"\ntemperature = 0.2\n";
+    std::fs::write(dir.join("atelier.toml"), toml).unwrap();
+    trust_project(&dir);
+
+    let args = ["doctor", "--offline", "--json"];
+    let out = run_atelier(&mock.base_url(), &dir, &args, None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = &json_lines(&out)[0];
+    let check = doctor_check(report, "agents");
+    assert_eq!(check["status"], "warn", "{check}");
+    let detail = check["detail"].as_str().unwrap();
+    // The two built-in agents, `deep` and `mine`.
+    assert!(detail.starts_with("4 found; skipped: "), "{detail}");
+    assert!(
+        detail.ends_with(
+            "typo.md: `effort` names no variant: \"hihg\" — use off, careful, high, low, medium"
+        ),
+        "{detail}"
+    );
+    assert_eq!(mock.requests(), 0);
+
+    let out = run_print(&mock.base_url(), &dir, "hello");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = request(&mock.body(0));
+    let tools = sent["tools"].as_array().unwrap();
+    let task = tools.iter().find(|t| t["function"]["name"] == "task");
+    let task = &task.expect("the task tool")["function"];
+    assert_eq!(
+        task["parameters"]["properties"]["agent"]["enum"],
+        serde_json::json!(["deep", "explore", "general", "mine"])
+    );
+    let description = task["description"].as_str().unwrap();
+    assert!(description.contains("\n- deep: Thinks."), "{description}");
+    assert!(description.contains("\n- mine: Thinks."), "{description}");
+    assert!(!description.contains("typo"), "{description}");
+}

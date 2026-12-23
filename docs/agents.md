@@ -109,10 +109,16 @@ model thinks as hard as the session does at the moment it starts.
 
 A name that is no variant of your configuration makes the file invalid like
 any other mistake in it: `/agents` lists it under `skipped:` with the names
-it could have used, and a `task` call for that agent is an error result
-saying the same. (Whether a name is a variant depends on your
-`atelier.toml`, so this is checked by the session, not when the file is
-read: `atelier doctor` does not report it.)
+it could have used, [`atelier doctor`](troubleshooting.md) reports it the
+same way, the `task` tool does not offer the agent to the model, and a
+`task` call that names it all the same is an error result saying why.
+
+Whether a name is a variant depends on your `atelier.toml`, so this is
+checked against the configuration, not when the file is read. The `task`
+tool goes by the variants the session started with: when you `/trust` a
+project during a session and its file defines the variant an agent names,
+that agent can be run from then on, and is offered to the model from the
+next session.
 
 ### `.claude/agents`
 

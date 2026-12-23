@@ -629,10 +629,10 @@ fn open(
     // Subagents run on atelier's own loop; the CLIs have their own (see
     // `tools::task`). A subagent starts none.
     if !cli && child.is_none() {
-        tools.register(Box::new(tools::task::TaskTool::new(
-            root.clone(),
-            agents::global_dir(),
-        )));
+        tools.register(Box::new(
+            tools::task::TaskTool::new(root.clone(), agents::global_dir())
+                .knowing(&cfg.variant_names()),
+        ));
     }
     let context = context::default_providers(
         settings.diagnostics.clone(),

@@ -55,7 +55,7 @@ What each check looks at:
 | `VM worker` | In delegate mode, lists available CLI executables and the default when [`vm_task`](workers.md#choosing-a-worker) omits `agent` |
 | `endpoint`, `model offered` | `GET <base>/models`: whether it answered, how long it took (connect timeout 5 s), and whether the configured model is in the list — a warning when it is not, since some servers serve one model under any name. Skipped with `--offline` |
 | `instructions` | The [instruction files](configuration.md#instruction-files) that load at startup, in order, with sizes |
-| `memory`, `skills`, `commands`, `agents` | How many of each a session would find; files that were skipped are named with the reason |
+| `memory`, `skills`, `commands`, `agents` | How many of each a session would find; files that were skipped are named with the reason — an agent whose [`effort`](agents.md#reasoning-effort) names no variant of your configuration among them |
 | `hooks` | The user's and the project's [hooks](hooks.md), and whether the project's are approved to run |
 | `mcp` | Each configured [MCP server](mcp.md). They are programs, so they are only listed — unless `--mcp`, which starts each one and reports the time to connect and its number of tools |
 | `coordinator` | Whether the [coordinator](coordinator.md) is running (it is asked, never started), or why it is off |

@@ -651,16 +651,25 @@ pub fn command(found: &Found, root: &Path, note: &dyn Fn(&Agent) -> Option<Strin
 mod tests {
     use super::*;
 
+    /// Removes a test's directory when the test ends, passed or not.
+    struct Cleared(PathBuf);
+
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A fresh project root and global agents directory under the system
-    /// temp dir — never the real home.
-    fn dirs(name: &str) -> (PathBuf, PathBuf) {
+    /// temp dir — never the real home — and what removes them.
+    fn dirs(name: &str) -> (PathBuf, PathBuf, Cleared) {
         let base =
             std::env::temp_dir().join(format!("atelier-agents-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (root, global) = (base.join("project"), base.join("global"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&global).unwrap();
-        (root, global)
+        (root, global, Cleared(base))
     }
 
     fn write(path: PathBuf, text: &str) {
@@ -670,7 +679,7 @@ mod tests {
 
     #[test]
     fn builtins_exist_and_never_get_task() {
-        let (root, global) = dirs("builtins");
+        let (root, global, _cleared) = dirs("builtins");
         let found = discover(&root, Some(&global));
         let names: Vec<&str> = found.agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["explore", "general"]);
@@ -724,7 +733,7 @@ mod tests {
         let err = with("sandbox").unwrap_err().to_string();
         assert!(err.contains("`isolation` must be \"worktree\""), "{err}");
 
-        let (root, global) = dirs("isolation");
+        let (root, global, _cleared) = dirs("isolation");
         write(
             root.join(".atelier/agents/writer.md"),
             "---\ndescription: d\nisolation: worktree\n---\nBody",
@@ -754,7 +763,7 @@ mod tests {
         let err = with("yes").unwrap_err().to_string();
         assert!(err.contains("`process` must be true or false"), "{err}");
 
-        let (root, global) = dirs("process");
+        let (root, global, _cleared) = dirs("process");
         write(
             root.join(".atelier/agents/talker.md"),
             "---\ndescription: d\nprocess: true\n---\nBody",
@@ -789,7 +798,7 @@ mod tests {
 
         // Whether a name is a variant is the configuration's to say: the
         // session's check skips the file and says why, like any other.
-        let (root, global) = dirs("effort");
+        let (root, global, _cleared) = dirs("effort");
         let file = |effort: &str| format!("---\ndescription: d\neffort: {effort}\n---\nBody");
         write(root.join(".atelier/agents/deep.md"), &file("high"));
         write(root.join(".atelier/agents/mine.md"), &file("careful"));
@@ -878,7 +887,7 @@ mod tests {
             "{err}"
         );
 
-        let (root, global) = dirs("rules");
+        let (root, global, _cleared) = dirs("rules");
         write(
             root.join(".atelier/agents/fixer.md"),
             "---\ndescription: d\nallow: bash(cargo test *)\ndeny: bash(rm *), write(.github/**)\n---\nBody",
@@ -939,7 +948,7 @@ mod tests {
             .is_err()
         );
 
-        let (root, global) = dirs("broken");
+        let (root, global, _cleared) = dirs("broken");
         write(root.join(".atelier/agents/bad.md"), "no front matter");
         write(root.join(".atelier/agents/notes.txt"), "not an agent");
         let found = discover(&root, Some(&global));
@@ -950,7 +959,7 @@ mod tests {
 
     #[test]
     fn project_beats_global_beats_builtin() {
-        let (root, global) = dirs("precedence");
+        let (root, global, _cleared) = dirs("precedence");
         let file = |d: &str| format!("---\ndescription: {d}\n---\nPrompt of {d}");
         write(global.join("explore.md"), &file("global explore"));
         write(global.join("helper.md"), &file("global helper"));

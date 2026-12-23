@@ -28,13 +28,44 @@ pub struct TaskTool {
     root: PathBuf,
     /// The user-global agents directory, fixed when the tool is built.
     global: Option<PathBuf>,
+    /// The variant names of the session's configuration, once the tool has
+    /// been told them (see [`TaskTool::knowing`]).
+    variants: Option<Vec<String>>,
 }
 
 impl TaskTool {
     /// The tool for the project at `root`: its description lists the agents
     /// found there and in `global`.
     pub fn new(root: PathBuf, global: Option<PathBuf>) -> Self {
-        Self { root, global }
+        Self {
+            root,
+            global,
+            variants: None,
+        }
+    }
+
+    /// Offer only the agents a session with these variants can run: an
+    /// agent whose `effort` names none of them is one the session refuses
+    /// when it is called (see [`Found::check_efforts`]), so it is left out
+    /// of the description and of the names a call may give.
+    ///
+    /// The names are the configuration's as the session starts. A project
+    /// file trusted later may add variants: an agent that names one of
+    /// those can be run from then on, and is offered from the next session.
+    pub fn knowing(mut self, variants: &[&str]) -> Self {
+        self.variants = Some(variants.iter().map(|v| v.to_string()).collect());
+        self
+    }
+
+    /// The agents to offer: read per request, so an agent file added
+    /// mid-session is offered at the next step.
+    fn offered(&self) -> Found {
+        let mut found = agents::discover(&self.root, self.global.as_deref());
+        if let Some(variants) = &self.variants {
+            let known: Vec<&str> = variants.iter().map(String::as_str).collect();
+            found.check_efforts(&known);
+        }
+        found
     }
 }
 
@@ -141,9 +172,7 @@ impl Tool for TaskTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        // Built per request, so an agent file added mid-session is offered
-        // at the next step.
-        let found = agents::discover(&self.root, self.global.as_deref());
+        let found = self.offered();
         let mut description = "Run a subagent on a task and get its final report. The \
             subagent works in a fresh conversation with its own tools: it sees NOTHING of \
             this conversation, only the `prompt` you write. So write a complete, \
@@ -242,6 +271,52 @@ mod tests {
             spec.parameters["properties"]["agent"]["enum"],
             json!(["explore", "general"])
         );
+    }
+
+    /// An agent whose `effort` names no variant of the configuration is
+    /// one the session refuses to run: the tool does not offer it, in the
+    /// description or among the names a call may give.
+    #[test]
+    fn an_agent_whose_effort_names_no_variant_is_not_offered() {
+        let base = std::env::temp_dir().join(format!("atl-task-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        struct Cleared(PathBuf);
+        impl Drop for Cleared {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleared = Cleared(base.clone());
+        let agents = base.join(".atelier/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let file = |effort: &str| format!("---\ndescription: Thinks.\neffort: {effort}\n---\nBody");
+        std::fs::write(agents.join("deep.md"), file("high")).unwrap();
+        std::fs::write(agents.join("mine.md"), file("careful")).unwrap();
+        std::fs::write(agents.join("typo.md"), file("hihg")).unwrap();
+        let names = |tool: &TaskTool| {
+            let spec = tool.spec();
+            let listed = ["deep", "mine", "typo"]
+                .into_iter()
+                .filter(|name| spec.description.contains(&format!("\n- {name}: Thinks.")))
+                .collect::<Vec<_>>();
+            (
+                listed,
+                spec.parameters["properties"]["agent"]["enum"].clone(),
+            )
+        };
+
+        // Told nothing of the configuration, it offers what is defined.
+        let tool = TaskTool::new(base.clone(), None);
+        let all = json!(["deep", "explore", "general", "mine", "typo"]);
+        assert_eq!(names(&tool), (vec!["deep", "mine", "typo"], all));
+
+        // Told the variants, it offers what they can run.
+        let tool = tool.knowing(&["high", "low", "medium"]);
+        let usable = json!(["deep", "explore", "general"]);
+        assert_eq!(names(&tool), (vec!["deep"], usable));
+        let tool = tool.knowing(&["careful", "high", "low", "medium"]);
+        let usable = json!(["deep", "explore", "general", "mine"]);
+        assert_eq!(names(&tool), (vec!["deep", "mine"], usable));
     }
 
     #[test]

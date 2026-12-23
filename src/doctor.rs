@@ -223,7 +223,7 @@ fn examine(root: &Path, opts: &Options) -> Report {
         check_endpoint(&mut report, &cfg, opts.offline);
     }
     check_instructions(&mut report, root);
-    check_extensions(&mut report, root, &settings, &trust);
+    check_extensions(&mut report, root, &settings, &trust, &cfg);
     // The servers of both files (a project's server replacing the user's
     // of the same name), as a session would have them once trusted.
     let defaults = trust.layered(&settings, &user).defaults;
@@ -607,7 +607,13 @@ fn check_instructions(report: &mut Report, root: &Path) {
 
 /// What extends the agent here: memory, skills, commands, agents, hooks.
 /// Counts when all is well; a warning naming each file that was skipped.
-fn check_extensions(report: &mut Report, root: &Path, settings: &Settings, trust: &Trust) {
+fn check_extensions(
+    report: &mut Report,
+    root: &Path,
+    settings: &Settings,
+    trust: &Trust,
+    cfg: &Config,
+) {
     let store = memory::Store::new(root, memory::global_dir());
     let notes = store.list();
     let global = notes
@@ -625,8 +631,12 @@ fn check_extensions(report: &mut Report, root: &Path, settings: &Settings, trust
     let listed = commands::list(root, commands::global_dir().as_deref());
     report.ok("commands", format!("{} custom command(s)", listed.len()));
 
-    let found = agents::discover(root, agents::global_dir().as_deref());
-    counted(report, "agents", found.agents.len(), &found.invalid);
+    check_agents(
+        report,
+        root,
+        agents::global_dir().as_deref(),
+        &cfg.variant_names(),
+    );
 
     // Whether the project's hooks run is part of whether the project is
     // trusted (see `trust`).
@@ -677,6 +687,16 @@ fn check_extensions(report: &mut Report, root: &Path, settings: &Settings, trust
             format!("{detail}; left out: {}", problems.join("; ")),
         );
     }
+}
+
+/// The agents a session here could run. `variants` are the names its
+/// configuration knows: an agent whose `effort` names none of them is one
+/// the session skips (see [`agents::Found::check_efforts`]), so it is
+/// reported here with the files that could not be read.
+fn check_agents(report: &mut Report, root: &Path, global: Option<&Path>, variants: &[&str]) {
+    let mut found = agents::discover(root, global);
+    found.check_efforts(variants);
+    counted(report, "agents", found.agents.len(), &found.invalid);
 }
 
 /// Which language servers the `symbols` tool has for this project, and
@@ -874,6 +894,46 @@ mod tests {
         assert!(table.starts_with("at `review`: "), "{table}");
 
         assert!(located("[defaults\nmodel = 1\n").starts_with("syntax error: "));
+    }
+
+    /// An agent whose `effort` names no variant of the configuration is
+    /// reported as skipped, with the names it could have used — as the
+    /// session reports it — and is not counted among the usable ones.
+    #[test]
+    fn an_agent_whose_effort_names_no_variant_is_reported() {
+        let base = std::env::temp_dir().join(format!("atl-doctor-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        struct Cleared(std::path::PathBuf);
+        impl Drop for Cleared {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleared = Cleared(base.clone());
+        let agents = base.join(".atelier/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let file = |effort: &str| format!("---\ndescription: d\neffort: {effort}\n---\nBody");
+        std::fs::write(agents.join("deep.md"), file("high")).unwrap();
+        std::fs::write(agents.join("typo.md"), file("hihg")).unwrap();
+
+        let mut report = Report::default();
+        check_agents(&mut report, &base, None, &["high", "low", "medium"]);
+        let text = report.text();
+        // The two built-in agents and `deep`.
+        assert!(text.contains("agents: 3 found; skipped: "), "{text}");
+        assert!(
+            text.contains(
+                "typo.md: `effort` names no variant: \"hihg\" — use off, high, low, medium"
+            ),
+            "{text}"
+        );
+        assert!(text.starts_with("warn"), "{text}");
+        assert!(!report.failed());
+
+        // With a configuration that has the variant, nothing is wrong.
+        let mut report = Report::default();
+        check_agents(&mut report, &base, None, &["hihg", "high"]);
+        assert_eq!(report.text().trim_end(), "ok    agents: 4 found");
     }
 
     #[test]
