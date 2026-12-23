@@ -959,7 +959,7 @@ One per thing the session reports. Events of a turn carry its id as
 | `request/cancelled` | `id`, `reason` | A request atelier made no longer needs an answer |
 | `session/closed` | `reason`, `by` | The session is no longer this process's; see below |
 | `turn/started` | `turn`, `text`, `from` | [Shared sessions](#a-session-shared-with-its-terminal) only: a turn started, with this prompt, typed at the owner's terminal or sent by a remote |
-| `session/updated`, `event/input` | | Shared sessions only: the model or the mode changed; a slash command was entered at another front end |
+| `session/updated`, `event/input` | | Shared sessions only: the model or the mode changed, or the conversation was replaced; a slash command was entered at another front end |
 
 The payloads are those of the [`stream-json` events](headless.md#events-stream-json)
 of the same name (`text`, `tool_start`, `tool_end`, `file_change`, …): the
@@ -1494,7 +1494,7 @@ running now. `session` is as of the last time the session was idle.
 | `event/*` between turns | `event/idle`, which also carries the output of commands typed at the owner's terminal |
 | `event/input` | A slash command was entered at another front end: `{"text": "/mode plan", "from": "terminal"}`, ahead of its output. (Inside `event/idle`, with `kind: "input"`, when it was typed at the owner's terminal; a prompt is announced by its `turn/started` instead) |
 | `session/status` | Also `remotes`: how many are attached |
-| `session/updated` | A notification: what the session is has changed — its model, its mode, its tools — at the owner's terminal or from a remote (`/model`, `/mode`, a setting, an MCP server added). The params are `session/status`'s, less `busy`, `turn` and `queued` |
+| `session/updated` | A notification: what the session is has changed — its model, its mode, its tools — at the owner's terminal or from a remote (`/model`, `/mode`, a setting, an MCP server added). The params are `session/status`'s, less `busy`, `turn` and `queued`. They also hold `"conversation"` when the conversation the session holds was replaced, at whichever front end: `"new"` after `/new` (nothing has been said in it), `"switched"` after `/resume`, `/fork` or a confirmed `/rewind`. What a client shows of the conversation is then no longer what the session holds: [`session/history`](#sessionhistory) answers with what it holds now, and atelier's remote terminal reads and shows it again. A turn replaces nothing — the first gives the conversation its `conversation_id`, without this notification — and neither does `/compact` |
 | `shutdown` | **Detaches** this remote (`{}`, then the connection is closed). `force` means nothing: leaving ends nothing, and neither the session nor its turn, its jobs or its agents are touched — as when the connection just closes. Ending the session is [`session/stop`](#leaving-and-the-owner-leaving) |
 
 A remote may start a turn while the owner's user is typing: the session

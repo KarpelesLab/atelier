@@ -60,6 +60,7 @@ use super::{
 };
 use crate::agent::Approval;
 use crate::own::Live;
+use crate::own::remote::Replaced;
 use crate::rpc::code::METHOD_NOT_FOUND;
 use crate::serve::code::{NO_TURN, TURN_RUNNING};
 use crate::tools::ask::{Answer, Question};
@@ -68,7 +69,7 @@ use crate::tools::terminal::CommandInput;
 /// How long the owner has to answer the handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How much of the conversation so far is shown on attaching.
-const HISTORY: usize = 200;
+pub(super) const HISTORY: usize = 200;
 /// How long a line the owner was too busy to take waits before it is sent
 /// again.
 const AGAIN: Duration = Duration::from_millis(200);
@@ -120,6 +121,9 @@ enum Sent {
     Owner,
     /// `commands/list`, for the names Tab completes.
     Commands,
+    /// `session/history`, asked because the session holds another
+    /// conversation than the one shown here.
+    History,
 }
 
 /// A screen to put up, on what the owner answered.
@@ -664,12 +668,43 @@ fn show_history(r: &mut Renderer, history: &Value) {
         }
         return;
     }
+    show_items(r, history, "the conversation so far");
+}
+
+/// The session holds another conversation than the one this terminal
+/// shows above: say so, and show what it holds now — `history`, the end of
+/// it as `session/history` answers with it — as a terminal that attaches
+/// is shown it. At the owner's terminal and at every remote.
+pub(super) fn show_replaced(r: &mut Renderer, history: &Value, replaced: Replaced) {
+    r.commit_pending_if_any();
+    let nothing = history["items"].as_array().is_none_or(Vec::is_empty);
+    let line = match replaced {
+        Replaced::New => "── a new conversation ──",
+        // A CLI backend keeps its own transcript.
+        Replaced::Switched if history["stored"] == false => {
+            "── the session holds another conversation now (its transcript is the backend's own, \
+             and is not shown here) ──"
+        }
+        Replaced::Switched if nothing => {
+            "── the session holds another conversation now: nothing has been said in it yet ──"
+        }
+        Replaced::Switched => {
+            return show_items(r, history, "the conversation the session holds now");
+        }
+    };
+    r.push_line(line.into(), true);
+}
+
+/// The items of `history`, between a line that says what they are and one
+/// that says where they end.
+fn show_items(r: &mut Renderer, history: &Value, what: &str) {
+    let items = history["items"].as_array().cloned().unwrap_or_default();
     let total = history["total"].as_u64().unwrap_or(0);
     let shown = items.len() as u64;
     r.push_line(
         match history["more"] == true {
-            true => format!("── the conversation so far (the last {shown} of {total} items) ──"),
-            false => "── the conversation so far ──".to_string(),
+            true => format!("── {what} (the last {shown} of {total} items) ──"),
+            false => format!("── {what} ──"),
         },
         true,
     );
@@ -1242,8 +1277,21 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                 r.push_line(format!("  ↳ {what} at {who}"), true);
             }
         }
-        // The model or the mode was changed, here or elsewhere.
-        "session/updated" => link.learn(params),
+        // The model or the mode was changed, here or elsewhere — or the
+        // conversation the session holds was replaced (`/new`, `/resume`,
+        // `/fork`, `/rewind`, at any front end): what this terminal shows
+        // above is no longer it, and what it is now is shown.
+        "session/updated" => {
+            link.learn(params);
+            match params["conversation"].as_str() {
+                Some("new") => show_replaced(r, &Value::Null, Replaced::New),
+                Some("switched") => {
+                    let limit = json!({ "limit": HISTORY });
+                    link.request("session/history", limit, Sent::History);
+                }
+                _ => {}
+            }
+        }
         "session/closed" => {
             let line = match params["reason"].as_str() {
                 Some("taken_over") => format!(
@@ -1381,6 +1429,7 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
         // A turn started first, or the owner is from before it could be
         // asked: the names stay as they were, and Tab is not waited for.
         (Sent::Commands, Some(_)) => r.aids.tab_waits = false,
+        (Sent::History, None) => show_replaced(r, result, Replaced::Switched),
         // The turn ended first: the message is a prompt of its own.
         (Sent::Steer(line), Some(NO_TURN)) => {
             link.busy = false;
@@ -1417,7 +1466,7 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
         // A turn that ended before it could be stopped needs no stopping.
         (Sent::Interrupt, Some(NO_TURN)) => {}
         (Sent::Steer(_) | Sent::Interrupt, None) => {}
-        (Sent::Interrupt | Sent::Status | Sent::Owner, Some(_)) => {
+        (Sent::Interrupt | Sent::Status | Sent::Owner | Sent::History, Some(_)) => {
             r.push_line(format!("! {}", why.unwrap_or_default()), false);
         }
     }

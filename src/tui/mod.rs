@@ -418,6 +418,9 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
             }
             as_is = trimmed.starts_with('/');
         }
+        // What the session holds, for whether a command replaces it
+        // (`/new`, `/resume`, `/fork`, `/rewind`).
+        let held = (!as_is && trimmed.starts_with('/')).then(|| host::held(&session));
         // Commands and prompts share one dispatcher. Scope the TuiUi borrow so
         // `r` is free again in the match arms.
         let outcome = if as_is {
@@ -465,6 +468,15 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
                 // what remotes are told the session is.
                 r.status = build_status(&session, turn);
                 host::publish(&session);
+                // The conversation was replaced: this terminal shows what
+                // the session holds now, as every remote does on being
+                // told (`session/updated`, sent by the hub just above).
+                let replaced = held.and_then(|held| held.replaced_by(&host::held(&session)));
+                if let Some(replaced) = replaced
+                    && front == Front::Terminal
+                {
+                    client::show_replaced(&mut r, &host::last_items(&session), replaced);
+                }
                 if let Some(asked) = &asked {
                     answer(asked, true, "handled");
                 }

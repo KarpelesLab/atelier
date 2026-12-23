@@ -3264,6 +3264,116 @@ fn a_remote_terminal_edits_the_settings_on_a_screen_of_its_own() {
     assert_eq!(owner.exit(), 0);
 }
 
+/// When the conversation a session holds is replaced — `/new`, `/resume`,
+/// `/fork`, `/rewind`, at whichever terminal — every terminal on the
+/// session shows what it holds now, as a terminal that attaches is shown
+/// it, and after `/new` a line that says the conversation is new. A
+/// program is told the same (`session/updated`'s `conversation`), and
+/// reads `session/history` again.
+#[test]
+fn every_terminal_shows_the_conversation_that_replaced_the_one_it_showed() {
+    for background in [false, true] {
+        let mock = echo();
+        let dir = project(if background { "swap-bg" } else { "swap" });
+        // The first terminal is the owner's own, or one of two on a
+        // session in the background.
+        let mut first = match background {
+            false => Term::owner(&mock, &dir, &[]),
+            true => Term::start(&mock, &dir, &[]),
+        };
+        if background {
+            first.wait_for("remote control of the session of pid");
+        }
+        let mut second = Term::start(&mock, &dir, &["--attach"]);
+        second.wait_for("remote control of the session of pid");
+        let mut program = Remote::attach(&dir, false);
+        let replaced = |program: &mut Remote| {
+            let updated = program.next("the conversation to be replaced", |m| {
+                m["method"] == "session/updated" && m["params"]["conversation"].is_string()
+            });
+            updated["params"].clone()
+        };
+        let texts = |program: &mut Remote| -> Vec<String> {
+            let history = program.result("session/history", json!({}));
+            let items = history["items"].as_array().unwrap().iter();
+            items
+                .filter_map(|item| item["text"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        first.line("say one");
+        first.wait_for("re: one");
+        second.wait_for("re: one");
+        wait_idle(&dir);
+        let one = program.result("session/status", json!({}))["conversation_id"].clone();
+        let one = one.as_str().expect("a saved conversation").to_string();
+
+        // A new one, asked for at the second terminal.
+        second.line("/new");
+        for term in [&first, &second] {
+            term.wait_for("── a new conversation ──");
+        }
+        let updated = replaced(&mut program);
+        assert_eq!(updated["conversation"], "new", "{updated}");
+        assert!(updated["conversation_id"].is_null(), "{updated}");
+        assert_eq!(texts(&mut program), Vec::<String>::new());
+        // (A change that replaces nothing says nothing of the conversation.)
+        second.line("/mode plan");
+        let updated = program.notification("session/updated");
+        assert!(updated.get("conversation").is_none(), "{updated}");
+        second.line("/mode auto-edit");
+        second.wait_for("mode: auto-edit");
+
+        first.line("say two");
+        for term in [&first, &second] {
+            term.wait_for("re: two");
+        }
+        wait_idle(&dir);
+
+        // The first one again, asked for at the first terminal: both show
+        // it from its start, and a prompt goes on from it.
+        first.line(&format!("/resume {one}"));
+        for term in [&first, &second] {
+            term.wait_for(
+                "── the conversation the session holds now ──\r\n› say one\r\nre: one\r\n",
+            );
+            term.wait_times("re: one", 2);
+            // (Each came to a session with nothing to show yet.)
+            term.wait_times("── now ──", 1);
+        }
+        let updated = replaced(&mut program);
+        assert_eq!(updated["conversation"], "switched", "{updated}");
+        assert_eq!(updated["conversation_id"], one.as_str(), "{updated}");
+        assert_eq!(texts(&mut program), ["say one", "re: one"]);
+
+        // A fork is another conversation that holds the same; a rewind to
+        // before the first prompt, one that holds nothing.
+        second.line("/fork");
+        for term in [&first, &second] {
+            term.wait_times("── the conversation the session holds now ──", 2);
+            term.wait_times("re: one", 3);
+        }
+        let updated = replaced(&mut program);
+        assert_eq!(updated["conversation"], "switched", "{updated}");
+        assert_ne!(updated["conversation_id"], one.as_str(), "{updated}");
+        first.line("/rewind 1 chat --confirm");
+        for term in [&first, &second] {
+            term.wait_for(
+                "── the session holds another conversation now: nothing has been said in it \
+                 yet ──",
+            );
+        }
+        assert_eq!(replaced(&mut program)["conversation"], "switched");
+        assert_eq!(texts(&mut program), Vec::<String>::new());
+
+        drop(program);
+        second.keys(b"\x04");
+        assert_eq!(second.exit(), 0);
+        first.line(if background { "/stop" } else { "/quit" });
+        assert_eq!(first.exit(), 0);
+    }
+}
+
 /// `git` in `dir`, with an identity of the test's and none of the
 /// machine's configuration.
 fn git(dir: &Path, args: &[&str]) -> String {

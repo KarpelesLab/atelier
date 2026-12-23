@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::{PROMPT, Renderer, TuiUi, build_status};
 use crate::agent::{Approval, Session};
 use crate::events;
-use crate::own::remote::{self, Answered, Asked, Inbound, Snapshot};
+use crate::own::remote::{self, Answered, Asked, Held, Inbound, Snapshot};
 use crate::rpc::{self, Failure, Id};
 use crate::tools::ask::{Answer, Question};
 
@@ -65,6 +65,29 @@ pub(super) fn snapshot(session: &Session) -> Snapshot {
 
 pub(super) fn publish(session: &Session) {
     remote::publish(|| snapshot(session));
+}
+
+/// The conversation the session holds, for whether a command replaced it
+/// (see [`Held::replaced_by`]): the remotes are told by the hub, which
+/// compares what is published, and this terminal by its own loop.
+pub(super) fn held(session: &Session) -> Held {
+    Held {
+        conversation: session.conversation_id().map(str::to_string),
+        empty: session.transcript().is_empty(),
+    }
+}
+
+/// The end of the conversation the session holds, as `session/history`
+/// answers with it: what a terminal shows of a conversation it was not
+/// there for.
+pub(super) fn last_items(session: &Session) -> Value {
+    let page = crate::serve::history::Page::parse(&json!({ "limit": super::client::HISTORY }));
+    let mut history = match page {
+        Ok(page) => page.cut(session.transcript()),
+        Err(_) => json!({}),
+    };
+    history["stored"] = Value::Bool(!session.is_cli());
+    history
 }
 
 /// One line of the transcript for a remote that came or went.

@@ -28,6 +28,29 @@ ID from the command line. Switching clears the active goal, loops,
 staged images and file read tracking. Finish background agents first.
 In [Manager](manager.md), press **h** to open a saved conversation.
 
+When the conversation the session holds is replaced — by `/resume`,
+`/fork`, a confirmed `/rewind`, or `/new` — every terminal on the session
+shows what it holds now, as a terminal that attaches is shown it:
+
+```text
+› /resume 6f2c41d09e7a5b13
+resumed session (14 message(s)) · 6f2c41d09e7a5b13
+── the conversation the session holds now ──
+› now fix the off-by-one
+⚙ edit {"path":"src/parser.rs","old_string":"depth > 8","new_string":"depth >= 8"}
+✓ replaced 1 occurrence(s) in src/parser.rs
+Fixed the off-by-one in `parser::nested`.
+── now ──
+```
+
+The last 200 items are shown, and the first line says so when there are
+more (`(the last 200 of 512 items)`). After `/new` the line is `── a new
+conversation ──`; a conversation in which nothing has been said yet (a
+rewind to before the first prompt) and one whose transcript a CLI backend
+keeps for itself (`claude`, `codex`) are each said in one line instead.
+What stands above the line on the terminal is what the session held
+before.
+
 ## Restoring a checkpoint
 
 Run `/rewind` or `/undo` to list prompts. The number selects the state
@@ -357,6 +380,10 @@ Fixed the off-by-one in `parser::nested`.
   and `/workers` is the [review screen](worker-review.md) there, the same
   way. The session goes on behind either screen, whose title says when a
   turn runs or an answer is waited for.
+- **A conversation replaced at one terminal is replaced at both**:
+  `/new`, `/resume`, `/fork` and `/rewind` change what the one session
+  holds, and each terminal then shows what that is (see [Choosing a
+  conversation](#choosing-a-conversation)).
 - **A screen at the owner's terminal holds nothing up either.** While
   `/config` or `/workers` is up there, what a remote asks is answered and
   a turn it starts runs, as at any other time; the screen's title says so

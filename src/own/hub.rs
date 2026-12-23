@@ -174,6 +174,62 @@ pub(crate) struct Snapshot {
     pub codex_thread: Option<String>,
 }
 
+/// What tells the conversation a session holds from another one, between
+/// two looks at the session at rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The saved conversation's id; none before the first turn of one.
+    pub conversation: Option<String>,
+    /// Nothing has been said in it.
+    pub empty: bool,
+}
+
+/// How the conversation a session holds was replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// By one in which nothing has been said: `/new`.
+    New,
+    /// By another one, or an earlier state of the same: `/resume`,
+    /// `/fork`, `/rewind`.
+    Switched,
+}
+
+impl Replaced {
+    /// As `session/updated` says it (`conversation`).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Replaced::New => "new",
+            Replaced::Switched => "switched",
+        }
+    }
+}
+
+impl Held {
+    /// Whether the session, which held `self`, holds another conversation
+    /// in holding `now`. A turn does not make it another one — the first
+    /// gives it its id, and each adds to it — and neither does a
+    /// compaction, which leaves a summary where the oldest items were.
+    pub(crate) fn replaced_by(&self, now: &Held) -> Option<Replaced> {
+        let emptied = !self.empty && now.empty;
+        if self.conversation == now.conversation && !emptied {
+            return None;
+        }
+        Some(match now.conversation.is_none() && now.empty {
+            true => Replaced::New,
+            false => Replaced::Switched,
+        })
+    }
+}
+
+impl Snapshot {
+    fn held(&self) -> Held {
+        Held {
+            conversation: self.status["conversation_id"].as_str().map(str::to_string),
+            empty: self.history.is_empty(),
+        }
+    }
+}
+
 /// Who did something, as events name them: the owner's own terminal, or a
 /// remote by its number.
 pub(crate) fn origin(by: Option<u64>) -> String {
@@ -1247,16 +1303,20 @@ impl Hub {
     }
 
     /// Leave the session as it is now, for what is answered without it.
-    /// When what it is has changed — the model, the mode, the tools — the
-    /// remotes are told (`session/updated`), whoever changed it.
+    /// When what it is has changed — the model, the mode, the tools, or
+    /// the conversation it holds — the remotes are told
+    /// (`session/updated`), whoever changed it.
     pub(super) fn publish(&self, snapshot: Snapshot) {
         let (line, targets) = {
             let mut state = lock(&self.state);
+            // (The first look at the session replaces nothing.)
+            let replaced = match state.snapshot.status.is_object() {
+                true => state.snapshot.held().replaced_by(&snapshot.held()),
+                false => None,
+            };
             // A cleared conversation must lose its dashboard excerpts
             // and any in-memory CLI reply along with its transcript.
-            let previous = &state.snapshot.status["conversation_id"];
-            let switched = previous.is_string() && *previous != snapshot.status["conversation_id"];
-            if switched
+            if replaced.is_some()
                 || (snapshot.history.is_empty()
                     && snapshot.codex_thread.is_none()
                     && snapshot.claude_session.is_none())
@@ -1265,13 +1325,21 @@ impl Hub {
                 state.last_reply.clear();
                 state.last_error.clear();
             }
-            let changed = switched || state.snapshot.describe != snapshot.describe;
+            let changed = replaced.is_some() || state.snapshot.describe != snapshot.describe;
             state.snapshot = snapshot;
             if !changed || state.remotes.is_empty() {
                 return;
             }
-            let updated = notification("session/updated", state.snapshot.status.clone());
-            (updated, state.targets(false))
+            // What the remotes show of the conversation is no longer what
+            // the session holds: said, for them to read it again.
+            let mut params = state.snapshot.status.clone();
+            if let Some(replaced) = replaced {
+                params["conversation"] = Value::from(replaced.name());
+            }
+            (
+                notification("session/updated", params),
+                state.targets(false),
+            )
         };
         for remote in targets {
             remote.send(&line);
@@ -1587,6 +1655,37 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn adds to the conversation a session holds, and a compaction
+    /// shortens it; only what leaves the session with another one — or
+    /// with none — replaces it.
+    #[test]
+    fn what_replaces_the_conversation_a_session_holds() {
+        let held = |conversation: Option<&str>, empty: bool| Held {
+            conversation: conversation.map(str::to_string),
+            empty,
+        };
+        let fresh = held(None, true);
+        let one = held(Some("one"), false);
+        // The first turn (saved, or of a session that saves nothing), the
+        // turns after it, and a look that finds nothing changed.
+        assert_eq!(fresh.replaced_by(&one), Some(Replaced::Switched));
+        assert_eq!(fresh.replaced_by(&held(None, false)), None);
+        assert_eq!(one.replaced_by(&one), None);
+        assert_eq!(fresh.replaced_by(&fresh), None);
+        // `/new`, where conversations are saved and where they are not.
+        assert_eq!(one.replaced_by(&fresh), Some(Replaced::New));
+        assert_eq!(held(None, false).replaced_by(&fresh), Some(Replaced::New));
+        // `/resume`, `/fork`; a rewind to before the first prompt.
+        let two = held(Some("two"), false);
+        assert_eq!(one.replaced_by(&two), Some(Replaced::Switched));
+        assert_eq!(
+            one.replaced_by(&held(Some("rewound"), true)),
+            Some(Replaced::Switched)
+        );
+        assert_eq!(Replaced::New.name(), "new");
+        assert_eq!(Replaced::Switched.name(), "switched");
+    }
 
     fn hub() -> Arc<Hub> {
         let record = Record {

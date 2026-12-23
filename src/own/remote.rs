@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::hub::Hub;
-pub(crate) use super::hub::{Answered, Asked, Inbound, Snapshot, origin};
+pub(crate) use super::hub::{Answered, Asked, Held, Inbound, Replaced, Snapshot, origin};
 use crate::rpc::{Failure, Id};
 use crate::tools::terminal::{CommandEvent, CommandInput};
 
