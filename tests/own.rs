@@ -6030,3 +6030,94 @@ fn a_session_in_its_own_terminal_is_restarted_by_hand() {
     owner.line("/quit");
     assert_eq!(owner.exit(), 0);
 }
+
+// ------------------------------------------------- the owner's own terminal
+
+/// A session in its own terminal that is made to exit where it is — ended
+/// from a remote in a turn that will not end — gives the terminal back as
+/// a quit does: the modes it had, pasting unmarked again, the cursor on a
+/// line of its own with nothing under it of a draft of several rows, and
+/// then the line that says what happened.
+#[test]
+fn a_terminal_made_to_exit_is_given_back_as_a_quit_leaves_it() {
+    let release = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&release);
+    let mock = Mock::start(Arc::new(move |_, _, _| {
+        // The model that never answers.
+        while !held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }));
+    let dir = project("forced-exit");
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    owner.line("think forever");
+    wait_until("the request to reach the model", || mock.requests() == 1);
+    // A draft of three rows is on the input line (Ctrl-J starts a row).
+    owner.keys(b"row one\nrow two\nrow three");
+    owner.wait_for("row three");
+
+    let mut remote = Remote::attach(&dir, false);
+    remote.result("session/stop", json!({}));
+    assert_eq!(owner.exit(), 0);
+    release.store(true, Ordering::SeqCst);
+    let raw = owner.raw();
+    let said = raw
+        .rfind("this session was stopped (/stop at remote 1); it has ended.")
+        .unwrap_or_else(|| panic!("no last word in {raw:?}"));
+    // Out of what was drawn: a fresh line, and nothing below it.
+    let left = "\x1b[0m\x1b[?25h\r\n\x1b[J";
+    let cleared = raw
+        .rfind(left)
+        .unwrap_or_else(|| panic!("the terminal was not cleared below the cursor: {raw:?}"));
+    assert!(cleared < said, "{raw:?}");
+    assert!(
+        !raw[cleared + left.len()..].contains("row t"),
+        "the draft was drawn again after the terminal was given back: {raw:?}"
+    );
+    // Pasting is unmarked again, and that is the last word on it.
+    let off = raw.rfind("\x1b[?2004l").expect("paste marks turned off");
+    assert!(
+        raw.rfind("\x1b[?2004h").is_some_and(|on| on < off),
+        "{raw:?}"
+    );
+    assert!(cleared < off, "{raw:?}");
+    assert!(ateliers_in(&dir).is_empty());
+}
+
+/// A question asked between turns — here by `/workers merge` — is answered
+/// on the input line of the terminal that owns the session, and what is
+/// pasted there is part of the answer: text for the line, which a paste
+/// never enters, and which Enter gives.
+#[test]
+fn what_is_pasted_answers_a_question_asked_between_turns() {
+    let mock = echo();
+    let dir = project("paste-answer");
+    let result = a_workers_commit(&dir);
+    let id = "0123456789abcdef0123456789abcdef";
+    git(
+        &dir,
+        &["update-ref", &format!("refs/atelier/workers/{id}"), &result],
+    );
+    let mut owner = Term::owner(&mock, &dir, &["--mode", "delegate"]);
+    owner.line(&format!("/workers merge {id}"));
+    owner.wait_for("Fast-forward your checkout from");
+    let notes = || std::fs::read_to_string(dir.join("notes")).unwrap_or_default();
+
+    // The second choice, pasted with the line end a copied line has: it
+    // is on the line, drawn there, and not given.
+    let lines = drawn(&owner, "› 2");
+    owner.keys(b"\x1b[200~2\r\x1b[201~");
+    owner.wait_times("› 2", lines + 1);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(notes(), "one\n");
+    assert!(!owner.text().contains("answered"), "{}", owner.text());
+    // Enter gives it.
+    owner.keys(b"\r");
+    wait_until("the checkout to have the result", || {
+        notes() == "one\ntwo\n"
+    });
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), result);
+
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}

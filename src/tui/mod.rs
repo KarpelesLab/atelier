@@ -274,11 +274,14 @@ pub(crate) fn run_session(mut session: Session, hosted: Option<Hosted<'_>>) -> R
     };
     let guard = if front == Front::Terminal {
         let guard = RawGuard::enable()?;
+        // The process may be made to exit where it is, with no guard
+        // dropped: the terminal is given back as the guard gives it back —
+        // out of a full screen first, and with pasting unmarked again and
+        // the modes it had (`term::restore`).
         crate::own::on_forced_exit(|| {
             let mut out = io::stdout();
             let _ = write!(out, "{}", screen::forced_exit());
-            let _ = write!(out, "{}{}\r\n", term::RESET, term::SHOW_CURSOR);
-            let _ = out.flush();
+            give_back(&mut out);
             term::restore();
         });
         Some(guard)
@@ -2368,19 +2371,25 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) {
         // Still raw here (the modes come back when `_raw` drops, after
-        // this): leave the shell prompt on a fresh line below the cursor's
-        // row, with nothing under it of what was drawn there — the rest
-        // of a draft of several rows, or what was listed under it.
-        let mut out = io::stdout();
-        let _ = write!(
-            out,
-            "{}{}\r\n{}",
-            term::RESET,
-            term::SHOW_CURSOR,
-            term::CLEAR_DOWN
-        );
-        let _ = out.flush();
+        // this).
+        give_back(&mut io::stdout());
     }
+}
+
+/// Leave the terminal to the shell, while it is still raw: the shell
+/// prompt on a fresh line below the cursor's row, with nothing under it of
+/// what was drawn there — the rest of a draft of several rows, or what was
+/// listed under it. On the way out, however the interface leaves: its
+/// guard dropped, or the process made to exit where it is.
+fn give_back(out: &mut impl Write) {
+    let _ = write!(
+        out,
+        "{}{}\r\n{}",
+        term::RESET,
+        term::SHOW_CURSOR,
+        term::CLEAR_DOWN
+    );
+    let _ = out.flush();
 }
 
 #[cfg(test)]
