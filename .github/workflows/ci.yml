@@ -75,7 +75,24 @@ jobs:
           test "$EXIT_CODE" = 0
           test "$(printf '%s' "$RESULT")" = $'Local answer\nSecond line'
       - name: test
-        run: cargo test
+        # In a temporary directory of the run's own, to see what the tests
+        # leave there: nothing. They keep what they create in one directory
+        # of it, `atelier-tests/`, and remove that as each test process
+        # exits (tests/support/tmp.rs). Anything else in the temporary
+        # directory, or anything left in that one, fails the step — whether
+        # the tests passed or not.
+        run: |
+          export TMPDIR="$RUNNER_TEMP/t"
+          mkdir "$TMPDIR"
+          status=0
+          cargo test || status=$?
+          left=$(find "$TMPDIR" -mindepth 1 ! -path "$TMPDIR/atelier-tests" | head -n 50)
+          if [ -n "$left" ]; then
+            echo "::error::cargo test left files in the temporary directory ($TMPDIR)"
+            printf '%s\n' "$left"
+            exit 1
+          fi
+          exit "$status"
 
   action:
     # The GitHub Action's scripts (action.yml, .github/action/*.sh; see

@@ -207,6 +207,8 @@ impl Runner {
         cmd.env_clear()
             .env("PATH", path)
             .env("HOME", self.path("home"))
+            // Where the scripts' `mktemp` goes: the runner's own directory.
+            .env("TMPDIR", self.path("tmp"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
