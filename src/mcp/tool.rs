@@ -78,6 +78,12 @@ impl McpTool {
         parameters: Value,
         annotations: Annotations,
     ) -> Self {
+        // The approval prompt's warnings go by a tool's name.
+        crate::risk::mcp_hints(
+            &namespaced_name,
+            annotations.read_only,
+            annotations.destructive,
+        );
         Self {
             conn,
             namespaced_name,

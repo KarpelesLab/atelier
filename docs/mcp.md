@@ -373,7 +373,9 @@ all.
 
 These are the server's claims about itself. They inform the listing; they do
 not change approval — an MCP tool asks before running whatever its server
-says, unless a [permission rule](permissions.md) allows it.
+says, unless a [permission rule](permissions.md) allows it. At that prompt a
+destructive marking is shown as a [risk signal](permissions.md#mcp-tools),
+and a read-only one only where the call's name or arguments contradict it.
 
 ## Server instructions
 

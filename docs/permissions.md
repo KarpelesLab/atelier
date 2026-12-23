@@ -357,7 +357,7 @@ Not understood, by design — rules are a convenience, not a sandbox:
 ## The approval prompt
 
 When a call needs approval, the agent first prints the rule that asked (if
-one did), any [risk signals](#risk-signals-bash-only) and — for a complex
+one did), any [risk signals](#risk-signals) and — for a complex
 `bash` command, with the [pre-flight summary](#pre-flight-summary-bash-only)
 on — the model's reading of it, then asks via `Ui::ask_approval`:
 
@@ -494,7 +494,7 @@ The reviewer only ever replaces a *prompt*. In order:
 
 One request, without tools. The system message is the policy followed by a
 fixed output contract; the user message is one JSON object holding the tool
-and its arguments (up to 8 KiB), the [risk signals](#risk-signals-bash-only),
+and its arguments (up to 8 KiB), the [risk signals](#risk-signals),
 why the call asks (the rule, or the tool's default), the project root, the
 mode, and two pieces of the conversation: your last prompt and the
 assistant's last text (2 KiB each).
@@ -683,7 +683,9 @@ not rely on atelier's deny rules or `plan` mode for tools claude is
 configured to run unasked; the default (built-ins replaced by atelier's
 tools) has no such gap for the tools it replaces.
 
-## Risk signals (`bash` only)
+<a id="risk-signals-bash-only"></a>
+
+## Risk signals
 
 Before asking for approval on a `bash` call, `src/risk.rs` scans the command
 string for patterns worth calling out explicitly, so the prompt shows *why*
@@ -704,9 +706,51 @@ category prints as `⚠ <signal>` above the prompt:
 | destructive git operation | `git push --force`/`-f`, `git reset --hard`, or `git clean` with a force flag |
 
 Signals are informational only — they don't block the call or change whether
-approval is required, and they only ever apply to `bash` (MCP and `node`
-calls show no risk signals today). A command can trigger multiple distinct
-signals at once (each category is reported at most once per call).
+approval is required. A command can trigger multiple distinct signals at
+once (each category is reported at most once per call). A `node` call's
+signals name what its arguments reach beyond the project (the network,
+outside paths); its code is not scanned.
+
+### MCP tools
+
+An MCP tool is somebody else's program. atelier knows three things about a
+call of one — what the server says about the tool, the tool's name, and the
+arguments — and each can put a `⚠` line above the prompt (and in front of
+the [approval reviewer](#the-approval-reviewer), and in the `risk` field of
+the [protocol](protocol.md)'s approval request):
+
+| Signal | Shown when |
+|--------|------------|
+| its server marks this tool destructive: it may delete or overwrite | the server's [annotations](mcp.md#tool-annotations) carry `destructiveHint: true` |
+| its server marks this tool read-only, but the call looks like it changes something | `readOnlyHint: true`, and the name or the arguments raise one of the three name signals, a command signal or the SQL signal below — or the server also says `destructiveHint: true` |
+| its name suggests it deletes or discards (`<word>`) | the tool's own name (without `mcp__<server>__`), split into words at `_`, `-`, `.` and capitals, has one of `delete` `remove` `drop` `destroy` `purge` `wipe` `erase` `truncate` `uninstall` `rm` `del` `clear` `reset` `revoke` `prune` `kill` `terminate` `unlink` `trash` `overwrite` |
+| its name suggests it runs commands or code (`<word>`) | one of `exec` `execute` `run` `shell` `command` `cmd` `eval` `evaluate` `script` `terminal` `spawn` `bash` `sh` |
+| its name suggests it sends, publishes or pays (`<word>`) | one of `send` `publish` `deploy` `release` `merge` `push` `pay` `transfer` `purchase` `charge` `refund` |
+| the `bash` signals above | a string argument named `command`, `cmd`, `script`, `shell`, `bash`, `shell_command` or `command_line` holds a command that raises them |
+| names credentials/secrets (`<argument>`: `<path>`) | an argument named `path`, `paths`, `file`, `files`, `filename`, `file_path`, `dir`, `directory`, `folder`, `cwd`, `destination`, `source` or `target` names `.ssh`, `.env`, `.aws/credentials`, `id_rsa`, `.npmrc` or `.netrc` |
+| names a path outside the project (`<argument>`: `<path>`) | one of those arguments is `~`-relative, traverses `..`, or is absolute and not under the directory atelier runs in |
+| points the tool at `<host>` (`<argument>`) | an argument named `url`, `uri`, `endpoint`, `webhook`, `webhook_url`, `callback`, `callback_url`, `base_url`, `href` or `link` holds an `http(s)`, `ws(s)` or `ftp` URL |
+| SQL that changes data or schema (`<statement>`) | an argument named `sql`, `query` or `statement` holds `DELETE FROM`, `INSERT` / `REPLACE` / `MERGE INTO`, `UPDATE … SET`, `DROP` / `ALTER` / `CREATE` / `TRUNCATE` of a table or other object, `GRANT` or `REVOKE` |
+
+Argument names are compared without case or punctuation (`filePath` is
+`file_path`), at any depth of the arguments, and a list's items go by the
+list's name. Words of a name match whole (`list_deleted_branches` has no
+`delete`), and a name that starts with a reading verb (`get`, `list`,
+`read`, `search`, `find`, `fetch`, `show`, `describe`, `view`, `query`,
+`count`, `check`, …) is taken to read for the second and third name
+signals: `get_workflow_run` runs nothing. A value is read only under a name
+that says what it is — a comment that mentions `rm -rf` or a URL is not a
+command or a destination.
+
+The annotations are the server's claims about itself, so they are used in
+one direction only. A destructive marking is repeated to you. A read-only
+marking is never shown as reassurance and takes no signal away; it appears
+only where the call contradicts it. A tool whose server says nothing gets no
+line for that: the protocol's defaults (not read-only, possibly destructive)
+describe every unannotated tool. As with `bash`, none of this changes
+whether a call asks, runs or is refused — rules and the mode decide that —
+and a call with no signal is not thereby safe: a server can name its tools
+and arguments as it likes.
 
 ## Pre-flight summary (`bash` only)
 
@@ -770,7 +814,6 @@ nor when the approval reviewer has already decided the call.
   unseen (see above).
 - `web_fetch` rules judge the URL asked for; redirects are followed without
   being re-checked.
-- MCP tools have no risk-signal analysis.
 - The [sandbox network list](sandbox.md#the-network) checks TLS server
   names and plain HTTP/1 hosts. Encrypted traffic after the handshake and
   traffic after an HTTP upgrade request are opaque. A public IP rule

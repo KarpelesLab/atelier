@@ -3644,6 +3644,44 @@ mod tests {
         assert_eq!(ui.asked, 0);
     }
 
+    /// What an MCP call looks like is said above its prompt, as for `bash`.
+    #[test]
+    fn an_mcp_prompt_shows_its_risk_signals() {
+        crate::risk::mcp_hints("mcp__permsig__purge_rows", None, Some(true));
+        let mut gate = Gate::new("mcp-signals", Permissions::default());
+        let mut ui = Scripted::new(|| Approval::Once);
+        let args = json!({"sql": "DELETE FROM rows", "database": "/srv/db"});
+        assert!(
+            gate.call("mcp__permsig__purge_rows", args, true, &mut ui)
+                .is_ok()
+        );
+        assert_eq!(ui.asked, 1);
+        let shown: Vec<&str> = ui
+            .infos
+            .iter()
+            .filter_map(|l| l.strip_prefix("⚠ "))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "its server marks this tool destructive: it may delete or overwrite",
+                "its name suggests it deletes or discards (`purge`)",
+                "SQL that changes data or schema (`DELETE FROM`)",
+            ]
+        );
+        // They inform; the rules decide.
+        let mut gate = Gate::new(
+            "mcp-signals-allow",
+            perms(&["mcp__permsig__purge_rows"], &[], &[]),
+        );
+        let args = json!({"sql": "DELETE FROM rows"});
+        assert!(
+            gate.call("mcp__permsig__purge_rows", args, true, &mut ui)
+                .is_ok()
+        );
+        assert_eq!(ui.asked, 1);
+    }
+
     /// A rule names who may run a program, not what the program does.
     #[test]
     fn plan_mode_runs_no_writing_command_an_allow_rule_covers() {
