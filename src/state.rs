@@ -113,6 +113,14 @@ fn base() -> Option<PathBuf> {
     Some(base.clone())
 }
 
+/// A directory of atelier's own beside `projects/`, called `name`: where
+/// something that is no project keeps a session (the Manager agent's
+/// directory, see `manager::agent`). Whether or not it exists yet; `None`
+/// when the environment names no place for it.
+pub fn own_dir(name: &str) -> Option<PathBuf> {
+    Some(base()?.join(name))
+}
+
 /// `root` as its state directory is named after it: resolved, or, for a
 /// directory that does not exist, made absolute.
 fn canonical(root: &Path) -> PathBuf {

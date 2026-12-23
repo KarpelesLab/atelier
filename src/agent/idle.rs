@@ -22,6 +22,9 @@
 //! has been due longest. Nothing starts while the user has text on the
 //! input line.
 //!
+//! A session with a role of its own (see [`super::role`]) has a third
+//! reason, which goes through the same seam: news its role brings it.
+//!
 //! # Waking
 //!
 //! `[coordinator] wake` (or `ATELIER_COORDINATOR_WAKE`) is `never` (the
@@ -169,7 +172,9 @@ impl Session {
         if typing {
             return None;
         }
-        self.wake(ui).or_else(|| self.fire_loop(now, ui))
+        self.wake(ui)
+            .or_else(|| self.role_news(ui))
+            .or_else(|| self.fire_loop(now, ui))
     }
 
     /// Start the turn of the loop that is due, if one is.
@@ -232,6 +237,7 @@ impl Session {
     /// does from here is on their word again.
     pub(super) fn user_typed(&mut self) {
         self.idle.woken = 0;
+        self.role_heard_user();
         if let Some(coord) = &self.coord {
             coord.set_wake_depth(0);
         }

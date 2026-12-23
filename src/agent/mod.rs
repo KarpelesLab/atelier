@@ -61,6 +61,7 @@ use crate::tools::{FileState, ToolCtx, ToolOutput, ToolRegistry, base64_encode};
 use crate::trust::{self, Trust};
 
 mod direct;
+pub(crate) mod role;
 mod script;
 mod standalone;
 mod subagent;
@@ -1181,6 +1182,10 @@ pub struct Session {
     /// atelier's. Such a session is not the project's conversation, and is
     /// never persisted as it.
     standalone: Option<String>,
+    /// Set when this session has a role of its own (the Manager agent —
+    /// see [`role`]): a conversation like any other, saved and resumed,
+    /// that speaks from its own prompt and works with its own tools.
+    role: Option<role::Role>,
     /// The project's saved session is another atelier's to write (see
     /// [`Session::leave_saved_session`]).
     unsaved: bool,
@@ -1311,6 +1316,7 @@ impl Session {
             idle,
             child: None,
             standalone: None,
+            role: None,
             unsaved: false,
             goal: None,
             background: subagent::Background::default(),
@@ -2964,6 +2970,7 @@ impl Session {
             ToolRunner {
                 tools: &self.tools,
                 review: self.standalone.is_some(),
+                role: self.role.is_some(),
                 root: &self.root,
                 fstate: &mut self.fstate,
                 settings: &mut self.settings,
@@ -2994,6 +3001,11 @@ impl Session {
             .iter()
             .filter_map(|p| p.gather(&self.root))
             .collect();
+        // A CLI speaks from its own system prompt: a session's role (see
+        // `role`) reaches it as standing context, said once.
+        if let Some(role) = &self.role {
+            items.push(role.context());
+        }
         // Plan mode is stated up front, so the model plans rather than
         // finding out one refused call at a time.
         let was_told = self.last_ctx.contains_key(MODE_NOTE);
@@ -3229,6 +3241,8 @@ struct ToolRunner<'a> {
     tools: &'a ToolRegistry,
     /// Reviewers may only use Atelier's filtered registry.
     review: bool,
+    /// So may a session with a role of its own (see [`role`]).
+    role: bool,
     root: &'a std::path::Path,
     fstate: &'a mut FileState,
     settings: &'a mut Settings,
@@ -3435,6 +3449,9 @@ impl claude::ToolHost for ToolRunner<'_> {
     fn permit(&mut self, req: crate::permissions::Request, ui: &mut dyn Ui) -> Result<(), String> {
         if self.review {
             return Err("Only Atelier's read-only tools are available during review.".into());
+        }
+        if self.role {
+            return Err(role::NO_NATIVE_TOOLS.into());
         }
         // The CLI's own tools get the `permission_request` hooks too.
         let req = crate::permissions::Request {
@@ -4239,6 +4256,7 @@ mod tests {
         let mut runner = ToolRunner {
             tools: &tools,
             review: false,
+            role: false,
             root: &root,
             fstate: &mut fstate,
             settings: &mut settings,

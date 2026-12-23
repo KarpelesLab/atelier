@@ -661,6 +661,57 @@ fn open(
     Ok(session)
 }
 
+/// Open a session with a role of its own (see `agent::role`) in the
+/// current directory, which is atelier's and no project: the Manager
+/// agent's (`manager::agent`). It speaks from `system`, has `tools` and no
+/// others, and runs in `mode`.
+///
+/// The backend, the providers and the model are the user's, as any session
+/// of theirs has them where no project says otherwise — `model` in place
+/// of the main model when one is given — and so are the permission rules,
+/// the hooks, the instruction files and the memory notes. What a project
+/// brings is left out: no project file is read, no MCP server is
+/// connected, there are no subagents, no snapshot of a checkout, and the
+/// session does not join the other instances.
+#[cfg(all(unixlike, tui))]
+pub(crate) fn open_role(
+    system: String,
+    tools: tools::ToolRegistry,
+    model: Option<&str>,
+    mode: permissions::Mode,
+    ui: &mut dyn agent::Ui,
+) -> Result<agent::Session> {
+    let root = std::env::current_dir()?;
+    let settings = Settings::default();
+    let trust = trust::Trust::load(&root, &settings, trust::Store::from_env());
+    let mut user = Settings::load_user().unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}; using empty settings");
+        Settings::default()
+    });
+    // Servers are a coding session's tools.
+    user.mcp.clear();
+    user.mcp_http.clear();
+    let (mut cfg, _) = Config::startup(None, None, &user, false)?;
+    let cli = cfg.backend.is_cli();
+    for warning in cfg.apply_settings(&settings, &user) {
+        eprintln!("warning: {warning}");
+    }
+    let files = context::InstructionFiles::new(&settings, &user);
+    let context = context::default_providers(Vec::new(), files, &trust)
+        .into_iter()
+        .filter(|provider| matches!(provider.name(), "instructions" | "memory"))
+        .collect();
+    let mut session = agent::Session::with_user(cfg, root, tools, context, settings, user, trust);
+    session.take_role(system, mode);
+    if !cli && let Some(tokens) = auth::load() {
+        session.use_chatgpt(tokens, None);
+    }
+    if let Some(model) = model {
+        session.set_model(model);
+    }
+    with_local_asking(session, false, ui)
+}
+
 /// The terminal interface as a remote of the live session `live`.
 fn attach(live: &own::Live) -> Result<u8> {
     #[cfg(tui)]

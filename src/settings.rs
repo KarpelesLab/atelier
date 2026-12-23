@@ -123,11 +123,14 @@ impl LoopSettings {
 }
 
 /// `[manager]`: what an agent using the Manager tools (`atelier manager
-/// mcp`, `docs/manager-tools.md`) may decide in the operator's place.
+/// mcp`, `docs/manager-tools.md`) may decide in the operator's place, and
+/// how the Manager agent (`docs/manager.md`) runs.
 ///
 /// ```toml
 /// [manager]
 /// approvals = false
+/// model = "big/qwen3-coder#high"
+/// wake_max = 10
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManagerSettings {
@@ -136,6 +139,16 @@ pub struct ManagerSettings {
     /// then only report what is asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<bool>,
+    /// The Manager agent's model, in place of the main model the user's
+    /// configuration selects: addressed as `[models] main` is, or the name
+    /// a CLI backend is to be started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Turns the Manager agent starts by itself, when a session it gave
+    /// work to finishes or needs attention, between two orders of the
+    /// operator's (default 20). 0: it is never started that way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_max: Option<u32>,
 }
 
 impl ManagerSettings {
