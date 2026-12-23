@@ -351,9 +351,9 @@ What is judged is where the redirect leads, not what the server wrote:
   of the scheme), `web_fetch(https://example.com/*)` does not, and
   `deny = ["web_fetch(http://*)"]` refuses it.
 - An address that is not `http(s)` (`ftp:`, `file:`, `javascript:`), or
-  that cannot be read with certainty, ends the fetch with an error, as do
-  an address the fetch has already been through (a loop) and an eleventh
-  redirect.
+  that is not one at all (no host, a space or a backslash in it), ends the
+  fetch with an error, as do an address the fetch has already been through
+  (a loop) and an eleventh redirect.
 - Credentials written in the URL (`https://user:pw@host/`) are sent on only
   to a redirect within the same scheme, host and port that names no host
   of its own. Messages show URLs without them.
@@ -367,14 +367,17 @@ ends the fetch as in the third case, because a `pre_tool` hook sees an
 address only as a call. The same holds for a subagent in the background,
 whose approval is not shown its hooks, and where the rules and the HTTP
 client do not read the same host out of an address. A `web_fetch` run by a
-[subagent in a process of its own](agents.md) is approved in the parent
-process and knows nothing of the rules: it stops at every redirect too.
-And where the same URL was approved under different rules or modes and not
-yet fetched under each — two agents with
-[rules of their own](agents.md#rules-of-its-own) asking for one address at
-once — a redirect is followed, or refused, only if every one of them says
-so: atelier cannot tell which approval is whose call, so the hop ends the
-fetch, and the call for its address is judged under that agent's rules.
+[subagent in a process of its own](agents.md#as-a-process) is approved in
+the parent process and knows nothing of the rules: it stops at every
+redirect too.
+
+One more case ends a fetch at a redirect the rules allow. An approval and
+the call it is for are matched by the URL, so where the same URL has been
+approved under different rules or modes and not yet fetched under each —
+two agents with [rules of their own](agents.md#rules-of-its-own) asking for
+one address at once — a redirect is followed, or refused, only if all of
+them say so. Otherwise the hop ends the fetch, and the call for its address
+is judged under the rules of the agent that makes it.
 
 Only HTTP redirects are followed: a page that sends a browser elsewhere
 (`<meta http-equiv="refresh">`, a script) is returned as the page it is.
