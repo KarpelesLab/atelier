@@ -4789,10 +4789,26 @@ fn background(dir: &Path) -> u32 {
 
 /// The process group of `pid`.
 fn group_of(pid: u32) -> Option<u32> {
+    stat_of(pid, 2)
+}
+
+/// The session `pid` is in: the pid of its leader.
+fn session_of(pid: u32) -> Option<u32> {
+    stat_of(pid, 3)
+}
+
+/// The controlling terminal of `pid`, as the system numbers it: 0 when
+/// it has none.
+fn terminal_of(pid: u32) -> Option<u32> {
+    stat_of(pid, 4)
+}
+
+/// A field of `/proc/<pid>/stat`, counted after the command's name: its
+/// state, its parent, its group, its session, its terminal.
+fn stat_of(pid: u32, field: usize) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the command's name: its state, its parent, its group.
     let rest = stat.rsplit(')').next()?;
-    rest.split_whitespace().nth(2)?.parse().ok()
+    rest.split_whitespace().nth(field)?.parse().ok()
 }
 
 /// What a session's process wrote while starting, and nobody took away.
@@ -5670,8 +5686,11 @@ fn a_session_stopped_in_a_turn_that_will_not_end_makes_way_for_the_next() {
 /// session whose controlling terminal the pseudo-terminal is — as it is
 /// under no shell at all, or `exec`'d from one — and it is hung up. It
 /// dies, as the terminal's foreground job does, and the session in the
-/// background does not: it was started in a process group of its own,
-/// which a terminal's end is not signalled to.
+/// background does not: it was started as the leader of a session of its
+/// own, with no controlling terminal — nothing a terminal's end signals
+/// reaches it, and neither it nor what it runs finds that terminal behind
+/// `/dev/tty`. Hanging up everything that is left of the terminal's
+/// session changes nothing either.
 #[test]
 fn a_background_session_survives_its_terminal_hanging_up() {
     if Command::new("setsid").arg("--version").output().is_err() {
@@ -5696,16 +5715,32 @@ fn a_background_session_survives_its_terminal_hanging_up() {
     let exe = std::fs::read_link(format!("/proc/{}/exe", term.pid())).unwrap();
     assert_eq!(exe, Path::new(BIN));
     assert_eq!(group_of(term.pid()), Some(term.pid()));
+    assert_eq!(session_of(term.pid()), Some(term.pid()));
+    assert_ne!(terminal_of(term.pid()), Some(0));
+    // The session's process: its own group, its own session, no terminal.
     assert_eq!(group_of(host), Some(host));
+    assert_eq!(session_of(host), Some(host));
+    assert_eq!(terminal_of(host), Some(0));
     term.line("say one");
     term.wait_for("re: one");
     wait_idle(&dir);
 
+    let session = term.pid();
     Command::new("kill")
         .args(["-HUP", &term.pid().to_string()])
         .status()
         .unwrap();
     assert_eq!(term.exit(), -1);
+    // And whatever is still in the terminal's session and its group.
+    for target in [format!("-{session}"), session.to_string()] {
+        let _ = Command::new("kill")
+            .args(["-HUP", "--", &target])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = Command::new("pkill")
+        .args(["-HUP", "-s", &session.to_string()])
+        .status();
     wait_until("the terminal to be off the session", || {
         Remote::connect(&dir).result("owner/status", json!({}))["remotes"] == 0
     });

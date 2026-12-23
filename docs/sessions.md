@@ -263,9 +263,14 @@ atelier — remote control of the session of pid 4021
   its own words, and nothing is left running. A terminal that is closed or
   interrupted before its session is up takes the starting session with it.
 - **Nothing ends it but you**, unless you set it to end by itself. It
-  does not exit when the last terminal leaves, and it does not come back
-  after a reboot. An idle one costs a process, its language and MCP
-  servers, and the CLI of a Claude or Codex backend: [`[session]
+  does not exit when the last terminal leaves: its process is in a session
+  of its own, with no controlling terminal, and a terminal closing or
+  hanging up is not signalled to it. A machine set up to end a user's
+  processes at logout ends it then, as it ends everything else of yours
+  ([Troubleshooting](troubleshooting.md#it-ended-when-i-logged-out) has
+  how to tell, and how to start a session that is spared). It does not
+  come back after a reboot. An idle one costs a process, its language and
+  MCP servers, and the CLI of a Claude or Codex backend: [`[session]
   idle_exit`](#when-it-ends-by-itself) has it end once it has been left
   alone for a time you choose.
 

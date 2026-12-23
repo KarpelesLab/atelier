@@ -44,7 +44,7 @@ mod ls;
 mod memory;
 mod multiedit;
 mod notebook;
-mod pty;
+pub(crate) mod pty;
 mod read;
 pub(crate) use read::MAX_IMAGE_BYTES;
 mod skill;

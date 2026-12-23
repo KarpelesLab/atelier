@@ -59,6 +59,9 @@ pub fn reading(_session: u32, _path: &str) -> Option<bool> {
     None
 }
 
+// Only the interface starts a session's process.
+#[cfg(tui)]
+pub use imp::own_session;
 #[cfg(pty)]
 pub use imp::{open, reading, resize};
 
@@ -149,6 +152,22 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Have `cmd` start as the leader of a session of its own, which has
+    /// no controlling terminal — and so of a process group of its own. For
+    /// a process that is to go on when the terminal it was started from is
+    /// gone: nothing sent to that terminal's session reaches it, and
+    /// neither it nor what it runs finds that terminal behind `/dev/tty`.
+    /// (It takes none later either: atelier opens no terminal without
+    /// saying it is not to be its controlling one, see [`open`].)
+    #[cfg(tui)]
+    pub fn own_session(cmd: &mut Command) {
+        // SAFETY: the hook runs in the forked child before `exec` and
+        // makes one system call; it allocates nothing and takes no lock.
+        unsafe {
+            cmd.pre_exec(setsid);
+        }
     }
 
     /// The path of the slave side of `master`, made ready to be opened.

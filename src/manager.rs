@@ -10,9 +10,12 @@
 //! by Manager for a directory ([`launch`]). The host owns the session as a
 //! terminal would (see [`own`]); every terminal on it is a remote.
 //!
-//! A host is started in a process group of its own, so that what happens
-//! to the terminal it was started from — Ctrl-C, a hangup — is not its
-//! business. Until the session is up it talks to whoever started it:
+//! A host is started in a session of its own (`setsid`), with no
+//! controlling terminal, so that what happens to the terminal it was
+//! started from — Ctrl-C, a hangup, the end of the shell's session — is
+//! not its business, and so that nothing it runs finds that terminal
+//! behind `/dev/tty`. Until the session is up it talks to whoever started
+//! it:
 //!
 //! - **Standard output** carries the outcome, one JSON object on a line:
 //!   `{"ready":true}` once the session takes remotes; `{"error":"…"}` when
@@ -846,7 +849,7 @@ impl Drop for Log {
 }
 
 /// Start `atelier manager --host` for `project`, with the session's
-/// `args`: in a process group of its own, its standard output a pipe for
+/// `args`: in a session of its own, its standard output a pipe for
 /// the outcome and its standard error a [`Log`] (see the module docs).
 #[cfg(tui)]
 fn spawn(
@@ -870,7 +873,6 @@ fn spawn_as(
     args: &[String],
     attended: bool,
 ) -> Result<(std::process::Child, Option<Log>)> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let dir = std::path::absolute(coord::runtime_dir().context("no coordinator directory")?)?;
     let (log, stderr) = Log::create(&dir).unzip();
@@ -879,11 +881,13 @@ fn spawn_as(
     if attended {
         cmd.arg(ATTENDED);
     }
+    // The leader of its own session, and so of its own process group:
+    // not the starting terminal's, which it is to outlive.
+    crate::tools::pty::own_session(&mut cmd);
     let child = cmd
         .args(args)
         .env(coord::ENV_DIR, dir)
         .current_dir(project)
-        .process_group(0)
         .stdin(if attended {
             Stdio::piped()
         } else {
