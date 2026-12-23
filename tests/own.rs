@@ -4398,3 +4398,112 @@ fn manager_and_terminals_share_background_sessions() {
     wait_until("the session's process to be gone", || !alive(host));
     assert!(ateliers_in(&dir).is_empty());
 }
+
+/// A coordinator that cannot be had — its directory is no directory — is
+/// found out by the process that would have hosted the session: the
+/// terminal says so and runs the session itself.
+#[test]
+fn a_coordinator_that_cannot_be_started_leaves_the_session_in_the_terminal() {
+    let mock = echo();
+    let dir = project("bg-nowhere");
+    let nowhere = dir.with_extension("file");
+    std::fs::write(&nowhere, "").unwrap();
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env("ATELIER_COORDINATOR_DIR", &nowhere);
+    let mut term = Term::spawn(cmd);
+    term.wait_for("no background session can be started here");
+    term.wait_for("the session runs in this terminal, and ends with it");
+    term.wait_for("atelier — /help for commands, /quit to exit");
+    wait_until("the process that could not host it to be gone", || {
+        ateliers_in(&dir) == vec![term.pid()]
+    });
+    term.line("say hi");
+    term.wait_for("re: hi");
+    term.line("/quit");
+    assert_eq!(term.exit(), 0);
+    assert!(ateliers_in(&dir).is_empty());
+    let _ = std::fs::remove_file(&nowhere);
+}
+
+/// A project file with a hook in it, which waits to be trusted.
+fn with_a_hook(dir: &Path, command: &str) {
+    let toml = format!("[[hooks]]\nevent = \"session_start\"\ncommand = {command:?}\n");
+    std::fs::write(dir.join("atelier.toml"), toml).unwrap();
+}
+
+/// What a session has to say as it starts — here, that the project's
+/// settings wait to be trusted — is said at the terminal that started it,
+/// before its interface; and of a session nobody was at a terminal for
+/// (Manager's), to the first terminal that comes to it.
+#[test]
+fn what_a_starting_session_says_reaches_a_terminal() {
+    let mock = echo();
+    let dir = project("bg-says");
+    with_a_hook(&dir, "true");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    let shown = term.text();
+    let (said, interface) = (
+        shown.find("project trust:").expect("the trust line"),
+        shown.find("remote control of the session").unwrap(),
+    );
+    assert!(said < interface, "{shown}");
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Atelier Manager");
+    manager.keys(b"n\r");
+    manager.wait_for("Background session ready");
+    let host = background(&dir);
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for(&format!("remote control of the session of pid {host}"));
+    term.wait_for("project trust:");
+    // Once: the next terminal is not told again.
+    term.keys(b"\x04");
+    assert_eq!(term.exit(), 0);
+    let mut next = Term::start(&mock, &dir, &[]);
+    next.wait_for(&format!("remote control of the session of pid {host}"));
+    next.line("say hi");
+    next.wait_for("re: hi");
+    assert!(!next.text().contains("project trust:"), "{}", next.text());
+    wait_idle(&dir);
+    next.line("/stop");
+    assert_eq!(next.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
+
+/// A terminal that goes away while its session is still starting — here
+/// it is killed while a `session_start` hook runs — leaves no session
+/// behind: nobody would ever have been shown it.
+#[test]
+fn a_terminal_gone_before_its_session_is_up_leaves_none_behind() {
+    let mock = echo();
+    let dir = project("bg-gone");
+    with_a_hook(&dir, "echo started > hook; sleep 5");
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env("ATELIER_TRUST_HOOKS", "1");
+    let term = Term::spawn(cmd);
+    wait_until("the hook to run", || dir.join("hook").exists());
+    let host = background(&dir);
+    assert!(alive(host));
+    drop(term);
+    wait_until("the session's process to be gone", || !alive(host));
+    wait_until("the session to be nobody's", || record(&dir).is_none());
+    assert!(ateliers_in(&dir).is_empty());
+    // What it wrote while starting, which the terminal could not take
+    // away, goes with the next start.
+    assert_eq!(startup_logs(&dir).len(), 1, "{:?}", startup_logs(&dir));
+    with_a_hook(&dir, "true");
+    let mut next = Term::start(&mock, &dir, &[]);
+    next.wait_for("remote control of the session of pid");
+    assert!(startup_logs(&dir).is_empty(), "{:?}", startup_logs(&dir));
+    let host = background(&dir);
+    next.line("/stop");
+    assert_eq!(next.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+}
