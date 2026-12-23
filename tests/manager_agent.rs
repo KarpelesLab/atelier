@@ -1,0 +1,989 @@
+//! The Manager agent (`docs/manager.md`), end to end: a real one, started
+//! by an order from the shell or from the dashboard, whose model is a
+//! scripted stand-in, directing real sessions whose model is another.
+//!
+//! What is checked each time is what happened to the sessions — the prompt
+//! one received, the file a tool call wrote or did not, the process that is
+//! still there — and what the operator was told.
+//!
+//! The Manager agent is a background session: detached from whoever
+//! started it, by design. Every test closes its own as Atelier Manager
+//! does, and what a failed test left is killed with its [`Project`].
+
+#![cfg(all(target_os = "linux", feature = "tui"))]
+#![allow(dead_code)]
+
+#[path = "support/sessions.rs"]
+mod sessions;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+use sessions::*;
+
+// ------------------------------------------------------------ the models
+
+/// Whether a chat request is the Manager agent's: it is the one with the
+/// Manager tools.
+fn from_agent(request: &Value) -> bool {
+    let tools = request["tools"].as_array();
+    (tools.into_iter().flatten()).any(|t| t["function"]["name"] == "sessions_list")
+}
+
+/// The names of the tools a chat request offers the model.
+fn offered(body: &str) -> Vec<String> {
+    let request: Value = serde_json::from_str(body).unwrap();
+    let tools = request["tools"].as_array().cloned().unwrap_or_default();
+    (tools.iter())
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The system prompt of a chat request.
+fn system(body: &str) -> String {
+    let request: Value = serde_json::from_str(body).unwrap();
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let system = messages.iter().find(|m| m["role"] == "system");
+    system
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// One model for everyone, told apart by the tools it is offered.
+///
+/// As the Manager agent it does what its order spells out: `STEPS:` and a
+/// JSON list of tool calls (`{"tool": …, "arguments": …}`), made one after
+/// the other, then a reply that is `report:` and every result. `"$request"`
+/// in a call's arguments stands for the request id the result before it
+/// showed. Any other prompt — news of a session — is answered `heard:` and
+/// its first line.
+///
+/// As a session it does what the last word it was told says: `hold` runs a
+/// command that waits for the test, `choose` asks a question, `run` calls
+/// a tool that needs approval; anything else is echoed (`re:`). After a
+/// tool's result it says `done:` and that word.
+fn model() -> Mock {
+    Mock::scripted(|n, body| {
+        let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let id = format!("call_{n}");
+        if from_agent(&request) {
+            return direct(&id, &request);
+        }
+        let said = last_user(body);
+        let word = said.split_whitespace().last().unwrap_or("");
+        if after_tool(body) {
+            return answer(&format!("done: {word}"));
+        }
+        match word {
+            "hold" => gated_bash(&id),
+            "choose" => tool_call(
+                &id,
+                "ask",
+                json!({
+                    "question": "Which database?",
+                    "options": [
+                        { "label": "SQLite", "description": "one file" },
+                        { "label": "Postgres" },
+                    ],
+                }),
+            ),
+            "run" => tool_call(&id, "bash", json!({ "command": "echo ran >> decision" })),
+            _ => answer(&format!("re: {word}")),
+        }
+    })
+}
+
+/// The Manager agent's next step (see [`model`]).
+fn direct(id: &str, request: &Value) -> Vec<u8> {
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let prompt = messages.iter().rposition(|m| m["role"] == "user");
+    let said = prompt
+        .and_then(|at| messages[at]["content"].as_str())
+        .unwrap_or_default();
+    let results: Vec<&str> = (messages.iter().skip(prompt.map_or(0, |at| at + 1)))
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    let Some((_, plan)) = said.split_once("STEPS:") else {
+        let line = said.lines().find(|l| l.contains("[Atelier Manager]"));
+        let line = line.or(said.lines().last()).unwrap_or_default();
+        return answer(&format!("heard: {line}"));
+    };
+    let steps: Vec<Value> = serde_json::from_str(plan.trim()).expect("the order's steps");
+    let Some(step) = steps.get(results.len()) else {
+        return answer(&format!("report: {}", results.join("\n---\n")));
+    };
+    let mut arguments = step["arguments"].to_string();
+    if let Some(shown) = results.last().and_then(|r| r.split("(request ").nth(1)) {
+        let request = shown.split(')').next().unwrap();
+        arguments = arguments.replace("\"$request\"", request);
+    }
+    let arguments = serde_json::from_str(&arguments).expect("the step's arguments");
+    tool_call(
+        id,
+        step["tool"].as_str().expect("the step's tool"),
+        arguments,
+    )
+}
+
+/// An order that spells out the Manager agent's tool calls.
+fn steps(steps: Value) -> String {
+    format!("STEPS: {steps}")
+}
+
+// ------------------------------------------------------------ the shell
+
+/// `atelier manager order <args>` for the operator whose project is
+/// `home`, to its end: its exit status, what it printed and what it said.
+fn order(mock: &Mock, home: &Path, args: &[&str]) -> (i32, String, String) {
+    ordered(order_command(mock, home, args))
+}
+
+fn order_command(mock: &Mock, home: &Path, args: &[&str]) -> Command {
+    let mut all = vec!["manager", "order"];
+    all.extend_from_slice(args);
+    atelier(mock, home, home, &all)
+}
+
+fn ordered(cmd: Command) -> (i32, String, String) {
+    let mut piped = Piped::spawn(cmd);
+    let code = piped.finish();
+    (code, piped.stdout(), piped.stderr())
+}
+
+/// The record of the Manager agent's session, when it is running.
+fn agent(home: &Path) -> Option<Value> {
+    record(home, &agent_dir(home))
+}
+
+/// The pid of the Manager agent, which is running.
+fn agent_pid(home: &Path) -> u32 {
+    let owner = agent(home).expect("the Manager agent to be running");
+    owner["pid"].as_u64().unwrap() as u32
+}
+
+/// The operator's own `atelier.toml`, before anything of theirs starts.
+fn configure(home: &Path, user: &str) {
+    let config = home.with_extension("config").join("atelier");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("atelier.toml"), user).unwrap();
+}
+
+/// Atelier Manager's board as `atelier manager --json` prints it.
+fn board(mock: &Mock, home: &Path) -> Value {
+    let (code, out, err) = ordered(atelier(mock, home, home, &["manager", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+/// The Manager agent's row of the board.
+fn agent_row(mock: &Mock, home: &Path) -> Value {
+    let board = board(mock, home);
+    let rows = board["sessions"].as_array().cloned().unwrap_or_default();
+    let found = rows.into_iter().find(|row| row["agent"] == true);
+    found.unwrap_or_else(|| panic!("no Manager agent in {board}"))
+}
+
+/// A REPL that asks before it runs a tool, as a session does by default.
+fn asking_repl(mock: &Mock, home: &Path, dir: &Path) -> Piped {
+    let mut cmd = atelier(mock, home, dir, &[]);
+    cmd.env_remove("ATELIER_APPROVE");
+    Piped::owner(cmd, home, dir)
+}
+
+fn path(dir: &Path) -> &str {
+    dir.to_str().unwrap()
+}
+
+#[track_caller]
+fn has(text: &str, needle: &str) {
+    assert!(text.contains(needle), "{needle:?} is not in:\n{text}");
+}
+
+#[track_caller]
+fn lacks(text: &str, needle: &str) {
+    assert!(!text.contains(needle), "{needle:?} is in:\n{text}");
+}
+
+/// The Manager agent's session is closed, and nothing of the test's is
+/// left running.
+fn end(home: &Path) {
+    close_background(home, &agent_dir(home));
+    assert!(ateliers_in(&agent_dir(home)).is_empty());
+    assert!(ateliers_in(home).is_empty());
+}
+
+// ------------------------------------------------------------- an order
+
+/// An order from the shell starts the Manager agent, which carries it out
+/// on another session with the Manager tools and reports; the command
+/// prints that report. The agent is a background session of its own — its
+/// role for a prompt, the Manager tools and nothing that does a session's
+/// work — that stays for the next order.
+#[test]
+fn an_order_from_the_shell_is_carried_out_on_another_session() {
+    let mock = model();
+    let home = project("order");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+    assert!(agent(&home).is_none());
+
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "say hello" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    // The session was told, did it, and the agent read its answer.
+    assert!(
+        mock.prompts().iter().any(|p| p.ends_with("say hello")),
+        "{:?}",
+        mock.prompts()
+    );
+    assert!(out.starts_with("report: "), "{out}");
+    has(&out, "turn 1 started");
+    has(&out, "Turn over:");
+    has(&out, "last reply, its start: re: hello");
+    repl.wait_for("re: hello");
+
+    // What it is: a background session in a directory of atelier's own.
+    let owner = agent(&home).expect("the Manager agent to stay");
+    assert_eq!(owner["kind"], "managed");
+    let pid = owner["pid"].as_u64().unwrap() as u32;
+    assert!(alive(pid));
+    assert_ne!(pid, repl.pid());
+    assert_eq!(ateliers_in(&agent_dir(&home)), [pid]);
+
+    // What its model was given: its role, its tools, no others.
+    let bodies = mock.bodies();
+    let first = (bodies.iter())
+        .find(|b| from_agent(&serde_json::from_str(b).unwrap()))
+        .expect("a request of the Manager agent's");
+    let prompt = system(first);
+    has(&prompt, "You are the Manager agent of Atelier");
+    has(&prompt, "session_wait");
+    let tools = offered(first);
+    for name in [
+        "sessions_list",
+        "saved_conversations",
+        "session_start",
+        "session_send",
+        "session_interrupt",
+        "session_read",
+        "session_wait",
+        "session_answer",
+        "session_approve",
+        "session_close",
+        "session_stop",
+        "ask",
+        "todo",
+        "memory",
+    ] {
+        assert!(
+            tools.iter().any(|t| t == name),
+            "{name} is not in {tools:?}"
+        );
+    }
+    assert_eq!(tools.len(), 14, "{tools:?}");
+
+    // On the board it is named, apart from the project sessions, and its
+    // kind is said in the word people are shown.
+    let row = agent_row(&mock, &home);
+    assert_eq!(row["name"], "Manager agent");
+    assert_eq!(row["kind"], "managed");
+    assert_eq!(row["pid"], pid);
+    let (code, list, err) = ordered(atelier(&mock, &home, &home, &["manager", "list"]));
+    assert_eq!(code, 0, "{err}");
+    has(&list, "Manager agent");
+    has(&list, "background");
+    lacks(&list, "managed");
+
+    // The next order goes to the same one; without waiting, the command
+    // says so and returns.
+    let (code, out, err) = order(&mock, &home, &["--no-wait", "--", "note", "this"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "");
+    has(
+        &err,
+        &format!("order given to the Manager agent (pid {pid}, turn 2)"),
+    );
+    wait_until("the second order to reach the model", || {
+        mock.prompts().iter().any(|p| p.ends_with("note this"))
+    });
+    wait_until("the second turn to end", || {
+        agent_row(&mock, &home)["reply"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("heard: "))
+    });
+
+    // An order on standard input.
+    let mut piped = Piped::spawn(order_command(&mock, &home, &[]));
+    piped.line("from a pipe");
+    assert_eq!(piped.finish(), 0, "{}", piped.stderr());
+    has(&piped.stdout(), "heard: ");
+    assert!(mock.prompts().iter().any(|p| p.ends_with("from a pipe")));
+    assert_eq!(agent_pid(&home), pid);
+
+    // No order is a usage error, and starts nothing.
+    let requests = mock.requests();
+    let (code, out, err) = order(&mock, &home, &[]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    has(&err, "no order given");
+    let (code, _, err) = order(&mock, &home, &["--now", "x"]);
+    assert_eq!(code, 2, "{err}");
+    has(&err, "unknown argument '--now'");
+    assert_eq!(mock.requests(), requests);
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    end(&home);
+}
+
+/// There is one Manager agent per user: two orders given at once, with
+/// none running, are taken by one process.
+#[test]
+fn two_orders_at_once_start_one_manager_agent() {
+    let mock = model();
+    let home = project("one");
+    let mut first = Piped::spawn(order_command(
+        &mock,
+        &home,
+        &["--no-wait", "first", "order"],
+    ));
+    let mut second = Piped::spawn(order_command(
+        &mock,
+        &home,
+        &["--no-wait", "second", "order"],
+    ));
+    let codes = (first.finish(), second.finish());
+    assert_eq!(codes, (0, 0), "{}\n{}", first.stderr(), second.stderr());
+    let pid = agent_pid(&home);
+    for said in [first.stderr(), second.stderr()] {
+        has(
+            &said,
+            &format!("order given to the Manager agent (pid {pid}, "),
+        );
+    }
+    wait_until("both orders to reach the model", || {
+        let prompts = mock.prompts().join("\n");
+        prompts.contains("first order") && prompts.contains("second order")
+    });
+    assert_eq!(ateliers_in(&agent_dir(&home)), [pid]);
+
+    // Its directory has one session: a second host there is refused.
+    let mut host = Piped::spawn(atelier(
+        &mock,
+        &home,
+        &agent_dir(&home),
+        &["manager", "--host", "--continue"],
+    ));
+    host.wait_for("in_use");
+    host.finish();
+    assert_eq!(ateliers_in(&agent_dir(&home)), [pid]);
+
+    wait_until("the Manager agent to be idle", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    end(&home);
+}
+
+// ------------------------------------------------------------ approvals
+
+/// A session that asks leave to run a tool is answered by the Manager
+/// agent, as the operator's order says: that is the default.
+#[test]
+fn it_answers_a_session_s_tool_approval() {
+    let mock = model();
+    let home = project("approve");
+    let mut repl = asking_repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please run" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+        {
+            "tool": "session_approve",
+            "arguments": { "session": dir, "request": "$request", "decision": "once" },
+        },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "Needs attention:");
+    has(&out, "the session asks to run the tool `bash`");
+    has(&out, "Allowed `bash` once");
+    has(&out, "last reply, its start: done: run");
+    assert_eq!(
+        std::fs::read_to_string(home.join("decision")).unwrap(),
+        "ran\n"
+    );
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    end(&home);
+}
+
+/// With `[manager] approvals = false` in the operator's own file the
+/// Manager agent is told that approvals are not its to decide, its
+/// `session_approve` decides nothing, and the request waits for the
+/// operator.
+#[test]
+fn approvals_are_left_to_the_operator_when_switched_off() {
+    let mock = model();
+    let home = project("kept");
+    configure(&home, "[manager]\napprovals = false\n");
+    let mut repl = asking_repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please run" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+        {
+            "tool": "session_approve",
+            "arguments": { "session": dir, "request": "$request", "decision": "once" },
+        },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "Needs attention:");
+    has(&out, "the operator decides this one");
+    has(&out, "tool approvals are the operator's");
+    has(&out, "nothing was decided");
+    lacks(&out, "Allowed `bash`");
+    assert!(!home.join("decision").exists());
+
+    // Its prompt said so from the start.
+    let bodies = mock.bodies();
+    let first = (bodies.iter())
+        .find(|b| from_agent(&serde_json::from_str(b).unwrap()))
+        .unwrap();
+    has(
+        &system(first),
+        "Tool approvals are the operator's to decide",
+    );
+
+    // The request still waits, for the operator.
+    let owner = record(&home, &home).unwrap();
+    let status = owner_status(&owner).unwrap();
+    assert_eq!(status["pending"]["kind"], "approval", "{status}");
+    assert!(!home.join("decision").exists());
+
+    repl.kill();
+    end(&home);
+}
+
+/// The Manager agent's own calls to the Manager tools ask no approval —
+/// the order is the authorization — but a rule of the operator's own file
+/// that says to ask is obeyed: the call waits for the operator, and the
+/// order's command says what is asked.
+#[test]
+fn a_rule_of_the_operator_s_still_asks_before_a_manager_tool() {
+    let mock = model();
+    let home = project("rule");
+    configure(&home, "[permissions]\nask = [\"session_stop\"]\n");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    // What no rule names runs unasked, in a session that asks by default.
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "say first" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "last reply, its start: re: first");
+
+    let plan = steps(json!([
+        { "tool": "session_stop", "arguments": { "session": dir } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    has(&err, "the Manager agent stopped to ask the operator");
+    has(&err, "It asks leave to run `session_stop`");
+    has(&err, "Enter on the Manager agent");
+    assert!(alive(repl.pid()));
+
+    // It is among what waits for the operator, in full, and an order is no
+    // answer to it.
+    let row = agent_row(&mock, &home);
+    assert_eq!(row["state"], "approval", "{row}");
+    assert_eq!(row["request"]["params"]["tool"], "session_stop", "{row}");
+    let (code, _, err) = order(&mock, &home, &["another"]);
+    assert_eq!(code, 1, "{err}");
+    has(&err, "is waiting for the operator's answer");
+    has(&err, "It asks leave to run `session_stop`");
+    assert!(alive(repl.pid()));
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    // (Its turn waits on the operator: the test ends it.)
+    end_ateliers_in(&agent_dir(&home));
+    assert!(ateliers_in(&home).is_empty());
+}
+
+// ---------------------------------------------------------------- itself
+
+/// The Manager agent's own session is on its list, marked, and is not one
+/// it can send to, interrupt, close or stop: each is refused, and nothing
+/// happens.
+#[test]
+fn it_does_not_manage_itself() {
+    let mock = model();
+    let home = project("self");
+    let own = agent_dir(&home);
+    let own = path(&own);
+
+    let plan = steps(json!([
+        { "tool": "sessions_list", "arguments": {} },
+        { "tool": "session_send", "arguments": { "session": own, "text": "say loop" } },
+        { "tool": "session_interrupt", "arguments": { "session": own } },
+        { "tool": "session_close", "arguments": { "session": own } },
+        { "tool": "session_stop", "arguments": { "session": own } },
+        { "tool": "session_wait", "arguments": {} },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pid = agent_pid(&home);
+    let results: Vec<&str> = out.split("\n---\n").collect();
+    assert_eq!(results.len(), 6, "{out}");
+    has(results[0], &format!("pid {pid}"));
+    has(
+        results[0],
+        "your own session, the Manager agent's: not one to manage",
+    );
+    for (result, act) in results[1..5]
+        .iter()
+        .zip(["send", "interrupt", "close", "stop"])
+    {
+        has(result, "error: ");
+        has(result, "is your own session, the Manager agent's");
+        has(result, "Nothing was done");
+        assert!(result.contains(act), "{act}: {result}");
+    }
+    // With nothing else running there is nothing to wait for: not itself.
+    has(results[5], "nothing to wait for");
+    assert!(alive(pid));
+    assert_eq!(agent_pid(&home), pid);
+    assert!(!mock.prompts().iter().any(|p| p.ends_with("say loop")));
+
+    // By its pid too.
+    let plan = steps(json!([
+        { "tool": "session_stop", "arguments": { "session": pid } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "is your own session, the Manager agent's");
+    assert!(alive(pid));
+
+    end(&home);
+}
+
+// ------------------------------------------------------------- the news
+
+/// A session the Manager agent sent work to finishes, or stops to ask,
+/// after the agent's own turn ended: the agent is told, and starts a turn
+/// nobody typed.
+#[test]
+fn it_is_told_when_a_session_it_sent_work_to_is_done_or_asks() {
+    let mock = model();
+    let home = project("news");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+    let news = |mock: &Mock, about: &str| {
+        let prompts = mock.prompts();
+        let found = (prompts.iter())
+            .find(|p| p.contains("[Atelier Manager] Nobody typed this") && p.contains(about));
+        found.cloned()
+    };
+
+    // Work that outlasts the order's turn.
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please hold" } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "turn 1 started");
+    wait_until("the command to start", || home.join("started").exists());
+    assert!(news(&mock, "").is_none(), "{:?}", mock.prompts());
+
+    // It ends: the agent hears of it, once.
+    std::fs::write(home.join("go"), "").unwrap();
+    wait_until("news of the turn's end", || {
+        news(&mock, "Turn over:").is_some()
+    });
+    let told = news(&mock, "Turn over:").unwrap();
+    has(&told, "news of a session you sent work to");
+    has(&told, dir);
+    has(&told, "last reply, its start: done: hold");
+    wait_until("the turn the news started to end", || {
+        let row = agent_row(&mock, &home);
+        row["state"] == "idle"
+            && row["reply"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("heard: "))
+    });
+
+    // A question: the agent hears what is asked.
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please choose" } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    wait_until("news of the question", || {
+        news(&mock, "Needs attention:").is_some()
+    });
+    let told = news(&mock, "Needs attention:").unwrap();
+    has(&told, "Which database?");
+    has(&told, "SQLite");
+    has(&told, "session_answer");
+    wait_until("the turn the news started to end", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    // Each was told once.
+    let prompts = mock.prompts();
+    let told = |about: &str| {
+        (prompts.iter())
+            .filter(|p| p.contains("Nobody typed this") && p.contains(about))
+            .count()
+    };
+    assert_eq!((told("Turn over:"), told("Needs attention:")), (1, 1));
+
+    repl.kill();
+    end(&home);
+}
+
+// -------------------------------------------------------- the dashboard
+
+const UP: &[u8] = b"\x1b[A";
+
+/// The dashboard shows the Manager agent apart from the sessions, running
+/// or not. `o` gives it an order on a prompt line and starts it; it works
+/// on when the dashboard is closed; Enter on its row opens its
+/// conversation, and `x` closes it.
+#[test]
+fn an_order_from_the_dashboard_starts_it_and_it_outlives_the_dashboard() {
+    let mock = model();
+    let home = project("dash");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("Atelier Manager");
+    manager.wait_for("Manager agent");
+    manager.wait_for("not running");
+    manager.wait_for("o order");
+    assert!(agent(&home).is_none());
+
+    manager.keys(b"o");
+    manager.wait_for("Order for the Manager agent");
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "say hello" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+    ]));
+    manager.line(&plan);
+    manager.wait_for("Order given to the Manager agent · turn 1");
+    wait_until("the order to be carried out", || {
+        mock.prompts().iter().any(|p| p.ends_with("say hello"))
+    });
+    repl.wait_for("re: hello");
+    // Its row says what it answered.
+    manager.wait_for("report: ");
+    let pid = agent_pid(&home);
+
+    // The dashboard closes; the agent does not.
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    assert!(alive(pid));
+    let (code, out, err) = order(&mock, &home, &["still", "there"]);
+    assert_eq!(code, 0, "{err}");
+    has(&out, "heard: ");
+    assert_eq!(agent_pid(&home), pid);
+
+    // Another dashboard finds it; Enter on its row is its conversation.
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("heard: ");
+    manager.keys(UP);
+    manager.wait_for("directs your sessions");
+    manager.keys(b"\r");
+    manager.wait_for("remote control of the session");
+    manager.wait_for("still there");
+    manager.line("typed here");
+    manager.wait_for("heard: typed here");
+    manager.keys(b"\x04");
+    manager.wait_for("Back in Manager");
+
+    // `m` on its row is an order too.
+    manager.keys(b"m");
+    manager.wait_for("Order for the Manager agent");
+    manager.line("one more");
+    manager.wait_for("Order given to the Manager agent");
+    wait_until("the order to reach the model", || {
+        mock.prompts().iter().any(|p| p.ends_with("one more"))
+    });
+    wait_until("the Manager agent to be idle", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+
+    // Closed from its row, like any background session.
+    manager.keys(b"xy");
+    manager.wait_for("Closing background session");
+    wait_until("the Manager agent to be gone", || {
+        agent(&home).is_none() && !alive(pid)
+    });
+    manager.wait_for("not running");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}
+
+/// What the Manager agent asks the operator is among the things that wait
+/// on the dashboard: counted, found by `w`, answered in its conversation.
+#[test]
+fn its_question_waits_on_the_dashboard_and_is_answered_there() {
+    let mock = model();
+    let home = project("asks");
+    let plan = steps(json!([
+        {
+            "tool": "ask",
+            "arguments": { "question": "Which project first?", "options": ["api", "site"] },
+        },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    has(&err, "the Manager agent stopped to ask the operator");
+    has(&err, "It asks: Which project first?");
+    has(&err, "  1. api\n  2. site");
+
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("1 waiting");
+    manager.wait_for("asks: Which project first?");
+    // An order is no answer.
+    manager.keys(b"o");
+    manager.wait_for("The Manager agent asks something first");
+    manager.keys(b"w");
+    manager.wait_for("directs your sessions");
+    manager.keys(b"\r");
+    manager.wait_for("? Which project first?");
+    manager.line("2");
+    manager.wait_for("report: ");
+    manager.keys(b"\x04");
+    manager.wait_for("Back in Manager");
+    manager.wait_for("0 waiting");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    wait_until("the Manager agent to be idle", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    let answered = mock.bodies().join("\n");
+    has(&answered, "site");
+
+    end(&home);
+}
+
+// ------------------------------------------------------- a CLI backend
+
+/// A stand-in for the `claude` CLI: it keeps what it was started with and
+/// the prompt it was given, asks leave for a tool of its own, and holds
+/// its turn open until the test lets it go — while the test, in its place,
+/// uses the tools atelier gave it.
+const CLAUDE: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+printf '%s\0' "$@" > "$here/cli-args"
+IFS= read -r user
+uuid=$(printf '%s' "$user" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+echo '{"type":"system","subtype":"init","session_id":"fixture","model":"fixture"}'
+echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$uuid\"}"
+echo '{"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hello"}}}'
+IFS= read -r reply
+printf '%s\n' "$reply" > "$here/cli-reply"
+printf '%s\n' "$user" > "$here/cli-prompt"
+i=0; while [ ! -e "$here/cli-go" ] && [ $i -lt 3000 ]; do sleep 0.02; i=$((i+1)); done
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"relayed"}}}'
+echo '{"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"relayed"}]}}'
+echo '{"type":"result","result":"relayed","num_turns":1}'
+echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\"$uuid\"}"
+read -r next || exit 0
+"#;
+
+/// The same for `codex app-server`.
+const CODEX: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+test "$1" = app-server
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line
+IFS= read -r open
+printf '%s\n' "$open" > "$here/cli-args"
+echo '{"id":2,"result":{"thread":{"id":"abc"},"model":"mock"}}'
+IFS= read -r turn
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"abc","turnId":"t","command":"echo hello"}}'
+IFS= read -r reply
+printf '%s\n' "$reply" > "$here/cli-reply"
+printf '%s\n' "$turn" > "$here/cli-prompt"
+i=0; while [ ! -e "$here/cli-go" ] && [ $i -lt 3000 ]; do sleep 0.02; i=$((i+1)); done
+echo '{"method":"item/completed","params":{"threadId":"abc","turnId":"t","item":{"type":"agentMessage","id":"a","text":"relayed"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"completed"}}}'
+read -r line || exit 0
+"#;
+
+/// What the stand-in CLI wrote to `file`, once it is all there.
+fn written(home: &Path, file: &str) -> String {
+    let mut text = String::new();
+    wait_until(&format!("the CLI to write {file}"), || {
+        text = std::fs::read_to_string(home.join(file)).unwrap_or_default();
+        text.ends_with('\n')
+    });
+    text
+}
+
+/// With a CLI backend the Manager agent's tools reach the CLI through
+/// atelier's relay — the Manager tools, and no tool that does a session's
+/// work — its role is in what the CLI is told, and the CLI's own tools are
+/// refused.
+fn the_manager_tools_reach(backend: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = model();
+    let home = project(&format!("relay-{backend}"));
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+    let cli: PathBuf = home.join("cli");
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cmd = order_command(&mock, &home, &["relay", "this"]);
+    cmd.env("ATELIER_BACKEND", backend)
+        .env("ATELIER_CLAUDE_BIN", &cli)
+        .env("ATELIER_CODEX_BIN", &cli);
+    let mut order = Piped::spawn(cmd);
+
+    // What the CLI was told: the agent's role, and the order.
+    let prompt = written(&home, "cli-prompt");
+    has(&prompt, "You are the Manager agent of Atelier");
+    has(&prompt, "session_wait");
+    has(&prompt, "relay this");
+    let pid = agent_pid(&home);
+    assert_eq!(agent_row(&mock, &home)["backend"], backend);
+
+    // A tool of the CLI's own that asks leave is refused: it does no
+    // session's work.
+    let reply: Value = serde_json::from_str(&written(&home, "cli-reply")).unwrap();
+    let args = std::fs::read_to_string(home.join("cli-args")).unwrap();
+    let entry = match backend {
+        "claude" => {
+            assert_eq!(reply["response"]["response"]["behavior"], "deny", "{reply}");
+            has(&reply.to_string(), "works with the tools atelier gives it");
+            // Its file and command tools are taken away where it can be told.
+            has(&args, "--disallowedTools\0");
+            let config = args.split('\0').skip_while(|a| *a != "--mcp-config").nth(1);
+            let config: Value = serde_json::from_str(config.expect("--mcp-config")).unwrap();
+            config["mcpServers"]["atelier"].clone()
+        }
+        _ => {
+            assert_eq!(reply["result"]["decision"], "decline", "{reply}");
+            let open: Value = serde_json::from_str(&args).unwrap();
+            assert_eq!(open["method"], "thread/start");
+            open["params"]["config"]["mcp_servers"]["atelier"].clone()
+        }
+    };
+
+    // The relay, as the CLI would start it: the tools it finds there.
+    let mut relay = Command::new(entry["command"].as_str().expect("the relay's command"));
+    for arg in entry["args"].as_array().unwrap() {
+        relay.arg(arg.as_str().unwrap());
+    }
+    for (name, value) in entry["env"].as_object().unwrap() {
+        relay.env(name, value.as_str().unwrap());
+    }
+    let mut client = Client::over(Piped::spawn(relay));
+    let hello = client.result(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        }),
+    );
+    assert!(hello["serverInfo"].is_object(), "{hello}");
+    client.notify("notifications/initialized", json!({}));
+    let listed = client.result("tools/list", json!({}));
+    let mut names: Vec<&str> = (listed["tools"].as_array().unwrap().iter())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "ask",
+            "memory",
+            "saved_conversations",
+            "session_answer",
+            "session_approve",
+            "session_close",
+            "session_interrupt",
+            "session_read",
+            "session_send",
+            "session_start",
+            "session_stop",
+            "session_wait",
+            "sessions_list",
+            "todo",
+        ]
+    );
+    let mut call = |tool: &str, arguments: Value| -> (bool, String) {
+        let result = client.result(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        (result["isError"] != true, text.to_string())
+    };
+
+    // They act on the sessions, with no approval asked in the agent's own.
+    let (ok, list) = call("sessions_list", json!({}));
+    assert!(ok, "{list}");
+    has(&list, &format!("pid {}", repl.pid()));
+    has(
+        &list,
+        "your own session, the Manager agent's: not one to manage",
+    );
+    let (ok, sent) = call(
+        "session_send",
+        json!({ "session": dir, "text": "say relayed" }),
+    );
+    assert!(ok, "{sent}");
+    has(&sent, "turn 1 started");
+    let (ok, over) = call("session_wait", json!({ "sessions": [dir] }));
+    assert!(ok, "{over}");
+    has(&over, "last reply, its start: re: relayed");
+    assert!(mock.prompts().iter().any(|p| p.ends_with("say relayed")));
+    let own = agent_dir(&home);
+    let (ok, refused) = call("session_stop", json!({ "session": path(&own) }));
+    assert!(!ok, "{refused}");
+    has(&refused, "is your own session, the Manager agent's");
+    assert!(alive(pid));
+
+    // The CLI ends its turn: the order's command has its reply.
+    std::fs::write(home.join("cli-go"), "").unwrap();
+    assert_eq!(order.finish(), 0, "{}", order.stderr());
+    assert_eq!(order.stdout().trim(), "relayed");
+    client.piped.finish();
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    end(&home);
+}
+
+#[test]
+fn the_manager_tools_reach_claude_through_the_relay() {
+    the_manager_tools_reach("claude", CLAUDE);
+}
+
+#[test]
+fn the_manager_tools_reach_codex_through_the_relay() {
+    the_manager_tools_reach("codex", CODEX);
+}

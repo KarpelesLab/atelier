@@ -962,6 +962,65 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     assert!(ateliers_in(&home).is_empty());
 }
 
+/// What a session asks is read from its owner's status: listing it and
+/// waiting for it attach to nothing, so a session at a terminal is not told
+/// of a remote each time an agent looks. Answering is what attaches.
+#[test]
+fn what_a_session_asks_is_read_without_attaching() {
+    let mock = model();
+    let home = project("quiet");
+    let mut term = Term::start(&mock, &home, &home, &["--foreground"]);
+    wait_until("the terminal to own its session and take remotes", || {
+        let Some(owner) = record(&home, &home).filter(|r| r["pid"] == term.pid()) else {
+            return false;
+        };
+        owner_status(&owner).is_some_and(|status| status["remote"] == true)
+    });
+    term.wait_for("/help for commands");
+    term.line("please choose");
+    term.wait_for("Which database?");
+    let dir = path(&home);
+
+    // Its status says what it asks, whole.
+    let owner = record(&home, &home).unwrap();
+    let status = owner_status(&owner).unwrap();
+    let asked = &status["requests"][0];
+    assert_eq!(asked["kind"], "question", "{status}");
+    assert_eq!(asked["id"], status["pending"]["id"], "{status}");
+    assert_eq!(asked["params"]["question"], "Which database?", "{status}");
+    assert_eq!(asked["params"]["options"][0]["description"], "one file");
+
+    let mut tools = Tools::start(&mock, &home, &[]);
+    for _ in 0..3 {
+        let board = tools.ok("sessions_list", json!({}));
+        has(&board, "): Which database?");
+        has(&board, "1. \"SQLite\" — one file");
+        has(&board, "2. \"Postgres\"");
+        let asked = tools.wait(dir);
+        assert!(asked.starts_with("Needs attention:"), "{asked}");
+        has(&asked, "1. \"SQLite\" — one file");
+    }
+    let shown = term.text();
+    lacks(&shown, "attached");
+    lacks(&shown, "detached");
+
+    // The answer goes over an attachment, which the terminal is told of.
+    let id = request_id(&tools.wait(dir));
+    tools.ok(
+        "session_answer",
+        json!({ "session": dir, "request": id, "labels": ["Postgres"] }),
+    );
+    term.wait_for("remote 1 attached");
+    term.wait_for("done: choose");
+    let status = owner_status(&owner).unwrap();
+    assert_eq!(status["requests"], json!([]), "{status}");
+
+    term.line("/quit");
+    assert_eq!(term.exit(), 0);
+    tools.finish();
+    assert!(ateliers_in(&home).is_empty());
+}
+
 // --------------------------------------------------------- other sessions
 
 /// A program's session takes Manager's answers and nothing else; one with
