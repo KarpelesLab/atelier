@@ -336,6 +336,35 @@ fn an_order_from_the_shell_is_carried_out_on_another_session() {
     has(&err, "unknown argument '--now'");
     assert_eq!(mock.requests(), requests);
 
+    // Closed and started again by the next order, it is another process
+    // with the same conversation.
+    close_background(&home, &agent_dir(&home));
+    assert!(agent(&home).is_none());
+    let (code, out, err) = order(&mock, &home, &["and", "again"]);
+    assert_eq!(code, 0, "{err}");
+    has(&out, "heard: ");
+    assert_ne!(agent_pid(&home), pid);
+    let last = mock.bodies().pop().unwrap();
+    let request: Value = serde_json::from_str(&last).unwrap();
+    assert!(from_agent(&request));
+    let earlier: Vec<&str> = (request["messages"].as_array().unwrap().iter())
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(
+        earlier.iter().any(|said| said.contains("say hello")),
+        "{earlier:?}"
+    );
+    assert!(
+        earlier.iter().any(|said| said.ends_with("from a pipe")),
+        "{earlier:?}"
+    );
+    assert!(
+        earlier.last().unwrap().ends_with("and again"),
+        "{earlier:?}"
+    );
+    has(&system(&last), "You are the Manager agent of Atelier");
+
     assert_eq!(repl.finish(), 0, "{}", repl.stderr());
     end(&home);
 }
@@ -426,12 +455,15 @@ fn it_answers_a_session_s_tool_approval() {
 /// With `[manager] approvals = false` in the operator's own file the
 /// Manager agent is told that approvals are not its to decide, its
 /// `session_approve` decides nothing, and the request waits for the
-/// operator.
+/// operator. `[manager] model` is the model it runs on, and no session's.
 #[test]
 fn approvals_are_left_to_the_operator_when_switched_off() {
     let mock = model();
     let home = project("kept");
-    configure(&home, "[manager]\napprovals = false\n");
+    configure(
+        &home,
+        "[manager]\napprovals = false\nmodel = \"supervisor\"\n",
+    );
     let mut repl = asking_repl(&mock, &home, &home);
     let dir = path(&home);
 
@@ -461,6 +493,15 @@ fn approvals_are_left_to_the_operator_when_switched_off() {
         &system(first),
         "Tool approvals are the operator's to decide",
     );
+    for body in &bodies {
+        let request: Value = serde_json::from_str(body).unwrap();
+        let model = match from_agent(&request) {
+            true => "supervisor",
+            false => "mock",
+        };
+        assert_eq!(request["model"], model, "{body}");
+    }
+    assert_eq!(agent_row(&mock, &home)["model"], "supervisor");
 
     // The request still waits, for the operator.
     let owner = record(&home, &home).unwrap();
