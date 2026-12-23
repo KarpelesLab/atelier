@@ -91,6 +91,16 @@ fn width_of(c: char) -> u8 {
     }
 }
 
+/// The main screen as it was left for the alternate one: its rows, where
+/// the window was in them, and the cursor.
+#[derive(Clone, Debug)]
+struct Main {
+    lines: Vec<Row>,
+    top: usize,
+    row: usize,
+    col: usize,
+}
+
 /// What a terminal shows of what was written to it.
 #[derive(Clone, Debug)]
 pub struct Screen {
@@ -114,7 +124,7 @@ pub struct Screen {
     /// Whether the program asked for what is pasted to be marked.
     pub paste_marks: bool,
     /// The main screen, while the alternate one is up.
-    main: Option<Box<(Vec<Row>, usize, usize, usize)>>,
+    main: Option<Box<Main>>,
     /// An escape sequence, or a character, that has not all arrived.
     partial: Vec<u8>,
 }
@@ -399,13 +409,23 @@ impl Screen {
                     25 => self.cursor_shown = on,
                     2004 => self.paste_marks = on,
                     1049 if on && self.main.is_none() => {
-                        let lines = std::mem::take(&mut self.lines);
-                        self.main = Some(Box::new((lines, self.top, self.row, self.col)));
+                        self.main = Some(Box::new(Main {
+                            lines: std::mem::take(&mut self.lines),
+                            top: self.top,
+                            row: self.row,
+                            col: self.col,
+                        }));
                         (self.top, self.row, self.col) = (0, 0, 0);
                     }
                     1049 if !on => {
                         if let Some(main) = self.main.take() {
-                            (self.lines, self.top, self.row, self.col) = *main;
+                            let Main {
+                                lines,
+                                top,
+                                row,
+                                col,
+                            } = *main;
+                            (self.lines, self.top, self.row, self.col) = (lines, top, row, col);
                         }
                     }
                     _ => {}
