@@ -285,8 +285,60 @@ impl Replay {
 /// A request the remotes have been sent and nobody has answered yet.
 struct Pending {
     summary: Value,
+    /// The request as `owner/status` gives it ([`asked`]): read there by
+    /// whoever wants to know what is asked without attaching.
+    asked: Value,
     line: String,
     answers: Sender<(u64, Answered)>,
+}
+
+/// The most characters of one string of a pending request that
+/// `owner/status` carries: what a list of sessions shows of a question, an
+/// option or a tool call's arguments is shorter than this.
+const ASKED_CHARS: usize = 2000;
+
+/// A pending request as `owner/status` lists it, for whoever reads what a
+/// session asks without attaching to it: `{"id", "kind", "params"}`, the
+/// `params` as the remotes were sent them — but bounded, since a status is
+/// read often and by many. Every string is cut to [`ASKED_CHARS`]
+/// characters, and a tool call's `arguments` that are longer than that as
+/// JSON become the start of that JSON, as one string; `"clipped": true`
+/// then says that the request itself has more.
+fn asked(id: u64, kind: &str, params: &Value) -> Value {
+    fn cut(text: &str, clipped: &mut bool) -> String {
+        match text.char_indices().nth(ASKED_CHARS) {
+            Some((end, _)) => {
+                *clipped = true;
+                text[..end].to_string()
+            }
+            None => text.to_string(),
+        }
+    }
+    fn within(value: &Value, clipped: &mut bool) -> Value {
+        match value {
+            Value::String(text) => Value::String(cut(text, clipped)),
+            Value::Array(items) => items.iter().map(|item| within(item, clipped)).collect(),
+            Value::Object(fields) => Value::Object(
+                (fields.iter())
+                    .map(|(key, value)| (key.clone(), within(value, clipped)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let mut clipped = false;
+    let mut bounded = within(params, &mut clipped);
+    if let Some(arguments) = params.get("arguments").filter(|a| !a.is_string()) {
+        let text = arguments.to_string();
+        if text.chars().nth(ASKED_CHARS).is_some() {
+            bounded["arguments"] = Value::String(cut(&text, &mut clipped));
+        }
+    }
+    let mut asked = json!({ "id": id, "kind": kind, "params": bounded });
+    if clipped {
+        asked["clipped"] = Value::Bool(true);
+    }
+    asked
 }
 
 /// What remotes typed to the running command, and who of all front ends
@@ -980,6 +1032,7 @@ impl Hub {
             "mode": session["mode"],
             "turn": match state.running { Some(Running::Turn(turn)) => Some(turn), _ => None },
             "pending": state.pending.values().next().map(|p| &p.summary),
+            "requests": state.pending.values().map(|p| &p.asked).collect::<Vec<_>>(),
             "prompt": state.last_prompt,
             "reply": state.last_reply.chars().take(240).collect::<String>(),
             "error": state.last_error,
@@ -1423,6 +1476,7 @@ impl Hub {
                 .collect();
             let pending = Pending {
                 summary: json!({"id": id, "kind": kind, "title": title}),
+                asked: asked(id, kind, &params),
                 line: line.clone(),
                 answers: tx,
             };
@@ -1657,6 +1711,45 @@ mod tests {
         hub.settle(asked.id, None, json!({"decision": "deny"}));
         assert_eq!(origin(Some(2)), "remote-2");
         assert_eq!(origin(None), "terminal");
+    }
+
+    /// What a session asks is in its status, whole where it is short and
+    /// bounded where it is not: nobody has to attach to read it.
+    #[test]
+    fn a_status_lists_what_is_asked_without_anyone_attaching() {
+        let hub = hub();
+        assert_eq!(hub.status()["requests"], json!([]));
+        let question = json!({
+            "question": "Which branch?",
+            "options": [{"label": "main"}, {"label": "next", "description": "the newer one"}],
+            "multi_select": false,
+            "allow_other": true,
+        });
+        let first = hub.request("question/request", question.clone());
+        let long = "x".repeat(ASKED_CHARS + 50);
+        let second = hub.request(
+            "approval/request",
+            json!({"tool": "write", "arguments": {"path": "a", "content": long}, "risk": []}),
+        );
+        let status = hub.status();
+        assert_eq!(status["pending"]["id"], first.id);
+        let listed = status["requests"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0],
+            json!({"id": first.id, "kind": "question", "params": question})
+        );
+        assert_eq!(listed[1]["id"], second.id);
+        assert_eq!(listed[1]["kind"], "approval");
+        assert_eq!(listed[1]["clipped"], true);
+        assert_eq!(listed[1]["params"]["tool"], "write");
+        let arguments = listed[1]["params"]["arguments"].as_str().unwrap();
+        assert_eq!(arguments.chars().count(), ASKED_CHARS);
+        assert!(arguments.starts_with(r#"{"content":"xxx"#), "{arguments}");
+        hub.settle(first.id, None, json!({"declined": true}));
+        let status = hub.status();
+        assert_eq!(status["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(status["requests"][0]["id"], second.id);
     }
 
     #[test]
