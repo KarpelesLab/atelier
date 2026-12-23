@@ -26,7 +26,7 @@ use crate::permissions::Mode;
 /// What a usage error prints after its message, and `--help` on its own.
 pub const USAGE: &str = "\
 usage: atelier [--continue | --resume ID | --fork ID] [--mode MODE]
-               [--attach | --take-over | --cancel]
+               [--attach | --take-over | --cancel] [--foreground]
        atelier sessions [--json]
        atelier --print [options] [--] [prompt...]
        atelier review [--uncommitted | --base BRANCH | --commit SHA] ...
@@ -50,6 +50,11 @@ Atelier detects the main AI automatically. Set [defaults] backend in
 atelier.toml or use /config. Run atelier doctor --offline to see the
 selected backend and available workers in a Git project.
 
+At a terminal, atelier starts this directory's session in a background
+process of its own and shows it here: Ctrl-D or /quit leaves the terminal and
+the session keeps running, atelier in the same directory comes back to it,
+and /stop ends it. One session runs per directory.
+
   -c, --continue             resume the saved session for this directory
       --resume ID            continue a conversation from atelier sessions
       --fork ID              branch a saved conversation without changing its original
@@ -60,9 +65,13 @@ selected backend and available workers in a Git project.
       --local                start a model on this machine
       --mode MODE            how much runs without asking: plan (read-only),
                              delegate (default in Git projects), ask-edits, auto-edit, or yolo
+      --foreground           run the session in this terminal's own process:
+                             it ends when this terminal does (ATELIER_FOREGROUND=1
+                             does the same)
       --attach               when a session is already running in this
                              directory: join it from here as a remote control
-                             (without a flag, a terminal is asked and anything
+                             (without a flag, a terminal joins a background
+                             session, is asked about any other, and anything
                              else exits with status 7)
       --take-over            ... or stop it and what it runs, and continue it
                              here
@@ -115,6 +124,9 @@ pub struct Cli {
     pub saved: Option<(String, bool)>,
     pub manager_requests: bool,
     pub manager_timeout: Option<Duration>,
+    /// `--foreground`: run the interactive session in this process, not in
+    /// a background one this terminal attaches to (see `app`).
+    pub foreground: bool,
     /// `--help`/`-h`.
     pub help: bool,
     /// `--attach`, `--take-over`, `--cancel`: what to do when another
@@ -149,6 +161,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut resume = false;
     let mut saved = None;
     let mut manager_requests = false;
+    let mut foreground = false;
     let mut help = false;
     let mut live = None;
     let mut mode = None;
@@ -216,6 +229,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--local" => local = true,
             "--continue" | "-c" => resume = true,
             "--manager-requests" => manager_requests = true,
+            "--foreground" => foreground = true,
             "--print" | "-p" => print = true,
             "--help" | "-h" => help = true,
             // Not in the usage: the listener's word to the sessions it
@@ -272,6 +286,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     }
     if !serve && !manager_requests && approval_timeout.is_some() {
         return Err("--approval-timeout only applies with serve".to_string());
+    }
+    // Only the interactive interface has a background process to do without.
+    if foreground && (serve || acp || print) {
+        return Err(
+            "--foreground only applies to the interactive interface: --print, serve and acp \
+             already run in their own process"
+                .to_string(),
+        );
     }
     if !serve && listen.is_some() {
         return Err("--listen only applies with serve".to_string());
@@ -350,6 +372,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         saved,
         manager_requests,
         manager_timeout: approval_timeout.map(|secs| Duration::from_secs(secs.into())),
+        foreground,
         help,
         live,
         mode,
@@ -373,6 +396,53 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }),
         acp: acp.then_some(crate::acp::Options { max_turns }),
     })
+}
+
+impl Cli {
+    /// The flags that shape an interactive session, as arguments: what a
+    /// terminal hands the background process it starts the session in (see
+    /// `manager::host`, which parses them with [`parse`]). What is this
+    /// terminal's own business — where the session runs, what to do about
+    /// one that is live — is not among them.
+    pub fn session_args(&self) -> Vec<String> {
+        // Every field, so that a new flag is thought about here.
+        let Cli {
+            claude,
+            codex,
+            local,
+            resume,
+            saved,
+            manager_requests: _,
+            manager_timeout: _,
+            foreground: _,
+            help: _,
+            live: _,
+            mode,
+            print: _,
+            serve: _,
+            listen: _,
+            connection: _,
+            acp: _,
+        } = self;
+        let mut args = Vec::new();
+        for (set, flag) in [(claude, "--claude"), (codex, "--codex"), (local, "--local")] {
+            if *set {
+                args.push(flag.to_string());
+            }
+        }
+        if let Some(mode) = mode {
+            args.extend(["--mode".to_string(), mode.name().to_string()]);
+        }
+        match saved {
+            Some((id, fork)) => {
+                let flag = if *fork { "--fork" } else { "--resume" };
+                args.extend([flag.to_string(), id.clone()]);
+            }
+            None if *resume => args.push("--continue".to_string()),
+            None => {}
+        }
+        args
+    }
 }
 
 /// A subcommand that runs on a session, set up by `main` as for any run.
@@ -560,6 +630,57 @@ mod tests {
         // The listener's word to its sessions is `serve`'s alone.
         assert!(parse_ok(&["serve", "--connection"]).connection);
         assert!(parse_err(&["--connection"]).contains("unknown option"));
+    }
+
+    #[test]
+    fn foreground_is_the_interactive_interfaces_flag() {
+        assert!(!parse_ok(&[]).foreground);
+        assert!(parse_ok(&["--foreground", "--continue"]).foreground);
+        for args in [
+            &["-p", "--foreground", "go"][..],
+            &["serve", "--foreground"],
+            &["acp", "--foreground"],
+        ] {
+            assert!(
+                parse_err(args).contains("only applies to the interactive interface"),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// What shapes the session reaches the process it runs in, and parses
+    /// there to the same; what is the terminal's own does not.
+    #[test]
+    fn the_session_flags_are_handed_on_as_arguments() {
+        assert!(parse_ok(&[]).session_args().is_empty());
+        assert!(parse_ok(&["--foreground"]).session_args().is_empty());
+        assert!(parse_ok(&["--take-over"]).session_args().is_empty());
+        let args = |given: &[&str]| parse_ok(given).session_args();
+        assert_eq!(args(&["-c"]), ["--continue"]);
+        assert_eq!(
+            args(&["--codex", "--mode=plan", "--cancel"]),
+            ["--codex", "--mode", "plan"]
+        );
+        assert_eq!(
+            args(&["--fork", "ab12", "--local"]),
+            ["--local", "--fork", "ab12"]
+        );
+        for given in [
+            &["--claude", "--mode", "yolo", "--continue"][..],
+            &["--local", "--resume", "id-1"],
+            &["--codex", "--fork", "id-2", "--mode", "ask-edits"],
+        ] {
+            let first = parse_ok(given);
+            let handed = first.session_args();
+            let again = parse(&handed).expect("the arguments parse");
+            assert_eq!(
+                (again.claude, again.codex, again.local, again.resume),
+                (first.claude, first.codex, first.local, first.resume),
+                "{handed:?}"
+            );
+            assert_eq!((again.mode, &again.saved), (first.mode, &first.saved));
+            assert_eq!(again.session_args(), handed);
+        }
     }
 
     #[test]
