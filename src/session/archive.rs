@@ -218,6 +218,26 @@ impl Archive {
         Ok(book)
     }
 
+    /// Forget conversation `id`: it is no longer listed, and can no longer
+    /// be resumed. `false` when there was none. Where it was the one a
+    /// backend would continue, that backend has none to continue. The
+    /// messages and file contents it referred to stay in the store, which
+    /// conversations share (a fork holds its parent's).
+    pub fn remove(&self, id: &str) -> Result<bool> {
+        ensure!(valid(id, 16), "use a session ID from /sessions");
+        match fs::remove_file(self.0.join(format!("{id}.json"))) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => result.with_context(|| format!("removing session {id}"))?,
+        }
+        // One name per file of `current`.
+        for backend in ["claude", "codex", "local", "openai"] {
+            if self.latest(backend)?.as_deref() == Some(id) {
+                self.reset(backend)?;
+            }
+        }
+        Ok(true)
+    }
+
     pub fn list(&self) -> Result<Vec<Info>> {
         let mut entries = vec![];
         let dir = match fs::read_dir(&self.0) {

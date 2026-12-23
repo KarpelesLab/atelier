@@ -102,8 +102,14 @@ fn check_message(message: &Value, asked: Option<&str>) -> Result<(), String> {
             let name = match asked {
                 "initialize" => "InitializeResponse",
                 "session/new" => "NewSessionResponse",
+                "session/load" => "LoadSessionResponse",
+                "session/resume" => "ResumeSessionResponse",
+                "session/list" => "ListSessionsResponse",
+                "session/close" => "CloseSessionResponse",
+                "session/delete" => "DeleteSessionResponse",
                 "session/prompt" => "PromptResponse",
                 "session/set_mode" => "SetSessionModeResponse",
+                "session/set_config_option" => "SetSessionConfigOptionResponse",
                 other => return Err(format!("a result for {other}, which has none here")),
             };
             conforms(name, &message["result"])
@@ -341,17 +347,89 @@ fn tool_call(id: &str, tool: &str, arguments: Value) -> Vec<u8> {
 
 // -------------------------------------------------------------- the client
 
+/// A project directory of a test's own, under the system's temporary
+/// directory. It and what an agent started for it keeps beside it (see
+/// [`BESIDE`]) are removed when the test ends, passed or failed.
+struct Dir(PathBuf);
+
+/// The directories [`Client::spawn`] points atelier at, as extensions of
+/// the project's path: where it is started, its state, its sockets, its
+/// data and its home.
+const BESIDE: [&str; 5] = ["launch", "state", "run", "data", "home"];
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// As the path it is, in a request's parameters.
+impl serde::Serialize for Dir {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // A test that had its agents claim their directories started a
+        // coordinator for them: it goes with the test.
+        #[cfg(unix)]
+        stop_coordinator(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+        for beside in BESIDE {
+            let _ = std::fs::remove_dir_all(self.0.with_extension(beside));
+        }
+    }
+}
+
 /// A unique temp directory to use as a project.
-fn unique_dir(name: &str) -> PathBuf {
+fn unique_dir(name: &str) -> Dir {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("atelier-acp-{name}-{}-{nanos}", std::process::id()));
+    // Short: an agent's sockets go in a directory beside it.
+    let dir = std::env::temp_dir().join(format!("atl-acp-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     // As the session names it (a temp directory may sit behind a symlink).
-    dir.canonicalize().expect("canonical temp dir")
+    Dir(dir.canonicalize().expect("canonical temp dir"))
+}
+
+/// One request to the coordinator of the project in `dir`, if one is
+/// running there (see [`Client::owning`]): its result.
+#[cfg(unix)]
+fn ask_coordinator(dir: &Path, method: &str) -> Option<Value> {
+    use std::os::unix::net::UnixStream;
+    let socket = dir.with_extension("run").join("coordinator.sock");
+    let stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(DEADLINE)).ok()?;
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}});
+    (&stream)
+        .write_all(format!("{request}\n").as_bytes())
+        .ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    let answer: Value = serde_json::from_str(&line).ok()?;
+    answer.get("result").cloned()
+}
+
+/// End the coordinator of the project in `dir`, if there is one, and see
+/// it gone.
+#[cfg(unix)]
+fn stop_coordinator(dir: &Path) {
+    let status = ask_coordinator(dir, "status");
+    let Some(pid) = status.and_then(|status| status["pid"].as_u64()) else {
+        return;
+    };
+    ask_coordinator(dir, "shutdown");
+    let gone = || !Path::new(&format!("/proc/{pid}")).exists();
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while !gone() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The client end of an `atelier acp` process.
@@ -378,16 +456,41 @@ impl Client {
     /// outer environment or the real home leaking in. It is started in a
     /// directory of its own (`<project>.launch`), as an editor starts an
     /// agent wherever it likes: the project is named by `session/new`.
+    ///
+    /// No coordinator: whose a directory is, is not what these tests are
+    /// about (`tests/own.rs` is), and the agent starts as if it were alone.
     fn spawn(mock: &Mock, project: &Path, args: &[&str]) -> Client {
+        Client::spawn_with(mock, project, args, false)
+    }
+
+    /// [`spawn`](Self::spawn), past `initialize`, for the test that is
+    /// about it: with a coordinator of the project's own (beside it, ended
+    /// with its [`Dir`]), which the agent claims its directories with.
+    #[cfg(unix)]
+    fn owning(mock: &Mock, project: &Path, args: &[&str]) -> Client {
+        let mut client = Client::spawn_with(mock, project, args, true);
+        client.ok("initialize", json!({"protocolVersion": 1}));
+        client
+    }
+
+    fn spawn_with(mock: &Mock, project: &Path, args: &[&str], coordinated: bool) -> Client {
         let launch = project.with_extension("launch");
         std::fs::create_dir_all(&launch).expect("create the launch dir");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_atelier"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_atelier"));
+        match coordinated {
+            true => command
+                .env_remove("ATELIER_NO_COORDINATOR")
+                .env_remove("ATELIER_COORDINATOR_WAKE")
+                .env("ATELIER_COORDINATOR_DIR", project.with_extension("run"))
+                .env("ATELIER_NO_UPDATE", "1"),
+            false => command.env("ATELIER_NO_COORDINATOR", "1"),
+        };
+        let mut child = command
             .arg("acp")
             .args(args)
             .current_dir(&launch)
             .env("ATELIER_BASE_URL", mock.base_url())
             .env("ATELIER_MODEL", "mock")
-            .env("ATELIER_NO_COORDINATOR", "1")
             .env("XDG_STATE_HOME", project.with_extension("state"))
             // What it keeps for the project: next to it, not in the real home.
             .env(
@@ -459,9 +562,9 @@ impl Client {
         }
     }
 
-    /// A process past `initialize` (as a client with `capabilities`) with
-    /// its session open in `project`.
-    fn open(mock: &Mock, project: &Path, args: &[&str], capabilities: Value) -> Client {
+    /// A process past `initialize` (as a client with `capabilities`), with
+    /// no session yet.
+    fn started(mock: &Mock, project: &Path, args: &[&str], capabilities: Value) -> Client {
         let mut client = Client::spawn(mock, project, args);
         client.ok(
             "initialize",
@@ -471,8 +574,38 @@ impl Client {
                 "clientInfo": {"name": "test", "version": "0"},
             }),
         );
+        client
+    }
+
+    /// A process past `initialize` (as a client with `capabilities`) with
+    /// its session open in `project`.
+    fn open(mock: &Mock, project: &Path, args: &[&str], capabilities: Value) -> Client {
+        let mut client = Client::started(mock, project, args, capabilities);
         client.new_session(project, json!([]));
         client
+    }
+
+    /// `session/load` (or `session/resume`) of `session` in `project`,
+    /// which is the session spoken to from then on; returns the result.
+    fn reopen(&mut self, method: &str, project: &Path, session: &str) -> Value {
+        let params = json!({"sessionId": session, "cwd": project, "mcpServers": []});
+        let result = self.ok(method, params);
+        self.session = session.to_string();
+        result
+    }
+
+    /// `session/list` for `project`: the sessions.
+    fn sessions(&mut self, project: &Path) -> Vec<Value> {
+        let listed = self.ok("session/list", json!({"cwd": project}));
+        assert!(listed.get("nextCursor").is_none(), "{listed}");
+        listed["sessions"].as_array().expect("sessions").clone()
+    }
+
+    /// End the process as a client that goes away does: its input closes,
+    /// and it leaves on its own.
+    fn leave(mut self) {
+        self.stdin = None;
+        assert!(self.exited().success());
     }
 
     /// `session/new` in `project`; returns its result.
@@ -684,7 +817,16 @@ impl Client {
 }
 
 impl Drop for Client {
+    /// The agent is given a moment to leave on its own — its input closed,
+    /// as when a client goes — before it is killed: it then sees the
+    /// ateliers it started for other directories out, and nothing of them
+    /// is left to write where the test is about to clean up.
     fn drop(&mut self) {
+        self.stdin = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -731,7 +873,8 @@ fn initialize_negotiates_version_one_and_says_what_is_supported() {
     assert_eq!(
         hello["agentCapabilities"],
         json!({
-            "loadSession": false,
+            "loadSession": true,
+            "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}},
             "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
             "mcpCapabilities": {"http": true, "sse": false},
         })
@@ -741,11 +884,15 @@ fn initialize_negotiates_version_one_and_says_what_is_supported() {
     assert_eq!(hello["agentInfo"]["version"], env!("CARGO_PKG_VERSION"));
 
     client.err("initialize", json!({"protocolVersion": 1}), INVALID_REQUEST);
-    // What is not implemented is not there: loading, authenticating, the
-    // unstable methods.
-    client.err("session/load", json!({}), METHOD_NOT_FOUND);
+    // What is not implemented is not there: authenticating, the unstable
+    // methods.
     client.err("authenticate", json!({"methodId": "x"}), METHOD_NOT_FOUND);
-    client.err("session/list", json!({}), METHOD_NOT_FOUND);
+    client.err("session/fork", json!({}), METHOD_NOT_FOUND);
+    // Nothing is saved yet, where the agent was started or anywhere.
+    assert_eq!(
+        client.ok("session/list", json!({})),
+        json!({"sessions": []})
+    );
     assert_eq!(mock.requests(), 0);
 
     // A client from the future is answered with the version this agent has.
@@ -901,7 +1048,7 @@ fn a_turn_reports_its_tool_calls_and_ends_with_a_stop_reason() {
     let turn: Vec<String> = client
         .updates()
         .into_iter()
-        .filter(|kind| kind != "available_commands_update")
+        .filter(|kind| kind != "available_commands_update" && kind != "session_info_update")
         .collect();
     assert_eq!(
         turn,
@@ -1023,6 +1170,7 @@ fn permission_is_asked_of_the_client_and_obeyed() {
         "one"
     );
     assert!(!mock.body(1).contains("denied permission"));
+    // The session's first prompt gave its conversation a title.
     assert_eq!(
         client.updates()[1..],
         [
@@ -1030,6 +1178,7 @@ fn permission_is_asked_of_the_client_and_obeyed() {
             "tool_call_update:in_progress",
             "tool_call_update:completed",
             "agent_message_chunk",
+            "session_info_update",
         ]
     );
     let running = client.update("tool_call_update");
@@ -1564,6 +1713,7 @@ fn a_session_in_another_directory_runs_beside_the_first() {
     });
     let first = unique_dir("first");
     let second = unique_dir("second");
+    let third = unique_dir("third");
     std::fs::write(
         second.join("atelier.toml"),
         "[permissions]\nask = [\"write\"]\n",
@@ -1631,7 +1781,6 @@ fn a_session_in_another_directory_runs_beside_the_first() {
         assert_eq!(again["data"]["sessionId"], *id, "{again}");
     }
     // A third directory is a third session.
-    let third = unique_dir("third");
     client.new_session(&third, json!([]));
     assert_ne!(client.session, two);
     client.err(
@@ -1642,6 +1791,489 @@ fn a_session_in_another_directory_runs_beside_the_first() {
 
     drop(client.stdin.take());
     assert!(client.exited().success());
+}
+
+/// A request to open the saved session `id` in `dir`.
+fn saved(id: &str, dir: &Path) -> Value {
+    json!({"sessionId": id, "cwd": dir, "mcpServers": []})
+}
+
+/// A text prompt for the session `id`.
+fn prompt_for(id: &str) -> Value {
+    json!({"sessionId": id, "prompt": [{"type": "text", "text": "hi"}]})
+}
+
+/// What a session's first prompt saves can be listed, and opened again by
+/// another agent process. `session/list` names it by the id its client has
+/// for it, with its title and when it last changed. `session/load` sends
+/// the conversation so far — the user's message, the tool call with what
+/// it produced, the answer — before it answers, and the conversation goes
+/// on from there; `session/resume` does the same without sending it, and
+/// both take atelier's own id for the conversation as well.
+#[test]
+fn a_saved_session_is_listed_and_loaded_with_its_history() {
+    let mock = Mock::scripted(|n, _| match n {
+        0 => tool_call("call_1", "read", json!({"path": "notes.txt"})),
+        1 => answer("it says alpha"),
+        2 => answer("nothing more"),
+        _ => answer("still nothing"),
+    });
+    let dir = unique_dir("load");
+    std::fs::write(dir.join("notes.txt"), "alpha\n").unwrap();
+
+    let mut first = Client::open(&mock, &dir, &[], json!({}));
+    // Nothing is saved before the first prompt has ended.
+    assert!(first.sessions(&dir).is_empty());
+    let prompt = first.prompt("read the notes");
+    assert_eq!(first.stopped(&prompt), "end_turn");
+    let told = first.update("session_info_update");
+    assert_eq!(told["title"], "read the notes");
+    let id = first.session.clone();
+    let listed = first.sessions(&dir);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let entry = &listed[0];
+    assert_eq!(entry["sessionId"], id);
+    assert_eq!(entry["cwd"], json!(dir));
+    assert_eq!(entry["title"], "read the notes");
+    assert_eq!(entry["updatedAt"], told["updatedAt"]);
+    // 2026-11-13T09:30:00Z
+    let at = entry["updatedAt"].as_str().unwrap().as_bytes();
+    assert!(
+        at.len() == 20 && at[4] == b'-' && at[10] == b'T' && at[19] == b'Z',
+        "{entry}"
+    );
+    assert_eq!(entry["_meta"]["atelier"]["turns"], 1);
+    assert_eq!(entry["_meta"]["atelier"]["backend"], "openai");
+    let conversation = entry["_meta"]["atelier"]["conversation"]
+        .as_str()
+        .expect("atelier's id for it")
+        .to_string();
+    assert_ne!(conversation, id);
+    // With no directory named: those the connection has named.
+    assert_eq!(
+        first.ok("session/list", json!({}))["sessions"],
+        json!(listed)
+    );
+    // A cursor is one this agent gave, and it gave none: there is one page.
+    for cursor in ["later", "7"] {
+        first.err(
+            "session/list",
+            json!({"cwd": dir, "cursor": cursor}),
+            INVALID_PARAMS,
+        );
+    }
+    first.err("session/list", json!({"cwd": "relative"}), INVALID_PARAMS);
+    first.leave();
+
+    // Another agent, another day.
+    let mut second = Client::started(&mock, &dir, &[], json!({}));
+    let unknown = second.err("session/load", saved("sess_never", &dir), NOT_FOUND);
+    assert_eq!(unknown["data"]["sessionId"], "sess_never");
+    second.err(
+        "session/load",
+        json!({"sessionId": id, "mcpServers": []}),
+        INVALID_PARAMS,
+    );
+    let loaded = second.reopen("session/load", &dir, &id);
+    assert!(loaded.get("sessionId").is_none(), "{loaded}");
+    assert_eq!(loaded["modes"]["currentModeId"], "auto-edit");
+    assert_eq!(loaded["configOptions"][0]["currentValue"], "auto-edit");
+    // The conversation so far was sent before the answer, in order.
+    assert_eq!(
+        second.updates(),
+        [
+            "user_message_chunk",
+            "tool_call:completed",
+            "agent_message_chunk"
+        ]
+    );
+    let said = second.update("user_message_chunk");
+    assert_eq!(said["content"]["text"], "read the notes");
+    let call = second.update("tool_call");
+    assert_eq!(call["name"], "read");
+    assert_eq!(call["kind"], "read");
+    assert_eq!(call["rawInput"], json!({"path": "notes.txt"}));
+    assert!(content_text(&call).contains("alpha"), "{call}");
+    let answered = second.update("agent_message_chunk");
+    assert_eq!(answered["content"]["text"], "it says alpha");
+    assert_ne!(said["messageId"], answered["messageId"]);
+
+    // It is the directory's session, under the id it was asked for by.
+    let again = second.err("session/load", saved(&id, &dir), SESSION_LIMIT);
+    assert_eq!(again["data"]["sessionId"], id);
+    let prompt = second.prompt("anything else?");
+    assert_eq!(second.stopped(&prompt), "end_turn");
+    let sent = mock.body(2);
+    assert!(
+        sent.contains("read the notes") && sent.contains("it says alpha"),
+        "{sent}"
+    );
+    let listed = second.sessions(&dir);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["sessionId"], id);
+    assert_eq!(listed[0]["_meta"]["atelier"]["turns"], 2);
+    second.leave();
+
+    // Resumed: nothing is sent again. By atelier's own id, which is then
+    // what it is listed under — and the client's still finds it.
+    let mut third = Client::started(&mock, &dir, &[], json!({}));
+    let resumed = third.reopen("session/resume", &dir, &conversation);
+    assert_eq!(resumed["modes"]["currentModeId"], "auto-edit");
+    let prompt = third.prompt("and now?");
+    assert_eq!(third.stopped(&prompt), "end_turn");
+    assert!(
+        !third.updates().contains(&"user_message_chunk".to_string()),
+        "{:?}",
+        third.updates()
+    );
+    assert!(mock.body(3).contains("nothing more"), "{}", mock.body(3));
+    assert_eq!(third.sessions(&dir)[0]["sessionId"], conversation);
+    third.leave();
+    let mut fourth = Client::started(&mock, &dir, &[], json!({}));
+    fourth.reopen("session/resume", &dir, &id);
+    fourth.leave();
+}
+
+/// `session/close` stops what the session is doing and ends it: the prompt
+/// that runs and those that wait end as cancelled, the id is unknown from
+/// then on, and closing again changes nothing. Its directory is free for
+/// the next session there — a new conversation that knows nothing of the
+/// first, or the first one, loaded.
+#[test]
+fn closing_a_session_ends_it_and_frees_its_directory() {
+    // The first response stops after one chunk until the test lets it go.
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let mock = Mock::start(Arc::new(move |n, _body, stream| match n {
+        0 => {
+            let _ = stream.write_all(format!("{SSE_HEAD}{}", text_frame("first ")).as_bytes());
+            let _ = stream.flush();
+            let _ = gate.lock().unwrap().recv_timeout(DEADLINE);
+            let rest = [text_frame("second "), text_frame("third")].concat();
+            let _ = stream.write_all(format!("{rest}data: [DONE]\n\n").as_bytes());
+        }
+        _ => {
+            let _ = stream.write_all(&answer("fresh"));
+        }
+    }));
+    let dir = unique_dir("close");
+    let mut client = Client::open(&mock, &dir, &[], json!({}));
+    let one = client.session.clone();
+
+    let prompt = client.prompt("about QUINCE-MARK");
+    assert_eq!(
+        client.update("agent_message_chunk")["content"]["text"],
+        "first "
+    );
+    let queued = client.prompt("and then");
+    let closing = client.request("session/close", json!({"sessionId": one}));
+    // Closed from here on, whatever is still being stopped.
+    client.err("session/prompt", prompt_for(&one), NOT_FOUND);
+    release.send(()).unwrap();
+    assert_eq!(client.stopped(&prompt), "cancelled");
+    assert_eq!(client.stopped(&queued), "cancelled");
+    assert_eq!(client.response(&closing)["result"], json!({}));
+    assert_eq!(mock.requests(), 1);
+    // Closed is closed, and what was never open is too.
+    for id in [one.as_str(), "sess_never"] {
+        assert_eq!(
+            client.ok("session/close", json!({"sessionId": id})),
+            json!({})
+        );
+    }
+    client.err("session/close", json!({}), INVALID_PARAMS);
+
+    // The directory is free: another session, another conversation.
+    client.new_session(&dir, json!([]));
+    let two = client.session.clone();
+    assert_ne!(one, two);
+    let prompt = client.prompt("about MEDLAR-MARK");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    assert!(!mock.body(1).contains("QUINCE-MARK"), "{}", mock.body(1));
+    // One at a time: the first is not loaded beside it, but in its place.
+    let refused = client.err("session/load", saved(&one, &dir), SESSION_LIMIT);
+    assert_eq!(refused["data"]["sessionId"], two);
+    client.ok("session/close", json!({"sessionId": two}));
+    client.reopen("session/load", &dir, &one);
+    assert_eq!(
+        client.update("user_message_chunk")["content"]["text"],
+        "about QUINCE-MARK"
+    );
+    let prompt = client.prompt("where were we?");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent = mock.body(2);
+    assert!(
+        sent.contains("QUINCE-MARK") && !sent.contains("MEDLAR-MARK"),
+        "{sent}"
+    );
+    client.leave();
+}
+
+/// A saved session in another directory is opened by an atelier of its
+/// own, as a new one there is, and the client cannot tell. Closing it ends
+/// that atelier: the directory can be opened again.
+#[test]
+fn a_saved_session_in_another_directory_is_loaded_beside_the_first() {
+    let mock = Mock::scripted(|_, _| answer("noted"));
+    let first = unique_dir("beside-1");
+    let second = unique_dir("beside-2");
+    // Made by an agent of the same user: one that keeps what it saves
+    // where the next will look.
+    let mut maker = Client::started(&mock, &first, &[], json!({}));
+    maker.new_session(&second, json!([]));
+    let prompt = maker.prompt("remember the second");
+    assert_eq!(maker.stopped(&prompt), "end_turn");
+    let id = maker.session.clone();
+    maker.leave();
+
+    let mut client = Client::open(&mock, &first, &[], json!({}));
+    let one = client.session.clone();
+    // Looked for where the client says it is.
+    client.err("session/load", saved(&id, &first), NOT_FOUND);
+    let loaded = client.reopen("session/load", &second, &id);
+    assert_eq!(loaded["modes"]["currentModeId"], "auto-edit");
+    assert_eq!(
+        client.update("user_message_chunk")["content"]["text"],
+        "remember the second"
+    );
+    let prompt = client.prompt("and?");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    assert!(
+        mock.body(1).contains("remember the second"),
+        "{}",
+        mock.body(1)
+    );
+    // One session per directory, whichever process has it.
+    let again = client.err(
+        "session/resume",
+        json!({"sessionId": id, "cwd": second}),
+        SESSION_LIMIT,
+    );
+    assert_eq!(again["data"]["sessionId"], id);
+
+    assert_eq!(
+        client.ok("session/close", json!({"sessionId": id})),
+        json!({})
+    );
+    client.err("session/prompt", prompt_for(&id), NOT_FOUND);
+    // Free again, for a saved session or a new one.
+    client.reopen("session/resume", &second, &id);
+    client.ok("session/close", json!({"sessionId": id}));
+    client.new_session(&second, json!([]));
+    assert_ne!(client.session, id);
+
+    // The first session is as it was.
+    client.session = one;
+    let prompt = client.prompt("still there?");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    client.leave();
+}
+
+/// `session/delete` takes a saved session off the list for good — once it
+/// is closed: one a session of the connection holds is refused. Deleting
+/// what is not there is not an error.
+#[test]
+fn a_deleted_session_is_gone_from_the_list() {
+    let mock = Mock::scripted(|_, _| answer("ok"));
+    let dir = unique_dir("delete");
+    let mut client = Client::open(&mock, &dir, &[], json!({}));
+    let prompt = client.prompt("keep this");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let one = client.session.clone();
+    let listed = client.sessions(&dir);
+    let conversation = listed[0]["_meta"]["atelier"]["conversation"].clone();
+
+    // Open: by either of its ids.
+    for id in [json!(one), conversation.clone()] {
+        let refused = client.err("session/delete", json!({"sessionId": id}), INVALID_REQUEST);
+        let why = refused["message"].as_str().unwrap();
+        assert!(why.contains("close it before deleting it"), "{refused}");
+    }
+    client.err("session/delete", json!({}), INVALID_PARAMS);
+    assert_eq!(client.sessions(&dir).len(), 1);
+
+    // A second conversation, which stays.
+    client.ok("session/close", json!({"sessionId": one}));
+    client.new_session(&dir, json!([]));
+    let two = client.session.clone();
+    let prompt = client.prompt("and this");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    assert_eq!(client.sessions(&dir).len(), 2);
+
+    assert_eq!(
+        client.ok("session/delete", json!({"sessionId": one})),
+        json!({})
+    );
+    let listed = client.sessions(&dir);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["sessionId"], two);
+    // Gone is gone, by whichever id; and so is what never was.
+    for id in [json!(one), conversation, json!("sess_never")] {
+        assert_eq!(
+            client.ok("session/delete", json!({"sessionId": id})),
+            json!({})
+        );
+    }
+    client.ok("session/close", json!({"sessionId": two}));
+    client.err("session/load", saved(&one, &dir), NOT_FOUND);
+    client.reopen("session/load", &dir, &two);
+    client.leave();
+}
+
+/// The modes are also the protocol's newer configuration option, a choice
+/// named `mode`: given with the session and set with
+/// `session/set_config_option`. Whichever way the mode changes, a client
+/// that shows it the other way is told.
+#[test]
+fn the_mode_is_a_config_option_too() {
+    let mock = Mock::scripted(|_, _| answer("unused"));
+    let dir = unique_dir("config");
+    let mut client = Client::spawn(&mock, &dir, &[]);
+    client.ok("initialize", json!({"protocolVersion": 1}));
+    let created = client.new_session(&dir, json!([]));
+    let session = client.session.clone();
+    let options = created["configOptions"].as_array().expect("options");
+    assert_eq!(options.len(), 1, "{created}");
+    let option = &options[0];
+    assert_eq!(option["id"], "mode");
+    assert_eq!(option["category"], "mode");
+    assert_eq!(option["type"], "select");
+    assert_eq!(option["currentValue"], created["modes"]["currentModeId"]);
+    let values: Vec<&Value> = option["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| &o["value"])
+        .collect();
+    assert_eq!(
+        values,
+        ["plan", "delegate", "ask-edits", "auto-edit", "yolo"]
+    );
+
+    let set = |value: Value| json!({"sessionId": session, "configId": "mode", "value": value});
+    let answered = client.ok("session/set_config_option", set(json!("plan")));
+    assert_eq!(answered["configOptions"][0]["currentValue"], "plan");
+    assert_eq!(answered["configOptions"][0]["options"], option["options"]);
+    assert_eq!(
+        client.update("current_mode_update")["currentModeId"],
+        "plan"
+    );
+    client.err(
+        "session/set_config_option",
+        set(json!("careless")),
+        INVALID_PARAMS,
+    );
+    let boolean = json!({"sessionId": session, "configId": "mode", "type": "boolean",
+        "value": true});
+    client.err("session/set_config_option", boolean, INVALID_PARAMS);
+    let other = json!({"sessionId": session, "configId": "model", "value": "mock"});
+    let refused = client.err("session/set_config_option", other, INVALID_PARAMS);
+    assert!(
+        refused["message"].as_str().unwrap().contains("'model'"),
+        "{refused}"
+    );
+    let elsewhere = json!({"sessionId": "nope", "configId": "mode", "value": "plan"});
+    client.err("session/set_config_option", elsewhere, NOT_FOUND);
+
+    // The older way tells the newer, and a command tells both.
+    client.ok(
+        "session/set_mode",
+        json!({"sessionId": session, "modeId": "ask-edits"}),
+    );
+    let told = client.update("config_option_update");
+    assert_eq!(told["configOptions"][0]["currentValue"], "ask-edits");
+    let prompt = client.prompt("/mode auto-edit");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    assert_eq!(
+        client.update("current_mode_update")["currentModeId"],
+        "auto-edit"
+    );
+    let told = client.update("config_option_update");
+    assert_eq!(told["configOptions"][0]["currentValue"], "auto-edit");
+    assert_eq!(mock.requests(), 0);
+}
+
+/// A turn whose answer the model could not finish — it ran into its output
+/// limit — ends as `max_tokens`. A prompt that a `user_prompt` hook blocks
+/// ends as `refusal`: the user is told why, and the prompt is no part of
+/// the conversation.
+#[test]
+fn a_cut_off_answer_and_a_refused_prompt_have_stop_reasons_of_their_own() {
+    let mock = Mock::scripted(|n, _| match n {
+        0 => {
+            let cut = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]});
+            sse(&[text_frame("half an ans"), format!("data: {cut}\n\n")])
+        }
+        _ => answer("whole"),
+    });
+    let dir = unique_dir("stops");
+    // A hook of the user's own, which nobody has to approve.
+    let config = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&config).unwrap();
+    let hook = "[[hooks]]\nevent = \"user_prompt\"\ncommand = '''if grep -q XYZZY-MARK; then \
+                echo \"that word is not said here\" >&2; exit 2; fi'''\n";
+    std::fs::write(config.join("atelier.toml"), hook).unwrap();
+    let mut client = Client::open(&mock, &dir, &[], json!({}));
+
+    let prompt = client.prompt("say a lot");
+    assert_eq!(client.stopped(&prompt), "max_tokens");
+    assert_eq!(client.text(), "half an ans");
+
+    let prompt = client.prompt("say XYZZY-MARK");
+    assert_eq!(client.stopped(&prompt), "refusal");
+    assert!(
+        client.text().contains("that word is not said here"),
+        "{}",
+        client.text()
+    );
+    assert_eq!(mock.requests(), 1);
+
+    let prompt = client.prompt("say something else");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent = mock.body(1);
+    assert!(!sent.contains("XYZZY-MARK"), "{sent}");
+    assert!(sent.contains("half an ans"), "{sent}");
+}
+
+/// One session per directory holds for a saved session as for a new one:
+/// in a directory another atelier owns, `session/load` and
+/// `session/resume` fail as `session/new` does there, naming the owner —
+/// unless the agent was started with `--take-over`.
+#[test]
+#[cfg(unix)]
+fn a_saved_session_is_not_loaded_in_a_directory_another_atelier_owns() {
+    let mock = Mock::scripted(|_, _| answer("kept"));
+    let dir = unique_dir("own");
+    let mut owner = Client::owning(&mock, &dir, &[]);
+    owner.new_session(&dir, json!([]));
+    let prompt = owner.prompt("mine");
+    assert_eq!(owner.stopped(&prompt), "end_turn");
+    let id = owner.session.clone();
+
+    let mut other = Client::owning(&mock, &dir, &[]);
+    let refusals = [
+        other.err("session/new", json!({"cwd": dir, "mcpServers": []}), -32603),
+        other.err("session/load", saved(&id, &dir), -32603),
+        other.err("session/resume", saved(&id, &dir), -32603),
+    ];
+    for refused in &refusals {
+        let why = refused["message"].as_str().unwrap();
+        assert!(why.contains("a session is already running"), "{refused}");
+        assert!(why.contains("atelier acp --take-over"), "{refused}");
+    }
+    // It can still be listed: that owns nothing.
+    assert_eq!(other.sessions(&dir)[0]["sessionId"], id);
+    other.leave();
+
+    let mut taker = Client::owning(&mock, &dir, &["--take-over"]);
+    taker.reopen("session/load", &dir, &id);
+    assert_eq!(
+        taker.update("user_message_chunk")["content"]["text"],
+        "mine"
+    );
+    // The owner it took the directory from has ended.
+    assert!(owner.exited().success());
+    taker.leave();
 }
 
 /// `--max-turns` bounds a prompt, which then ends as `max_turn_requests`.

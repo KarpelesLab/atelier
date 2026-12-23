@@ -59,7 +59,8 @@ const MIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_LIST_MODELS_TIMEOUT_MS: u64 = 15_000;
 /// Appended to `Completion::content` when the response was cut off by the
 /// model's output token limit (`finish_reason == "length"`).
-const TRUNCATION_NOTE: &str = "\n\n[response truncated: reached the model's output token limit]";
+pub(crate) const TRUNCATION_NOTE: &str =
+    "\n\n[response truncated: reached the model's output token limit]";
 
 /// Resolve the connect-timeout duration to use, honoring
 /// `ATELIER_HTTP_TIMEOUT_MS` (milliseconds) when set to a valid, positive

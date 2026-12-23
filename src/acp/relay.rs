@@ -6,11 +6,12 @@
 //! same project or another. One in a directory this connection already has
 //! a session in is refused: a directory has one session. One in another
 //! directory is opened by a **child**: the same program with the same
-//! arguments, given the client's `initialize` and then its `session/new`,
-//! which it carries out as any `atelier acp` does — claiming the directory
-//! with the coordinator, or being refused it, or taking it over with
-//! `--take-over`. The child's session is its directory's for as long as
-//! the child lives, which is until the connection ends.
+//! arguments, given the client's `initialize` and then its request —
+//! `session/new`, `session/load` or `session/resume` — which it carries out
+//! as any `atelier acp` does: claiming the directory with the coordinator,
+//! or being refused it, or taking it over with `--take-over`. The child's
+//! session is its directory's for as long as the child lives: until the
+//! client closes the session (`session/close`), or the connection ends.
 //!
 //! Between the client and a child this process is a pipe that knows where
 //! each message goes:
@@ -31,6 +32,14 @@
 //! its session with it: what was asked of it and not answered fails, and
 //! the session id is unknown from then on. When the client goes, each
 //! child's input is closed, and each ends as `atelier acp` does.
+//!
+//! # Closing
+//!
+//! `session/close` for a child's session is passed to it like any request,
+//! and it answers once it has stopped what the session was doing. Then the
+//! child is ended, and the client gets the answer when it has: from then on
+//! the directory is nobody's, and the next session there — this
+//! connection's or another atelier's — finds it free.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -66,13 +75,19 @@ struct Child {
     dir: PathBuf,
     /// Its input; `None` once closed.
     stdin: Mutex<Option<ChildStdin>>,
-    /// The session id, once the child has answered `session/new` with one.
+    /// The session id, once the child has answered the request it was
+    /// started for.
     session: Mutex<Option<String>>,
     /// The client's requests passed to it and not answered yet (their ids,
     /// as JSON).
     pending: Mutex<HashSet<String>>,
-    /// The `session/new` it was started for.
+    /// The request it was started for (its id).
     opening: Value,
+    /// The session that request names, where it names one: a saved one
+    /// (`session/load`, `session/resume`), which keeps the id it has.
+    named: Option<String>,
+    /// The `session/close` passed to it (its id), until it is answered.
+    closing: Mutex<Option<Value>>,
     process: Mutex<Option<std::process::Child>>,
 }
 
@@ -130,7 +145,8 @@ impl Relay {
         Some(lock(&child.session).clone())
     }
 
-    /// Start a child for `session/new` (request `id`, `params` as the client
+    /// Start a child for the request `method` — `session/new`, or
+    /// `session/load` or `session/resume` — (`id`, `params` as the client
     /// sent them) in `dir`, and hand it `initialize` (the client's, as it
     /// was sent) and the request. Its answer reaches the client from the
     /// child's own thread.
@@ -139,6 +155,7 @@ impl Relay {
         wire: &Arc<Wire>,
         initialize: &Value,
         id: &Id,
+        method: &str,
         params: &Value,
         dir: PathBuf,
     ) {
@@ -168,16 +185,22 @@ impl Relay {
             session: Mutex::new(None),
             pending: Mutex::new(HashSet::from([opening.to_string()])),
             opening: opening.clone(),
+            // `session/new` names none: the child makes the id up.
+            named: match method {
+                "session/new" => None,
+                _ => params["sessionId"].as_str().map(str::to_string),
+            },
+            closing: Mutex::new(None),
             process: Mutex::new(Some(process)),
         });
         lock(&self.children).push(Arc::clone(&child));
         let hello = json!({
             "jsonrpc": "2.0", "id": INITIALIZE, "method": "initialize", "params": initialize,
         });
-        let new =
-            json!({ "jsonrpc": "2.0", "id": opening, "method": "session/new", "params": params });
+        let request =
+            json!({ "jsonrpc": "2.0", "id": opening, "method": method, "params": params });
         child.send(&hello);
-        child.send(&new);
+        child.send(&request);
         let (relay, wire) = (Arc::clone(self), Arc::clone(wire));
         std::thread::spawn(move || relay.read_child(&wire, &child, stdout));
     }
@@ -206,6 +229,13 @@ impl Relay {
         let Some(child) = child else {
             return false;
         };
+        // Its answer to this one is the last thing it is needed for (see
+        // `read_child`).
+        if method == "session/close"
+            && let Some(id) = id
+        {
+            *lock(&child.closing) = Some(id.clone());
+        }
         // The reader may not have removed an exited child yet. Let the
         // usual session lookup return NOT_FOUND for a closed pipe.
         child.forward(&message, id)
@@ -239,6 +269,9 @@ impl Relay {
 
     /// Everything a child writes, until it ends.
     fn read_child(&self, wire: &Wire, child: &Child, stdout: std::process::ChildStdout) {
+        // The answer to the `session/close` that ended it, kept back until
+        // the child is gone (see the module docs).
+        let mut closed: Option<Value> = None;
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(&line) else {
@@ -257,8 +290,14 @@ impl Relay {
                 (false, Some(id)) => {
                     lock(&child.pending).remove(&id.to_string());
                     if id == child.opening {
-                        match message.get("result").and_then(|r| r["sessionId"].as_str()) {
-                            Some(session) => *lock(&child.session) = Some(session.to_string()),
+                        // The id it gave the session, or the one the
+                        // client asked for by.
+                        let made = message.get("result").map(|result| {
+                            let given = result["sessionId"].as_str().map(str::to_string);
+                            given.or_else(|| child.named.clone())
+                        });
+                        match made.flatten() {
+                            Some(session) => *lock(&child.session) = Some(session),
                             // Refused: the child has nothing more to do,
                             // and the directory is not this connection's
                             // when the client hears so (it may try again).
@@ -267,6 +306,14 @@ impl Relay {
                                 lock(&self.children).retain(|c| c.no != child.no);
                             }
                         }
+                    }
+                    let closing = lock(&child.closing).take_if(|closing| *closing == id);
+                    if closing.is_some() && message.contains_key("result") {
+                        // The session is closed: the child is told to
+                        // end, and the client hears once it has.
+                        child.close();
+                        closed = Some(Value::Object(message));
+                        continue;
                     }
                 }
                 (false, None) => {}
@@ -282,9 +329,12 @@ impl Relay {
                        or it failed: see the log)";
             wire.fail(&id, Failure::new(rpc::code::INTERNAL_ERROR, why));
         }
-        lock(&self.children).retain(|c| c.no != child.no);
         if let Some(mut process) = lock(&child.process).take() {
             let _ = process.wait();
+        }
+        lock(&self.children).retain(|c| c.no != child.no);
+        if let Some(answer) = closed {
+            wire.write(&answer);
         }
     }
 
@@ -305,8 +355,9 @@ impl Relay {
     }
 }
 
-/// The answer to a `session/new` in `dir`, where this connection has a
-/// session already (`session`: its id, `None` while it is being opened).
+/// The answer to a `session/new`, `session/load` or `session/resume` in
+/// `dir`, where this connection has a session already (`session`: its id,
+/// `None` while it is being opened).
 pub(super) fn already_open(dir: &std::path::Path, session: Option<&str>) -> Failure {
     let what = match session {
         Some(id) => format!("is already open on this connection, as {id}"),
@@ -315,7 +366,8 @@ pub(super) fn already_open(dir: &std::path::Path, session: Option<&str>) -> Fail
     let mut failure = Failure::new(
         super::code::SESSION_LIMIT,
         format!(
-            "the session of {} {what}: a directory has one session (prompt that one)",
+            "the session of {} {what}: a directory has one session (prompt that one, or \
+             close it first)",
             dir.display()
         ),
     );

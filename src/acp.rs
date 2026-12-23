@@ -16,15 +16,19 @@
 //!
 //! - The **session thread** (the caller of [`run`]) owns the [`Session`]
 //!   once there is one, and takes [`Job`]s off a channel one at a time:
-//!   open the session, run a prompt, switch the mode. What a prompt reports
-//!   goes through [`AcpUi`] as `session/update` notifications; its answer —
-//!   the stop reason — is the response to `session/prompt`, sent when the
-//!   turn is over.
+//!   open the session, run a prompt, switch the mode, close it. What a
+//!   prompt reports goes through [`AcpUi`] as `session/update`
+//!   notifications; its answer — the stop reason — is the response to
+//!   `session/prompt`, sent when the turn is over.
 //! - The **reader thread** owns stdin. It answers `initialize` itself,
 //!   checks and queues the rest, hands the client's answers to whoever
 //!   waits for them, and carries out `session/cancel` at once — which is
 //!   why the session never reads stdin: a turn blocked on a permission
 //!   request is cancelled from here.
+//!
+//! What only reads or removes saved conversations (`session/list`,
+//! `session/delete`) is neither's: each runs on a thread of its own, so
+//! that a client's list of sessions does not wait for a turn to end.
 //!
 //! # One session per process, one per directory
 //!
@@ -42,6 +46,27 @@
 //! That is also why the session is opened here rather than by `main`:
 //! which directory it belongs to is not known until the client says.
 //!
+//! # Saved conversations
+//!
+//! What the protocol calls a session that can be listed and loaded is one
+//! of the directory's saved conversations ([`saved`], `docs/sessions.md`).
+//! `session/load` and `session/resume` open the directory's session as
+//! `session/new` does — claimed or refused the same way, in this process
+//! or in one of its own — and then have it take the conversation up
+//! ([`Session::select_saved`]); `session/load` also sends the conversation
+//! so far, from what the session keeps of it ([`replay`]).
+//!
+//! # Closing
+//!
+//! `session/close` stops what the session is doing and ends it for the
+//! client: its id is unknown from then on. A session in an atelier of its
+//! own ends that atelier ([`relay`]), and its directory is free. This
+//! process's own cannot give its directory up — the claim is the process's
+//! — so its [`Session`] is kept, and the next `session/new`,
+//! `session/load` or `session/resume` in that directory is served by it:
+//! a new conversation, or a saved one, in the session the directory
+//! already has (what `/new` and `/resume` do at the terminal).
+//!
 //! # Cancelling
 //!
 //! Prompts are queued, each with a sequence number, and `session/cancel`
@@ -52,6 +77,7 @@
 
 mod present;
 mod relay;
+mod saved;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -122,6 +148,7 @@ pub fn run(
         wire: Arc::new(Wire::new("acp")),
         state: Mutex::new(State::default()),
         next_call: AtomicU64::new(1),
+        serving: Mutex::new(String::new()),
         relay: Arc::new(relay::Relay::new(program, args)),
     });
     let (jobs_tx, jobs_rx) = mpsc::channel();
@@ -132,6 +159,7 @@ pub fn run(
         open,
         max_turns: opts.max_turns,
         current: None,
+        kept: None,
     }
     .serve(&jobs_rx);
     // The other sessions' ateliers were told when stdin ended.
@@ -141,22 +169,36 @@ pub fn run(
 
 /// Work for the session thread, in the order the client asked for it.
 enum Job {
-    NewSession {
+    /// `session/new`, or — with a conversation to take up — `session/load`
+    /// or `session/resume`.
+    Open {
         id: Id,
         cwd: PathBuf,
         servers: Vec<mcp::Server>,
+        saved: Option<Saved>,
     },
     Prompt {
         id: Id,
         seq: u64,
         prompt: present::Prompt,
     },
-    SetMode {
-        id: Id,
-        mode: Mode,
-    },
+    /// `session/set_mode`, or `session/set_config_option` for the mode
+    /// (`option`): one change, answered as each of them is.
+    SetMode { id: Id, mode: Mode, option: bool },
+    /// `session/close`: what the session was doing has been stopped.
+    Close { id: Id },
     /// stdin ended: the client is gone.
     Eof,
+}
+
+/// The saved conversation a `session/load` or `session/resume` asks for.
+struct Saved {
+    /// The id the client named it by: the session's, from then on.
+    session: String,
+    /// atelier's id for the conversation (see [`saved`]).
+    conversation: String,
+    /// `session/load`: the conversation so far is sent before the answer.
+    replay: bool,
 }
 
 /// What the client said it can do, in `initialize`. Everything it did not
@@ -201,8 +243,17 @@ struct State {
     initialize: Value,
     session: Opened,
     /// The directory of the process's session (its real path), from when
-    /// `session/new` is accepted for it.
+    /// a request to open it is accepted until it is closed.
     root: Option<PathBuf>,
+    /// The directory the process's session was set up in, once it was: the
+    /// process's from then on, whatever is closed (see the module docs).
+    home: Option<PathBuf>,
+    /// The saved conversation the open session holds, as of its last
+    /// prompt: not one to delete.
+    conversation: Option<String>,
+    /// The directories this connection has named, in the order it did:
+    /// where its sessions are looked for when it names none.
+    dirs: Vec<PathBuf>,
     /// The prompts accepted and not yet answered, oldest first: the first
     /// is the one running, if any is.
     turns: Vec<Turn>,
@@ -210,14 +261,23 @@ struct State {
     accepted: u64,
 }
 
+impl State {
+    /// The client named `dir`.
+    fn name_dir(&mut self, dir: &Path) {
+        if !self.dirs.iter().any(|known| known == dir) {
+            self.dirs.push(dir.to_path_buf());
+        }
+    }
+}
+
 /// What the reader thread does about a request it accepted: answer now, or
-/// queue a job that answers later.
+/// queue a job that answers later (or neither: the answer is on its way).
 #[derive(Default)]
 struct Accepted {
     reply: Option<Value>,
     job: Option<Job>,
-    /// A `session/new` for an atelier of its own, in this directory (see
-    /// [`relay`]).
+    /// A `session/new`, `session/load` or `session/resume` for an atelier
+    /// of its own, in this directory (see [`relay`]).
     relay: Option<PathBuf>,
 }
 
@@ -229,6 +289,9 @@ struct Shared {
     state: Mutex<State>,
     /// Numbers the tool calls of the session, for their ids.
     next_call: AtomicU64,
+    /// The id of the session the session thread holds, for what its tools
+    /// ask of the client (see [`ClientFiles`]).
+    serving: Mutex<String>,
     /// The sessions in other directories, each an atelier of its own.
     relay: Arc<relay::Relay>,
 }
@@ -270,8 +333,10 @@ impl Shared {
     /// The reader thread: every line of stdin, until it ends.
     fn read_requests(&self, jobs: &Sender<Job>) {
         let on_request = |method: &str, id: &Id, params: &Value| {
-            // Another session's, in an atelier of its own: passed on.
-            if self.relay.route(method, id, params) {
+            // Another session's, in an atelier of its own: passed on. Not a
+            // request to open one: whose that is, is decided here.
+            let opens = matches!(method, "session/load" | "session/resume");
+            if !opens && self.relay.route(method, id, params) {
                 return;
             }
             match self.accept(method, id, params) {
@@ -284,7 +349,8 @@ impl Shared {
                     }
                     if let Some(dir) = accepted.relay {
                         let initialize = lock(&self.state).initialize.clone();
-                        self.relay.open(&self.wire, &initialize, id, params, dir);
+                        self.relay
+                            .open(&self.wire, &initialize, id, method, params, dir);
                     }
                 }
                 Err(failure) => self.wire.fail(id, failure),
@@ -310,80 +376,226 @@ impl Shared {
         if !(params.is_null() || params.is_object()) {
             return Err(Failure::params("\"params\" must be an object"));
         }
-        let mut state = lock(&self.state);
         if method == "initialize" {
-            if state.client.is_some() {
-                let why = "initialize was already called";
-                return Err(Failure::new(rpc::code::INVALID_REQUEST, why));
-            }
-            if params["protocolVersion"].as_u64().is_none() {
-                return Err(Failure::params("\"protocolVersion\" must be a number"));
-            }
-            let caps = &params["clientCapabilities"];
-            state.initialize = params.clone();
-            state.client = Some(Client {
-                read_file: caps["fs"]["readTextFile"] == true,
-                write_file: caps["fs"]["writeTextFile"] == true,
-                // Each mode is advertised by an object of its own; an empty
-                // `elicitation` advertises none.
-                form: caps["elicitation"]["form"].is_object(),
-                notices: caps["session"]["notices"].is_object(),
-            });
-            if let Some(name) = params["clientInfo"]["name"].as_str() {
-                let version = params["clientInfo"]["version"].as_str().unwrap_or("?");
-                self.wire.log(&format!("client {name} {version}"));
-            }
-            return Ok(Accepted {
-                reply: Some(hello()),
-                ..Accepted::default()
-            });
+            return self.initialize(params);
         }
-        if state.client.is_none() {
+        if lock(&self.state).client.is_none() {
             let why = "initialize first";
             return Err(Failure::new(rpc::code::INVALID_REQUEST, why));
         }
         match method {
-            "session/new" => {
-                let cwd = params["cwd"].as_str().map(PathBuf::from);
-                let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) else {
-                    return Err(Failure::params("\"cwd\" must be an absolute path"));
+            "session/new" | "session/load" | "session/resume" => self.opening(method, id, params),
+            "session/list" => self.list(id, params),
+            "session/delete" => self.delete(id, params),
+            _ => self.of_session(method, id, params),
+        }
+    }
+
+    fn initialize(&self, params: &Value) -> Result<Accepted, Failure> {
+        let mut state = lock(&self.state);
+        if state.client.is_some() {
+            let why = "initialize was already called";
+            return Err(Failure::new(rpc::code::INVALID_REQUEST, why));
+        }
+        if params["protocolVersion"].as_u64().is_none() {
+            return Err(Failure::params("\"protocolVersion\" must be a number"));
+        }
+        let caps = &params["clientCapabilities"];
+        state.initialize = params.clone();
+        state.client = Some(Client {
+            read_file: caps["fs"]["readTextFile"] == true,
+            write_file: caps["fs"]["writeTextFile"] == true,
+            // Each mode is advertised by an object of its own; an empty
+            // `elicitation` advertises none.
+            form: caps["elicitation"]["form"].is_object(),
+            notices: caps["session"]["notices"].is_object(),
+        });
+        if let Some(name) = params["clientInfo"]["name"].as_str() {
+            let version = params["clientInfo"]["version"].as_str().unwrap_or("?");
+            self.wire.log(&format!("client {name} {version}"));
+        }
+        Ok(Accepted {
+            reply: Some(hello()),
+            ..Accepted::default()
+        })
+    }
+
+    /// `session/new`, `session/load`, `session/resume`: a session in the
+    /// directory the client names — a new conversation, or a saved one.
+    /// Whose it is, is the same question for the three: this process's
+    /// while it has none, an atelier's of its own otherwise, and nobody's
+    /// where this connection has one in that directory already.
+    fn opening(&self, method: &str, id: &Id, params: &Value) -> Result<Accepted, Failure> {
+        let cwd = params["cwd"].as_str().map(PathBuf::from);
+        let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) else {
+            return Err(Failure::params("\"cwd\" must be an absolute path"));
+        };
+        let servers = mcp_servers(&params["mcpServers"])?;
+        // The directory by its real path, as the session and its claim
+        // know it.
+        let dir = std::fs::canonicalize(&cwd)
+            .map_err(|e| Failure::params(format!("\"cwd\": {}: {e}", cwd.display())))?;
+        // A conversation that is not there is not worth a session (nor,
+        // for this process, the directory it would own from then on).
+        let saved = match method {
+            "session/new" => None,
+            _ => {
+                let Some(named) = params["sessionId"].as_str() else {
+                    return Err(Failure::params("\"sessionId\" must be a string"));
                 };
-                let servers = mcp_servers(&params["mcpServers"])?;
-                // The directory by its real path, as the session and its
-                // claim know it.
-                let dir = std::fs::canonicalize(&cwd)
-                    .map_err(|e| Failure::params(format!("\"cwd\": {}: {e}", cwd.display())))?;
-                // A directory has one session: one that this connection
-                // has is not opened again.
-                if state.root.as_ref() == Some(&dir) {
-                    let open = match &state.session {
-                        Opened::Yes(id) => Some(id.as_str()),
-                        _ => None,
-                    };
-                    return Err(relay::already_open(&dir, open));
-                }
-                if let Some(open) = self.relay.session_in(&dir) {
-                    return Err(relay::already_open(&dir, open.as_deref()));
-                }
-                // The process's own session, while it has none — and in
-                // the directory it owns, if it already claimed one (a
-                // `session/new` that failed after the claim).
-                let owned = crate::own::claimed_dir();
-                let ours = owned.is_none_or(|owned| Path::new(&owned) == dir);
-                if state.session != Opened::No || !ours {
-                    return Ok(Accepted {
-                        relay: Some(dir),
-                        ..Accepted::default()
-                    });
-                }
-                state.session = Opened::Opening;
-                state.root = Some(dir);
-                let id = id.clone();
-                Ok(Accepted {
-                    job: Some(Job::NewSession { id, cwd, servers }),
-                    ..Accepted::default()
+                let Some(conversation) = saved::find(&dir, named) else {
+                    let why = format!("no saved session '{named}' in {}", dir.display());
+                    return Err(not_found(named, why));
+                };
+                Some(Saved {
+                    session: named.to_string(),
+                    conversation,
+                    replay: method == "session/load",
                 })
             }
+        };
+        let mut state = lock(&self.state);
+        state.name_dir(&dir);
+        // A directory has one session: one that this connection has is not
+        // opened again.
+        if state.root.as_ref() == Some(&dir) {
+            let open = match &state.session {
+                Opened::Yes(id) => Some(id.as_str()),
+                _ => None,
+            };
+            return Err(relay::already_open(&dir, open));
+        }
+        if let Some(open) = self.relay.session_in(&dir) {
+            return Err(relay::already_open(&dir, open.as_deref()));
+        }
+        // The process's own session, while it has none — in the directory
+        // it has had one in, if it has; else in the one it owns, if it
+        // already claimed one (a request that failed after the claim).
+        let ours = match &state.home {
+            Some(home) => *home == dir,
+            None => crate::own::claimed_dir().is_none_or(|owned| Path::new(&owned) == dir),
+        };
+        if state.session != Opened::No || !ours {
+            return Ok(Accepted {
+                relay: Some(dir),
+                ..Accepted::default()
+            });
+        }
+        state.session = Opened::Opening;
+        state.root = Some(dir);
+        let id = id.clone();
+        let job = Job::Open {
+            id,
+            cwd,
+            servers,
+            saved,
+        };
+        Ok(Accepted {
+            job: Some(job),
+            ..Accepted::default()
+        })
+    }
+
+    /// The directories to look for a session in when the client names
+    /// none: those it has named so far, and before it named any, the one
+    /// the agent was started in.
+    fn known_dirs(&self) -> Vec<PathBuf> {
+        let dirs = lock(&self.state).dirs.clone();
+        match dirs.is_empty() {
+            true => std::env::current_dir().into_iter().collect(),
+            false => dirs,
+        }
+    }
+
+    /// `session/list`: the saved conversations of the directory asked
+    /// about — of [`known_dirs`](Self::known_dirs) when none is — a page at
+    /// a time, the one changed last first. Answered from a thread of its
+    /// own (see the module docs).
+    fn list(&self, id: &Id, params: &Value) -> Result<Accepted, Failure> {
+        let cwd = match &params["cwd"] {
+            Value::Null => None,
+            Value::String(cwd) if Path::new(cwd).is_absolute() => Some(PathBuf::from(cwd)),
+            _ => return Err(Failure::params("\"cwd\" must be an absolute path")),
+        };
+        // A cursor says where its page starts.
+        let unknown = || Failure::params("\"cursor\" is not one this agent gave");
+        let from: usize = match &params["cursor"] {
+            Value::Null => 0,
+            Value::String(cursor) => cursor.parse().map_err(|_| unknown())?,
+            _ => return Err(Failure::params("\"cursor\" must be a string")),
+        };
+        let dirs = match cwd {
+            Some(cwd) => {
+                let dir = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                lock(&self.state).name_dir(&dir);
+                vec![dir]
+            }
+            None => self.known_dirs(),
+        };
+        let (wire, id) = (Arc::clone(&self.wire), id.clone());
+        std::thread::spawn(move || {
+            let sessions = saved::list(&dirs);
+            if from > sessions.len() {
+                return wire.fail(&id, unknown());
+            }
+            let mut result = json!({});
+            let next = from + saved::PAGE;
+            if next < sessions.len() {
+                result["nextCursor"] = Value::from(next.to_string());
+            }
+            let page: Vec<Value> = sessions.into_iter().skip(from).take(saved::PAGE).collect();
+            result["sessions"] = Value::from(page);
+            wire.respond(&id, result);
+        });
+        Ok(Accepted::default())
+    }
+
+    /// `session/delete`: forget a saved conversation, looked for in
+    /// [`known_dirs`](Self::known_dirs) — the request names no directory.
+    /// One that is not there is as gone as the client wants it; one that a
+    /// session of this connection holds is not deleted (it would be saved
+    /// again at its next prompt): it is closed first.
+    fn delete(&self, id: &Id, params: &Value) -> Result<Accepted, Failure> {
+        let Some(asked) = params["sessionId"].as_str() else {
+            return Err(Failure::params("\"sessionId\" must be a string"));
+        };
+        let in_use = |asked: &str| {
+            let why = format!(
+                "session '{asked}' is open on this connection: close it before deleting it"
+            );
+            Failure::new(rpc::code::INVALID_REQUEST, why)
+        };
+        let (open, conversation) = {
+            let state = lock(&self.state);
+            let open = matches!(&state.session, Opened::Yes(open) if open == asked);
+            (open, state.conversation.clone())
+        };
+        if open {
+            return Err(in_use(asked));
+        }
+        let dirs = self.known_dirs();
+        let (wire, id, asked) = (Arc::clone(&self.wire), id.clone(), asked.to_string());
+        std::thread::spawn(move || {
+            for dir in &dirs {
+                match saved::delete(dir, &asked, conversation.as_deref()) {
+                    Ok(saved::Deleted::Unknown) => {}
+                    Ok(saved::Deleted::Gone) => break,
+                    Ok(saved::Deleted::Open) => return wire.fail(&id, in_use(&asked)),
+                    Err(e) => {
+                        let why = format!("could not delete session '{asked}': {e:#}");
+                        return wire.fail(&id, Failure::new(rpc::code::INTERNAL_ERROR, why));
+                    }
+                }
+            }
+            wire.respond(&id, json!({}));
+        });
+        Ok(Accepted::default())
+    }
+
+    /// The requests about the process's open session.
+    fn of_session(&self, method: &str, id: &Id, params: &Value) -> Result<Accepted, Failure> {
+        let mut state = lock(&self.state);
+        match method {
             "session/prompt" => {
                 session_named(&state, params)?;
                 let Some(blocks) = params["prompt"].as_array() else {
@@ -430,15 +642,58 @@ impl Shared {
             }
             "session/set_mode" => {
                 session_named(&state, params)?;
-                let mode = params["modeId"].as_str().map(Mode::parse);
-                let Some(Ok(mode)) = mode else {
-                    let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
-                    let why = format!("\"modeId\" must be one of {}", modes.join(", "));
-                    return Err(Failure::params(why));
-                };
-                let id = id.clone();
+                let mode = mode_named(&params["modeId"], "modeId")?;
+                let (id, option) = (id.clone(), false);
                 Ok(Accepted {
-                    job: Some(Job::SetMode { id, mode }),
+                    job: Some(Job::SetMode { id, mode, option }),
+                    ..Accepted::default()
+                })
+            }
+            // The mode is the one option there is (see `config_options`).
+            "session/set_config_option" => {
+                session_named(&state, params)?;
+                match params["configId"].as_str() {
+                    Some("mode") => {}
+                    Some(other) => {
+                        let why = format!("no config option '{other}' (there is: mode)");
+                        return Err(Failure::params(why));
+                    }
+                    None => return Err(Failure::params("\"configId\" must be a string")),
+                }
+                let mode = mode_named(&params["value"], "value")?;
+                let (id, option) = (id.clone(), true);
+                Ok(Accepted {
+                    job: Some(Job::SetMode { id, mode, option }),
+                    ..Accepted::default()
+                })
+            }
+            "session/close" => {
+                let Some(asked) = params["sessionId"].as_str() else {
+                    return Err(Failure::params("\"sessionId\" must be a string"));
+                };
+                // One that is not open — closed already, never there — is
+                // as closed as the client wants it.
+                if !matches!(&state.session, Opened::Yes(open) if open == asked) {
+                    return Ok(Accepted {
+                        reply: Some(json!({})),
+                        ..Accepted::default()
+                    });
+                }
+                // As `session/cancel`, for the prompt that runs and those
+                // that wait: each ends as cancelled before the session
+                // thread gets to the closing.
+                for turn in &mut state.turns {
+                    turn.cancelled = true;
+                }
+                self.wire.cancel_turn();
+                // Closed as far as the client can tell, from here on: its
+                // id is unknown, and its directory free for the next one
+                // (which the session thread opens after closing this).
+                state.session = Opened::No;
+                state.root = None;
+                state.conversation = None;
+                Ok(Accepted {
+                    job: Some(Job::Close { id: id.clone() }),
                     ..Accepted::default()
                 })
             }
@@ -459,9 +714,9 @@ fn hello() -> Value {
     json!({
         "protocolVersion": PROTOCOL,
         "agentCapabilities": {
-            // The saved session (`--continue`) has no id a client could
-            // name, and replaying it is not implemented.
-            "loadSession": false,
+            // The directory's saved conversations (see `saved`).
+            "loadSession": true,
+            "sessionCapabilities": { "list": {}, "resume": {}, "close": {}, "delete": {} },
             "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
             "mcpCapabilities": { "http": true, "sse": false },
         },
@@ -484,17 +739,37 @@ fn session_named(state: &State, params: &Value) -> Result<(), Failure> {
     };
     match &state.session {
         Opened::Yes(id) if id == asked => Ok(()),
-        _ => Err(Failure {
-            code: code::NOT_FOUND,
-            message: format!("no session '{asked}' on this connection"),
-            data: Some(json!({ "sessionId": asked })),
-        }),
+        _ => Err(not_found(
+            asked,
+            format!("no session '{asked}' on this connection"),
+        )),
     }
 }
 
-/// The `mcpServers` of `session/new` as servers atelier's MCP layer
-/// connects: stdio ones (no `type`) and `http` ones. `sse` was not
-/// advertised and is refused.
+/// The protocol's "resource not found" for the session id `asked`.
+fn not_found(asked: &str, message: String) -> Failure {
+    Failure {
+        code: code::NOT_FOUND,
+        message,
+        data: Some(json!({ "sessionId": asked })),
+    }
+}
+
+/// The mode a client names in the parameter `name`.
+fn mode_named(value: &Value, name: &str) -> Result<Mode, Failure> {
+    match value.as_str().map(Mode::parse) {
+        Some(Ok(mode)) => Ok(mode),
+        _ => {
+            let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
+            let why = format!("\"{name}\" must be one of {}", modes.join(", "));
+            Err(Failure::params(why))
+        }
+    }
+}
+
+/// The `mcpServers` of a request that opens a session, as servers
+/// atelier's MCP layer connects: stdio ones (no `type`) and `http` ones.
+/// `sse` was not advertised and is refused.
 fn mcp_servers(list: &Value) -> Result<Vec<mcp::Server>, Failure> {
     let entries = match list {
         Value::Null => return Ok(Vec::new()),
@@ -626,23 +901,50 @@ const COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("help", "List every command", None),
 ];
 
-/// The modes of [`Mode`] as ACP session modes, with the current one.
-fn modes(current: Mode) -> Value {
-    let title = |mode: Mode| match mode {
+/// What a client calls a mode.
+fn mode_title(mode: Mode) -> &'static str {
+    match mode {
         Mode::Plan => "Plan",
         Mode::Delegate => "Delegate edits to nixvm",
         Mode::AskEdits => "Ask before edits",
         Mode::AutoEdit => "Auto-edit",
         Mode::Yolo => "Yolo",
-    };
+    }
+}
+
+/// The modes of [`Mode`] as ACP session modes, with the current one.
+fn modes(current: Mode) -> Value {
     let available: Vec<Value> = Mode::ALL
         .iter()
-        .map(|&m| json!({ "id": m.name(), "name": title(m), "description": m.summary() }))
+        .map(|&m| json!({ "id": m.name(), "name": mode_title(m), "description": m.summary() }))
         .collect();
     json!({ "currentModeId": current.name(), "availableModes": available })
 }
 
-/// The process's session, once `session/new` opened it.
+/// The session's configuration options, which is the protocol's newer way
+/// to offer the same modes: one option, a choice among them. Both are
+/// given, and each is told when the other changes the mode.
+///
+/// The model is not one of them: `/model` takes any `provider/model#variant`
+/// the providers serve, and which those are is only known by asking each
+/// over the network, which opening a session does not wait for.
+fn config_options(current: Mode) -> Value {
+    let options: Vec<Value> = Mode::ALL
+        .iter()
+        .map(|&m| json!({ "value": m.name(), "name": mode_title(m), "description": m.summary() }))
+        .collect();
+    json!([{
+        "id": "mode",
+        "name": "Mode",
+        "description": "How much runs without asking",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current.name(),
+        "options": options,
+    }])
+}
+
+/// The process's session, once a request opened it.
 struct Current {
     session: Session,
     /// The id the client knows it by.
@@ -651,6 +953,16 @@ struct Current {
     root: PathBuf,
     /// The command list as last advertised, to say so when it changes.
     commands: Value,
+    /// The mode the directory's session started in: the one a later
+    /// session in it starts in too (see [`Agent::seat`]).
+    started_in: Mode,
+    /// The MCP servers clients have named for the sessions here, by name:
+    /// connected once.
+    servers: Vec<String>,
+    /// The saved conversation it holds and that one's title, as last told
+    /// (see [`record`]).
+    conversation: Option<String>,
+    title: Option<String>,
 }
 
 /// The session thread's side.
@@ -660,6 +972,9 @@ struct Agent<F> {
     open: F,
     max_turns: Option<u32>,
     current: Option<Current>,
+    /// The session of the process's directory after its `session/close`:
+    /// kept for the next one there (see the module docs).
+    kept: Option<Current>,
 }
 
 impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
@@ -667,12 +982,20 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
     fn serve(mut self, jobs: &Receiver<Job>) {
         loop {
             match jobs.recv_timeout(IDLE_POLL) {
-                Ok(Job::NewSession { id, cwd, servers }) => self.new_session(&id, &cwd, servers),
+                Ok(Job::Open {
+                    id,
+                    cwd,
+                    servers,
+                    saved,
+                }) => self.open_session(&id, &cwd, servers, saved),
                 Ok(Job::Prompt { id, seq, prompt }) => self.prompt(&id, seq, &prompt),
-                Ok(Job::SetMode { id, mode }) => {
-                    // Accepted only with a session open (`session_named`).
-                    if let Some(current) = &mut self.current {
-                        current.session.set_mode(mode);
+                Ok(Job::SetMode { id, mode, option }) => self.set_mode(&id, mode, option),
+                Ok(Job::Close { id }) => {
+                    // What it was doing was stopped when the request was
+                    // accepted; the prompts it had were answered before
+                    // this job was reached.
+                    if let Some(closed) = self.current.take() {
+                        self.kept = Some(closed);
                     }
                     self.shared.wire.respond(&id, json!({}));
                 }
@@ -686,54 +1009,157 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
         lock(&self.shared.state).client.unwrap_or_default()
     }
 
-    /// `session/new`: open the session in `cwd`, connect the MCP servers —
-    /// the configured ones (if the project is trusted) and the client's —
-    /// and answer with its id and modes. The commands follow.
-    fn new_session(&mut self, id: &Id, cwd: &Path, servers: Vec<mcp::Server>) {
-        let (mut session, root) = match self.open_in(cwd) {
-            Ok(opened) => opened,
-            Err(failure) => {
-                // Nothing was opened: the client may try again.
-                let mut state = lock(&self.shared.state);
-                state.session = Opened::No;
-                state.root = None;
-                drop(state);
-                return self.shared.wire.fail(id, failure);
+    /// `session/set_mode` and `session/set_config_option`: switch the mode
+    /// and answer as the request has it — nothing, or every option. A
+    /// client may show the mode either way, so the one that was not used is
+    /// told.
+    fn set_mode(&mut self, id: &Id, mode: Mode, option: bool) {
+        // Accepted only with a session open (`session_named`).
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        current.session.set_mode(mode);
+        let update = match option {
+            true => {
+                let result = json!({ "configOptions": config_options(mode) });
+                self.shared.wire.respond(id, result);
+                json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode.name() })
+            }
+            false => {
+                self.shared.wire.respond(id, json!({}));
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": config_options(mode),
+                })
             }
         };
-        session.set_max_steps(self.max_turns);
-        // What a terminal session prints as it starts: the project settings
-        // waiting to be trusted, hooks that have a problem, each server.
-        let mut notes = session.start_hooks(false);
-        notes.extend(session.connect_configured_mcp());
-        notes.extend(session.attach_mcp(servers));
+        self.shared.update(&current.id, update);
+    }
+
+    /// `session/new`, `session/load`, `session/resume`: open the session in
+    /// `cwd`, have it take up the saved conversation if one was asked for,
+    /// connect the client's MCP servers, and answer — a new session with
+    /// its id, a loaded one after the conversation so far. The commands
+    /// follow.
+    fn open_session(
+        &mut self,
+        id: &Id,
+        cwd: &Path,
+        servers: Vec<mcp::Server>,
+        saved: Option<Saved>,
+    ) {
+        let (mut current, mut notes) = match self.seat(cwd, saved.is_none()) {
+            Ok(seat) => seat,
+            Err(failure) => return self.not_opened(id, failure),
+        };
+        match &saved {
+            Some(saved) => {
+                if let Err(e) = current.session.select_saved(&saved.conversation, false) {
+                    // The directory's session is there for the next try.
+                    self.kept = Some(current);
+                    let why = format!("cannot open session '{}': {e:#}", saved.session);
+                    return self.not_opened(id, Failure::new(rpc::code::INTERNAL_ERROR, why));
+                }
+                current.id = saved.session.clone();
+            }
+            None => {
+                let nanos = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                current.id = format!("sess_{nanos:x}{:x}", std::process::id());
+            }
+        }
+        // The client's servers, next to the configured ones. One it named
+        // for an earlier session here is still connected.
+        let known = |server: &mcp::Server| current.servers.iter().any(|n| n == server.name());
+        let servers: Vec<mcp::Server> = servers.into_iter().filter(|s| !known(s)).collect();
+        let names: Vec<String> = servers.iter().map(|s| s.name().to_string()).collect();
+        current.servers.extend(names);
+        notes.extend(current.session.attach_mcp(servers));
+
         let client = self.client();
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let session_id = format!("sess_{nanos:x}{:x}", std::process::id());
+        *lock(&self.shared.serving) = current.id.clone();
         if client.read_file || client.write_file {
+            // Once for the process: a later session's is the same.
             files::install(Box::new(ClientFiles {
                 shared: Arc::clone(&self.shared),
-                session: session_id.clone(),
                 client,
             }));
         }
-        let result = json!({ "sessionId": session_id, "modes": modes(session.mode()) });
+        let replayed = saved.as_ref().is_some_and(|saved| saved.replay);
+        if replayed {
+            replay(&self.shared, &current, client);
+        }
+        // What it holds, and by which id the client knows that.
+        current.conversation = current.session.conversation_id().map(str::to_string);
+        if let Some(conversation) = &current.conversation {
+            saved::remember(&current.root, &current.id, conversation);
+            let info = saved::info(&current.root, conversation);
+            current.title = info.map(|(title, _)| title);
+        }
+        let mode = current.session.mode();
+        let mut result = json!({ "modes": modes(mode), "configOptions": config_options(mode) });
+        if saved.is_none() {
+            result["sessionId"] = Value::from(current.id.clone());
+        }
         // Open before it is answered, so the client can use the id at once.
-        lock(&self.shared.state).session = Opened::Yes(session_id.clone());
+        {
+            let mut state = lock(&self.shared.state);
+            state.session = Opened::Yes(current.id.clone());
+            state.conversation.clone_from(&current.conversation);
+        }
         self.shared.wire.respond(id, result);
-        let mut current = Current {
-            session,
-            id: session_id,
-            root,
-            commands: Value::Null,
-        };
         advertise(&self.shared, &mut current);
         for note in notes {
             self.shared.note(&current.id, client, "info", &note);
         }
         self.current = Some(current);
+    }
+
+    /// Nothing was opened: the client may try again.
+    fn not_opened(&mut self, id: &Id, failure: Failure) {
+        let mut state = lock(&self.shared.state);
+        state.session = Opened::No;
+        state.root = None;
+        drop(state);
+        self.shared.wire.fail(id, failure);
+    }
+
+    /// The session of the directory `cwd`, and what it has to say as it
+    /// starts: the one kept from a session closed here — as one that has
+    /// just started, for a `fresh` conversation — or one set up now.
+    fn seat(&mut self, cwd: &Path, fresh: bool) -> Result<(Current, Vec<String>), Failure> {
+        if let Some(mut kept) = self.kept.take() {
+            if fresh {
+                kept.session.new_conversation();
+            }
+            kept.session.set_mode(kept.started_in);
+            kept.commands = Value::Null;
+            kept.conversation = None;
+            kept.title = None;
+            return Ok((kept, Vec::new()));
+        }
+        let (mut session, root) = self.open_in(cwd)?;
+        session.set_max_steps(self.max_turns);
+        // What a terminal session prints as it starts: the project settings
+        // waiting to be trusted, hooks that have a problem, each server.
+        let mut notes = session.start_hooks(false);
+        notes.extend(session.connect_configured_mcp());
+        // The process's directory from here on, as the reader knows it.
+        let mut state = lock(&self.shared.state);
+        state.home = state.root.clone();
+        drop(state);
+        let current = Current {
+            started_in: session.mode(),
+            session,
+            id: String::new(),
+            root,
+            commands: Value::Null,
+            servers: Vec::new(),
+            conversation: None,
+            title: None,
+        };
+        Ok((current, notes))
     }
 
     /// Change to `cwd` and set a session up there.
@@ -778,14 +1204,19 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
             false => run_prompt(&shared, current, client, seq, prompt),
         };
         // What a command may have changed, that the client shows.
-        if current.session.mode() != mode {
+        let now = current.session.mode();
+        if now != mode {
+            let update =
+                json!({ "sessionUpdate": "current_mode_update", "currentModeId": now.name() });
+            shared.update(&current.id, update);
             let update = json!({
-                "sessionUpdate": "current_mode_update",
-                "currentModeId": current.session.mode().name(),
+                "sessionUpdate": "config_option_update",
+                "configOptions": config_options(now),
             });
             shared.update(&current.id, update);
         }
         advertise(&shared, current);
+        record(&shared, current);
         let (used, _) = current.session.usage();
         if used > 0 {
             let update = json!({
@@ -806,6 +1237,130 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
             }
         }
     }
+}
+
+/// After a prompt: which saved conversation the session holds now — its
+/// first prompt made one, a `/new` or a `/resume` changed it — written
+/// down under the id the client has for the session (see [`saved`]), and
+/// the client told the conversation's title when that is news.
+fn record(shared: &Shared, current: &mut Current) {
+    let conversation = current.session.conversation_id().map(str::to_string);
+    if conversation != current.conversation {
+        if let Some(conversation) = &conversation {
+            saved::remember(&current.root, &current.id, conversation);
+        }
+        current.conversation.clone_from(&conversation);
+        // Unless it was closed meanwhile: then it holds nothing here.
+        let mut state = lock(&shared.state);
+        if matches!(&state.session, Opened::Yes(open) if *open == current.id) {
+            state.conversation.clone_from(&conversation);
+        }
+    }
+    let info = conversation.and_then(|conversation| saved::info(&current.root, &conversation));
+    if let Some((title, updated)) = info
+        && current.title.as_deref() != Some(title.as_str())
+    {
+        let update = json!({
+            "sessionUpdate": "session_info_update",
+            "title": title,
+            "updatedAt": updated,
+        });
+        shared.update(&current.id, update);
+        current.title = Some(title);
+    }
+}
+
+/// `session/load`: the conversation so far, as the updates that would have
+/// told it — what the user sent, what the agent answered, each tool call
+/// with what it produced — oldest first, before the request is answered.
+///
+/// It is read from what the session keeps (see `agent::transcript`), which
+/// is what the model is sent: turns that compaction summarized come back
+/// as the summary, reasoning (never kept) does not come back, and a user
+/// message is the text that was sent, with what the harness added to it.
+/// A CLI backend keeps its transcript itself, so there is nothing to send:
+/// the conversation is taken up all the same, and the user is told.
+fn replay(shared: &Shared, current: &Current, client: Client) {
+    let items = current.session.transcript();
+    if items.is_empty() && current.session.is_cli() {
+        let why = "This conversation is kept by the backend's own CLI: atelier has no copy of \
+                   its earlier messages to show here. It continues from where it stopped.";
+        if client.notices {
+            return shared.note(&current.id, client, "info", why);
+        }
+        let chunk =
+            json!({ "sessionUpdate": "agent_message_chunk", "content": present::text(why) });
+        return shared.update(&current.id, chunk);
+    }
+    for (n, item) in items.iter().enumerate() {
+        let text = item["text"].as_str().unwrap_or_default();
+        // Each message is one of its own: two of the same kind in a row
+        // are not one long message.
+        let message = |kind: &str, text: &str| {
+            json!({
+                "sessionUpdate": kind,
+                "messageId": format!("replayed_{n}"),
+                "content": present::text(text),
+            })
+        };
+        let update = match item["type"].as_str() {
+            Some("user") => message("user_message_chunk", text),
+            Some("assistant") => message("agent_message_chunk", text),
+            Some("summary") => {
+                let said = format!(
+                    "*The conversation before this point was compacted. Its summary:*\n\n{text}"
+                );
+                message("agent_message_chunk", &said)
+            }
+            Some("tool") => {
+                let name = item["name"].as_str().unwrap_or("tool");
+                let args = &item["arguments"];
+                // Whether it worked is read back from its result; one that
+                // has none did not get to produce any.
+                let status = match item["ok"].as_bool() {
+                    Some(true) => "completed",
+                    _ => "failed",
+                };
+                let call = shared.next_call.fetch_add(1, Ordering::Relaxed);
+                let mut call = json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call_{call}"),
+                    "title": present::title(name, args),
+                    "name": name,
+                    "kind": present::kind(name),
+                    "status": status,
+                    "rawInput": args,
+                });
+                let locations = present::locations(name, args, &current.root);
+                if !locations.is_empty() {
+                    call["locations"] = Value::from(locations);
+                }
+                if let Some(output) = item["output"].as_str() {
+                    call["content"] = json!([present::output(output)]);
+                }
+                call
+            }
+            // The images a tool returned: a count, with nothing to show.
+            _ => continue,
+        };
+        shared.update(&current.id, update);
+    }
+}
+
+/// What the error of a prompt that a `user_prompt` hook blocked starts
+/// with (see `Session::hook_prompt`): the prompt never reached the
+/// conversation.
+const BLOCKED: &str = "prompt blocked by a user_prompt hook";
+
+/// Whether the answer the turn ended on was cut off by the model's output
+/// limit: read back from the answer as the session keeps it, which is then
+/// marked (see [`crate::provider::TRUNCATION_NOTE`]). Never with a CLI
+/// backend, whose answers atelier does not keep.
+fn cut_short(session: &Session) -> bool {
+    let transcript = session.transcript();
+    let last = transcript.last().filter(|item| item["type"] == "assistant");
+    let text = last.and_then(|item| item["text"].as_str());
+    text.is_some_and(|text| text.ends_with(crate::provider::TRUNCATION_NOTE))
 }
 
 /// Run one prompt and return its stop reason, or why it failed.
@@ -853,8 +1408,19 @@ fn run_prompt(
         // Cancelled, however the turn then ended: the client must be able
         // to tell a cancellation it asked for from a failure.
         _ if ui.stopped || ui.interrupted() => Ok("cancelled"),
+        // A turn whose last answer the model could not finish.
+        Ok(()) if expanded.is_some() && cut_short(session) => Ok("max_tokens"),
         Ok(()) => Ok("end_turn"),
         Err(e) if e.is::<StepLimit>() => Ok("max_turn_requests"),
+        // A hook refused the prompt: it is not part of the conversation,
+        // which is what `refusal` tells the client. Why is for the user.
+        Err(e)
+            if e.chain()
+                .any(|cause| cause.to_string().starts_with(BLOCKED)) =>
+        {
+            ui.notice(&format!("{e:#}"));
+            Ok("refusal")
+        }
         Err(e) => Err(format!("{e:#}")),
     }
 }
@@ -1291,13 +1857,13 @@ impl Ui for AcpUi<'_> {
 /// editor as they are made.
 struct ClientFiles {
     shared: Arc<Shared>,
-    session: String,
     client: Client,
 }
 
 impl ClientFiles {
     fn call(&self, method: &str, mut params: Value) -> Reply {
-        params["sessionId"] = Value::from(self.session.clone());
+        // The session whose tool asks: the one the session thread holds.
+        params["sessionId"] = Value::from(lock(&self.shared.serving).clone());
         let timeout = Some(FILE_TIMEOUT);
         let wire = &self.shared.wire;
         wire.call(method, params, Asked::Work, timeout, || false).1
