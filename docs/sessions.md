@@ -167,6 +167,44 @@ share a directory.
 `HOME` set there is nowhere to keep anything: the session is not saved, and
 the tools that keep something say so in their result.
 
+### Short-lived files
+
+What a running session needs on disk for a moment is not in the project
+either, and **not in the temporary directory**: atelier adds nothing to
+`/tmp`. It goes to two directories that are already yours — the runtime
+directory, where the [coordinator](coordinator.md)'s socket is, and the
+directory that holds `projects/`:
+
+```
+$XDG_RUNTIME_DIR/atelier/                     (else ~/.local/state/atelier/; ATELIER_COORDINATOR_DIR names it)
+├─ coordinator.sock, .lock, .log              the coordinator, while it runs
+├─ session-<pid>.sock                         a session's owner (see "How it is recorded")
+├─ host-<pid>-<n>.log                         what a background session printed while it started
+├─ serve-<port>.token                         `serve --listen`'s token
+├─ oxinfer.log                                the local model's server (see local.md)
+└─ tmp/
+   ├─ relay-<pid>-<random>/mcp.sock           the socket the Claude or Codex CLI's relay connects to
+   └─ sandbox-<pid>-<random>/status           how a sandboxed command ended
+
+$XDG_STATE_HOME/atelier/                      (else ~/.local/state/atelier/; ATELIER_STATE_DIR names it)
+└─ tmp/
+   └─ worker-<pid>-<random>/                  a VM worker's staged Git bundle, task and credentials
+```
+
+Each directory under `tmp/` is private (mode `0700`) and is removed when
+its job is done: the relay's when the backend stops, the sandbox's when the
+command returns, the worker's when the job ends. A session that was killed
+could not remove its own, so every session that starts removes the ones
+nobody uses any more. A directory in use is locked by its process for as
+long as it lives, and only one that is not locked is removed — whatever pid
+its name carries, and whether or not that pid is running again.
+
+Only an account with no usable `HOME` and no `XDG_RUNTIME_DIR` gets a
+directory in the temporary directory, and then exactly one:
+`$TMPDIR/atelier-<uid>/`, with the same `tmp/` in it. atelier uses it only
+if it is yours and closed to everyone else (mode `0700`), since `/tmp` is
+shared.
+
 There is nothing to add to a project's `.gitignore`. What a project can
 still hold under `.atelier/` is what *you* put there for atelier to read —
 [commands](commands.md), [skills](skills.md), [agents](agents.md),

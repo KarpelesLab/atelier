@@ -134,7 +134,8 @@ prompt, "always allow" list). So the server claude launches is a relay:
 claude ──stdio MCP──▶ atelier mcp-serve <socket> ──Unix socket──▶ atelier (your session)
 ```
 
-atelier listens on a socket in a private (0700) temporary directory and
+atelier listens on a socket in a private (0700) directory of its own, in
+your [runtime directory](sessions.md#short-lived-files), and
 passes the relay a random token through the `--mcp-config` entry's
 environment; connections without it are dropped. The relay only pipes bytes.
 The session answers `initialize`/`tools/list` itself and runs each

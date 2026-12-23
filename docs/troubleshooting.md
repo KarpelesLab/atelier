@@ -228,3 +228,24 @@ directory again: `atelier` there comes back to it, in its conversation.
 `loginctl enable-linger` keeps the directory, and none of this happens.
 
 No session comes back after a reboot.
+
+## Files atelier leaves on disk
+
+atelier puts nothing in the project and nothing in the temporary directory.
+Everything it writes is in three directories of yours;
+[sessions.md](sessions.md#where-atelier-keeps-a-projects-state) has what is
+in each.
+
+| | |
+|---|---|
+| `~/.local/state/atelier/` (`$XDG_STATE_HOME/atelier`, `ATELIER_STATE_DIR`) | What it keeps: one directory per project under `projects/`, and `tmp/` for what a VM worker stages |
+| `$XDG_RUNTIME_DIR/atelier/` (else the directory above; `ATELIER_COORDINATOR_DIR`) | What lives as long as a session at most: the coordinator's socket, lock and log, each session's socket, and `tmp/` for the sockets of the Claude and Codex relays and the status files of sandboxed commands |
+| `~/.local/share/atelier/` (`$XDG_DATA_HOME/atelier`) | What it downloaded: the sandbox's root image, the oxinfer program |
+
+| | |
+|---|---|
+| A directory under `tmp/` whose session is gone | A session removes its own when it is done with it. One that was killed, or lost power, could not: the next session that starts, in any directory, removes every one nobody holds. It can also be deleted by hand once no atelier runs |
+| Is a directory under `tmp/` in use? | Its process holds a lock on it for as long as it lives. `flock -n <directory> true` succeeds on one nobody holds, and fails on one in use |
+| `atelier-<pid>-…`, `atelier-worker-…` or `atelier-sandbox-….status` in `/tmp` | Left by a version from before atelier stopped using the temporary directory, when a session was killed. No session removes them: `rm -rf /tmp/atelier-[0-9]*-???????? /tmp/atelier-worker-* /tmp/atelier-sandbox-*.status` once no such version runs |
+| `/tmp/atelier-<uid>/` | Only for an account with neither a usable `HOME` nor `XDG_RUNTIME_DIR`: there is nowhere else. It holds the same `tmp/`, and is used only if it is yours and mode `0700`; atelier says so and stops when it is not |
+| `/tmp/atelier-tests/` | Not the program: the test suite's directory (`cargo test`), one subdirectory per running test process, removed as each exits. One that stayed after a run was killed goes with the next run |
