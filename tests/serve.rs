@@ -538,6 +538,19 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // What a server that was killed had no chance to remove: the
+        // directory of the socket its Claude or Codex CLI calls tools
+        // through, `atelier-<its pid>-<a token>` in the temp directory.
+        let mine = format!("atelier-{}-", self.child.id());
+        for entry in std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry.file_name().to_string_lossy().starts_with(&mine) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 }
 
