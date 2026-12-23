@@ -193,7 +193,8 @@ Result:
                  "approval_timeout":null,
                  "queries":["models/list","mcp/list","peers/list","usage/get",
                             "memory/list","commands/list","jobs/list",
-                            "oxinfer/status","oxinfer/models","oxinfer/catalog"]}}
+                            "oxinfer/status","oxinfer/models","oxinfer/catalog"],
+                 "workers":true,"unsteer":true,"loops":false,"typing":false,"stop":false}}
 ```
 
 - `protocol` is the version atelier speaks — `1`. It answers with its own
@@ -215,6 +216,23 @@ Result:
 - `capabilities.queries` names the [queries](#queries) this build answers.
   A server from before they existed has no such field, and answers them
   with `-32601`.
+- Five capabilities each say that a later method is answered here. A
+  server from before the method has no such field: read a missing one as
+  `false`, and do not call what is not `true` — the answer would be
+  `-32601`.
+
+  | Capability | Methods | `serve` | A [shared session](#a-session-shared-with-its-terminal) |
+  |------------|---------|---------|------------------|
+  | `workers` | [`workers/list`, `workers/view`](#workerslist-and-workersview) | `true` | `true` |
+  | `unsteer` | [`turn/unsteer`](#turnunsteer) | `true` | `true` |
+  | `loops` | [`loops/stop`](#a-terminals-keys-and-screens) | `false` | `true` |
+  | `typing` | [`session/typing`](#a-terminals-keys-and-screens) | `false` | `true` |
+  | `stop` | [`session/stop`](#leaving-and-the-owner-leaving) | `false` | `true` |
+
+  `serve` starts no turn of its own — it has no [loop](loops.md) to end
+  and nobody's typing to wait for — and ending its session is
+  [`shutdown`](#shutdown). On a shared session all five are `false` for a
+  remote that may only answer requests.
 
 ### `turn/start`
 
@@ -245,6 +263,17 @@ messages now waiting). Fails with `-32003` when no turn is running.
 
 A message the turn never took (it ended first) comes back in
 `turn/ended`'s `undelivered`, for the client to send as a new turn or drop.
+
+### `turn/unsteer`
+
+Take back what waits for the running turn: every message queued with
+`turn/steer` that the turn has not taken is dropped — the model never gets
+it, and `turn/ended` does not hand it back. No params. Result:
+`{"turn": 1, "dropped": 2}`. Fails with `-32003` when no turn is running.
+
+What the turn has taken ([`event/delivered`](#notifications-atelier--client))
+is part of the conversation and cannot be taken back: `dropped: 0` says
+nothing was waiting any more. Advertised as `capabilities.unsteer`.
 
 ### `turn/interrupt`
 
@@ -305,6 +334,28 @@ running on a terminal (none has started, or it has ended —
 
 `data` goes to the command and nowhere else: atelier does not log it, no
 event repeats it, and it is not in the tool's result.
+
+### `workers/list` and `workers/view`
+
+What the terminal interface's [`/workers` screen](worker-review.md) reads,
+for a client to show one of its own: the checkout, the session's
+[Azusa](workers.md) jobs and the saved Git results as text, and the report
+of one of them. Advertised as `capabilities.workers`.
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `workers/list` | none | `{"status", "jobs", "results"}`. `status` is the checkout (`## branch`, then one line per local change); `jobs` has one line per job of the session (`job-<id> …`); `results` one per saved Git result (`<id> <commit> <subject>`). A section with nothing in it holds a sentence saying so |
+| `workers/view` | `{"view": "job" \| "review" \| "log" \| "diff", "id"}` | `{"text"}`: a job's progress or final report (`job`), or a Git result's commits (`log`), its changes (`diff`), or both (`review`) |
+
+Both read through the session's worker tools, as `/workers` does: its
+hooks run, and what its rules ask about is asked with an
+[`approval/request`](#approvalrequest) before the answer comes. They need
+the session idle (`-32001`) and in [delegate mode](workers.md) in a Git
+project: otherwise, and for an id that names nothing, they fail with
+`-32603` and the reason as the message. `-32602` for a `view` that is none
+of the four, or no `id`. What the screen's action keys prepare — cancel,
+test, rebase, merge — are the `/workers …` commands, for
+[`command/run`](#commandrun).
 
 ### `session/status`
 
@@ -1131,10 +1182,10 @@ codes are stable:
 | `-32600` | invalid request | JSON, but not a request, notification or answer (an array, a missing or non-string `method`). `id` is the message's, or `null` |
 | `-32601` | method not found | Unknown method |
 | `-32602` | invalid params | A required param is missing or of the wrong type; for `settings/set`, also a setting that does not exist or cannot be set |
-| `-32603` | internal error | A settings file could not be read or written (`settings/set`); on a [shared session](#a-terminals-keys-and-screens), a worker tool refused or failed (`workers/list`, `workers/view`) |
-| `-32001` | turn running | `turn/start`, `command/run`, `session/history`, `settings/get`, `settings/set`, a [query](#queries) or unforced `shutdown` while a turn or command runs — and `workers/list`, `workers/view` and `loops/stop` on a [shared session](#a-terminals-keys-and-screens). `data: {"turn": n}` for a turn |
+| `-32603` | internal error | A settings file could not be read or written (`settings/set`); a worker tool refused or failed (`workers/list`, `workers/view`) |
+| `-32001` | turn running | `turn/start`, `command/run`, `session/history`, `settings/get`, `settings/set`, `workers/list`, `workers/view`, a [query](#queries) or unforced `shutdown` while a turn or command runs — and `loops/stop` on a [shared session](#a-terminals-keys-and-screens). `data: {"turn": n}` for a turn |
 | `-32002` | not initialized | A request other than `initialize` came first |
-| `-32003` | no turn running | `turn/steer`, `turn/interrupt` or (on a shared session) `turn/unsteer` with nothing to act on |
+| `-32003` | no turn running | `turn/steer`, `turn/unsteer` or `turn/interrupt` with nothing to act on |
 | `-32004` | background running | Unforced `shutdown` with background tasks running. `data: {"background": n}` |
 | `-32005` | already initialized | A second `initialize` |
 | `-32006` | no command | [`command/input`](#commandinput) with no command running on a terminal |
@@ -1153,7 +1204,7 @@ command asks.
 
 ```
 → {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client":{"name":"demo","version":"0.1"}}}
-← {"id":1,"jsonrpc":"2.0","result":{"atelier":{"version":"0.1.1"},"capabilities":{"approval_timeout":null,"approvals":true,"commands":true,"file_changes":true,"history":true,"images":true,"interrupt":true,"queries":["models/list","mcp/list","…"],"questions":true,"steer":true},"protocol":1,"session":{"backend":"openai","cwd":"/home/me/project","mode":"auto-edit","model":"qwen3-coder","tools":["apply_patch","ask","bash","…","write"]}}}
+← {"id":1,"jsonrpc":"2.0","result":{"atelier":{"version":"0.1.1"},"capabilities":{"approval_timeout":null,"approvals":true,"commands":true,"file_changes":true,"history":true,"images":true,"interrupt":true,"loops":false,"queries":["models/list","mcp/list","…"],"questions":true,"steer":true,"stop":false,"typing":false,"unsteer":true,"workers":true},"protocol":1,"session":{"backend":"openai","cwd":"/home/me/project","mode":"auto-edit","model":"qwen3-coder","tools":["apply_patch","ask","bash","…","write"]}}}
 → {"jsonrpc":"2.0","id":2,"method":"turn/start","params":{"text":"run the tests and fix what fails"}}
 ← {"id":2,"jsonrpc":"2.0","result":{"turn":1}}
 ← {"jsonrpc":"2.0","method":"event/reasoning","params":{"text":"I should run the suite first.","turn":1}}
@@ -1439,7 +1490,8 @@ and reply to the request by its `id`.
  "session":{"cwd":"/home/me/project","model":"qwen3-coder","backend":"openai","mode":"auto-edit","tools":["…"]},
  "capabilities":{"steer":true,"interrupt":true,"approvals":true,"questions":true,"images":true,
                  "commands":true,"history":true,"file_changes":true,"command_input":true,
-                 "queries":["models/list","…"],"approval_timeout":null,"shared":true},
+                 "queries":["models/list","…"],"approval_timeout":null,"shared":true,
+                 "workers":true,"unsteer":true,"loops":true,"typing":true,"stop":true},
  "shared":{"remote":2,"owner":{"pid":4021,"kind":"terminal","tty":"/dev/pts/3"},
            "busy":true,"turn":7,"remotes":2}}
 ```
@@ -1448,6 +1500,16 @@ and reply to the request by its `id`.
 remote's number, by which events name it (`remote-2`) and the owner's
 transcript shows it; `shared.busy` and `shared.turn` say whether a turn is
 running now. `session` is as of the last time the session was idle.
+
+The owner may be another version of atelier than the client: a session
+goes on as the version it was started as, whatever is installed since. So
+`capabilities` is the owner's word on what it answers — `workers`,
+`unsteer`, `loops`, `typing` and `stop` among it (see
+[`initialize`](#initialize)) — and a method it does not name is not to be
+called. atelier's own remote terminal goes by it: at an owner that does not
+answer `workers/list`, `/workers` prints the report instead of opening the
+screen; where `turn/unsteer` is not answered, Ctrl-C stops the turn; and
+`/stop` says that such a session cannot be stopped from there.
 
 ### Catching up
 
@@ -1504,27 +1566,24 @@ turn runs is refused with `-32001` like any other (steer instead).
 ### A terminal's keys and screens
 
 What the owner's terminal does with a key or a screen of its own, a remote
-can ask for. These methods are a shared session's only — `serve` answers
-`-32601`, and so does an owner from before they existed. They are what
-atelier's own remote terminal uses to do what the owner's does.
+can ask for. These are the methods atelier's own remote terminal uses to do
+what the owner's does. Each is advertised in `initialize`'s `capabilities`
+(the name in the table), and an owner from before a method existed does
+not name it: ask only for what is `true` there. The first two are `serve`'s
+too.
 
-| Method | Params | Result |
-|--------|--------|--------|
-| `workers/list` | none | `{"status", "jobs", "results"}`: what the [`/workers` screen](worker-review.md) lists, as text. `status` is the checkout (`## branch`, then one line per local change); `jobs` has one line per job of the session (`job-<id> …`); `results` one per saved Git result (`<id> <commit> <subject>`). A section with nothing in it holds a sentence saying so |
-| `workers/view` | `{"view": "job" \| "review" \| "log" \| "diff", "id"}` | `{"text"}`: a job's progress or final report (`job`), or a Git result's commits (`log`), its changes (`diff`), or both (`review`) |
-| `turn/unsteer` | none | `{"turn": 7, "dropped": 2}`: everything that waited for the running turn is dropped, whoever queued it — the first thing Ctrl-C on an empty line does at the owner's terminal, which notes it (`! dropped 2 queued message(s) (asked at remote 2)`). Every remote is told with `event/dropped` |
-| `loops/stop` | none | `{"stopped": true}`: every [`/loop`](loops.md) is ended — what Ctrl-C at an empty prompt does between turns. `false` when there was none. The line saying so (`⏰ stopped 1 loop(s)`) is an `event/info` |
-| `session/typing` | `{"typing": true}` | `{}`. Somebody has a line under way at this remote (`false`: no longer) |
+| Method | Capability | Params | Result |
+|--------|------------|--------|--------|
+| [`workers/list`, `workers/view`](#workerslist-and-workersview) | `workers` | as for `serve` | As for `serve`: what the [`/workers` screen](worker-review.md) lists, and the report of one entry |
+| [`turn/unsteer`](#turnunsteer) | `unsteer` | none | `{"turn": 7, "dropped": 2}`: everything that waited for the running turn is dropped, whoever queued it — the first thing Ctrl-C on an empty line does at the owner's terminal, which notes it (`! dropped 2 queued message(s) (asked at remote 2)`). Every remote is told with `event/dropped` |
+| `loops/stop` | `loops` | none | `{"stopped": true}`: every [`/loop`](loops.md) is ended — what Ctrl-C at an empty prompt does between turns. `false` when there was none. The line saying so (`⏰ stopped 1 loop(s)`) is an `event/info` |
+| `session/typing` | `typing` | `{"typing": true}` | `{}`. Somebody has a line under way at this remote (`false`: no longer) |
+| [`session/stop`](#leaving-and-the-owner-leaving) | `stop` | none | The session ends, for everybody |
 
 - **`workers/list` and `workers/view` read through the session's worker
-  tools**, as `/workers` does: its hooks run, and what its rules ask about
-  is put to everybody as an [`approval/request`](#approvalrequest) before
-  the answer comes. They need the session idle (`-32001`) and in
-  [delegate mode](workers.md) in a Git project: otherwise, and for an id
-  that names nothing, they fail with `-32603` and the reason as the
-  message. `-32602` for a `view` that is none of the four, or no `id`. What
-  the screen's action keys prepare — cancel, test, rebase, merge — are the
-  `/workers …` commands, for `command/run`.
+  tools**, as `/workers` does, and what its rules ask about is put to
+  everybody as an [`approval/request`](#approvalrequest) before the answer
+  comes.
 - **`turn/unsteer` cannot take back what the turn has taken**: a message
   reported by `event/delivered` is part of the conversation. `dropped: 0`
   says nothing was waiting any more; the terminal's key then stops the turn
@@ -1593,7 +1652,7 @@ nothing in the session. A remote that means to end it says so:
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `session/stop` | none | `{"grace_ms": 2000}`: the session ends, for everybody — what quitting does where the session runs in a terminal's own process, and what `/stop` sends from atelier's remote terminal |
+| `session/stop` | none | `{"grace_ms": 2000}`: the session ends, for everybody — what quitting does where the session runs in a terminal's own process, and what `/stop` sends from atelier's remote terminal. Advertised as `capabilities.stop`; an owner from before the method answers `-32601`, and its session goes on |
 
 - **It is answered at once, in the middle of a turn too**, and nothing is
   asked first. Then every remote, the one that asked included, is sent

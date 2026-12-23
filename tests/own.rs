@@ -2287,6 +2287,11 @@ fn a_remote_sees_the_conversation_and_drives_the_session() {
     assert_eq!(hello["shared"]["owner"]["pid"], owner.pid());
     assert_eq!(hello["shared"]["owner"]["kind"], "terminal");
     assert_eq!(hello["shared"]["busy"], false);
+    // What a terminal's keys and screens ask for is said to be answered:
+    // a front end asks for nothing the owner does not name.
+    for can in ["workers", "unsteer", "loops", "typing", "stop"] {
+        assert_eq!(hello["capabilities"][can], true, "{can}: {hello}");
+    }
     let number = hello["shared"]["remote"].as_u64().unwrap();
     owner.wait_for(&format!("· remote {number} attached (test 1)"));
     let twice = remote.call("initialize", json!({}));

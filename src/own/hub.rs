@@ -845,17 +845,7 @@ impl Hub {
             // session's worker tools — its hooks and approval rules
             // included — so it is a job for the front, like a command.
             "workers/list" | "workers/view" => {
-                let view = match method {
-                    "workers/view" => {
-                        let view = serve::string_param(params, "view")?;
-                        if !matches!(view.as_str(), "job" | "review" | "log" | "diff") {
-                            let why = "\"view\" must be job, review, log or diff";
-                            return Err(Failure::params(why));
-                        }
-                        Some((view, serve::string_param(params, "id")?))
-                    }
-                    _ => None,
-                };
+                let view = serve::workers::view(method, params)?;
                 free(&state)?;
                 state.running = Some(Running::Busy);
                 state.inbox.push_back(Inbound::Workers {
@@ -990,6 +980,14 @@ impl Hub {
                     "queries": if full { &serve::query::METHODS[..] } else { &[] },
                     "approval_timeout": Value::Null,
                     "shared": true,
+                    // What a terminal's keys and screens ask for: a front
+                    // end asks only where the owner says it answers (one
+                    // from before these methods says nothing).
+                    "workers": full,
+                    "unsteer": full,
+                    "loops": full,
+                    "typing": full,
+                    "stop": full,
                 },
                 "shared": {
                     "remote": remote.id(),
@@ -1895,8 +1893,19 @@ mod tests {
             assert_eq!(hello["result"]["shared"]["request_only"], true);
             let caps = &hello["result"]["capabilities"];
             assert_eq!(caps["queries"], json!([]));
-            for key in ["steer", "interrupt", "images", "commands", "command_input"] {
-                assert_eq!(caps[key], false);
+            for key in [
+                "steer",
+                "interrupt",
+                "images",
+                "commands",
+                "command_input",
+                "workers",
+                "unsteer",
+                "loops",
+                "typing",
+                "stop",
+            ] {
+                assert_eq!(caps[key], false, "{key}");
             }
             let pending = read(&mut client);
             assert_eq!(pending["method"], "question/request");

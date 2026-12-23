@@ -175,8 +175,11 @@ pub(super) fn at_idle(
                     Err(failure) => remote::fail(remote, &id, failure),
                 }
             }
+            // What the `/workers` screen of this terminal reads, for the
+            // same screen at a remote.
             Inbound::Workers { remote, id, view } => {
-                let result = workers(r, session, view.as_ref());
+                let mut ui = TuiUi { r: &mut *r };
+                let result = crate::serve::workers::read(session, view.as_ref(), &mut ui);
                 r.status = build_status(session, turn);
                 let _ = r.refresh();
                 remote::release();
@@ -198,31 +201,6 @@ pub(super) fn at_idle(
         }
     }
     None
-}
-
-/// `workers/list` and `workers/view`: what the `/workers` screen of this
-/// terminal reads (see [`super::workers`]), for the same screen at a
-/// remote. Read as the screen reads it: through the worker tools, so the
-/// hooks run and what the rules ask about is asked of everybody.
-fn workers(
-    r: &mut Renderer,
-    session: &mut Session,
-    view: Option<&(String, String)>,
-) -> Result<Value, Failure> {
-    let mut ui = TuiUi { r };
-    let read = match view {
-        None => session.worker_overview(&mut ui).map(
-            |[status, jobs, results]| json!({ "status": status, "jobs": jobs, "results": results }),
-        ),
-        Some((view, id)) => session
-            .worker_detail(view, id, &mut ui)
-            .map(|text| json!({ "text": text })),
-    };
-    // What a tool said may hold anything; the display is the front end's.
-    read.map_err(|e| {
-        let why = format!("{e:#}").replace(char::is_control, " ");
-        Failure::new(rpc::code::INTERNAL_ERROR, why)
-    })
 }
 
 /// Tell the remotes that what waited for the turn is gone, and at whose

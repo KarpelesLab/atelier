@@ -66,3 +66,10 @@ or a changed result prevents the merge. Review the new state and retry.
 The commands use the session’s worker tools. Deny rules and hooks still
 apply. If a hook rewrites the requested action or arguments, Atelier stops
 the command. The review screen never runs a host shell or pushes to a remote.
+
+## From a program
+
+A client of [`atelier serve`](protocol.md), and any front end attached to
+a session, reads what the screen shows with
+[`workers/list` and `workers/view`](protocol.md#workerslist-and-workersview),
+and sends the `/workers …` commands above with `command/run`.

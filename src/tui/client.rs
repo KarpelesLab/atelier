@@ -61,7 +61,6 @@ use super::{
 use crate::agent::Approval;
 use crate::own::Live;
 use crate::own::remote::Replaced;
-use crate::rpc::code::METHOD_NOT_FOUND;
 use crate::serve::code::{NO_TURN, TURN_RUNNING};
 use crate::tools::ask::{Answer, Question};
 use crate::tools::terminal::CommandInput;
@@ -124,6 +123,40 @@ enum Sent {
     /// `session/history`, asked because the session holds another
     /// conversation than the one shown here.
     History,
+}
+
+/// What the owner says it answers, of what a terminal's keys and screens
+/// ask for (`initialize`'s `capabilities`). The owner may be another
+/// version of atelier than this one — a session outlives the binary it was
+/// started from — and what it does not say it answers it is not asked:
+/// each key then does what it did before the owner could be asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Can {
+    /// `workers/list` and `workers/view`: the review screen. Without
+    /// them `/workers` prints the report, as any line does.
+    workers: bool,
+    /// `turn/unsteer`: Ctrl-C drops what this terminal sent to the turn.
+    /// Without it the key stops the turn.
+    unsteer: bool,
+    /// `loops/stop`: Ctrl-C between turns ends the `/loop`s.
+    loops: bool,
+    /// `session/typing`: nothing starts while a line is under way here.
+    typing: bool,
+    /// `session/stop`: `/stop` ends the session from here.
+    stop: bool,
+}
+
+impl Can {
+    fn of(capabilities: &Value) -> Self {
+        let can = |name: &str| capabilities[name] == true;
+        Self {
+            workers: can("workers"),
+            unsteer: can("unsteer"),
+            loops: can("loops"),
+            typing: can("typing"),
+            stop: can("stop"),
+        }
+    }
 }
 
 /// A screen to put up, on what the owner answered.
@@ -194,8 +227,8 @@ struct Link {
     /// The end of what was typed to a command that stops inside a
     /// character.
     partial: Vec<u8>,
-    /// The owner serves the review screen (one from before it does not).
-    screens: bool,
+    /// What the owner answers, of what the keys and screens ask for.
+    can: Can,
     /// A screen to put up, now that its answer is here.
     open: Option<Open>,
     /// The review screen, between two things it asked for.
@@ -351,7 +384,7 @@ impl Link {
 
     /// Tell the owner whether a line is under way here, when that changed.
     fn tell_typing(&mut self, typing: bool) {
-        if typing != self.typing {
+        if typing != self.typing && self.can.typing {
             self.typing = typing;
             let params = json!({ "typing": typing });
             self.send(&json!({ "jsonrpc": "2.0", "method": "session/typing", "params": params }));
@@ -566,7 +599,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         missed: None,
         typing: false,
         partial: Vec::new(),
-        screens: true,
+        can: Can::default(),
         open: None,
         review: None,
         ended: false,
@@ -588,6 +621,7 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
     link.me = format!("remote-{}", hello["shared"]["remote"]);
     link.request_only = hello["shared"]["request_only"] == true;
     link.session = hello["session"].clone();
+    link.can = Can::of(&hello["capabilities"]);
     link.turn = hello["shared"]["turn"].as_u64().unwrap_or(0);
     Ok(link)
 }
@@ -881,7 +915,7 @@ fn pop_message(r: &mut Renderer) -> Option<String> {
 fn typed(r: &Renderer, link: &Link, line: String) -> Ask {
     // The review screen is this terminal's own, as it is the owner
     // terminal's: with a line under way it is the report that prints.
-    if line == "/workers" && link.screens && r.editor.is_empty() {
+    if line == "/workers" && link.can.workers && r.editor.is_empty() {
         return Ask::Workers { selected: None };
     }
     let here = std::env::current_dir().ok();
@@ -1088,7 +1122,7 @@ fn ctrl_c(r: &mut Renderer, link: &mut Link) {
     link.review = None;
     // What this terminal sent to the turn waits at the owner: dropped
     // there, and said once it is known how much that was.
-    if link.busy && !link.steered.is_empty() {
+    if link.busy && !link.steered.is_empty() && link.can.unsteer {
         link.request("turn/unsteer", json!({}), Sent::Unsteer { local: dropped });
     } else if dropped > 0 {
         r.push_line(format!("! dropped {dropped} queued message(s)"), true);
@@ -1096,7 +1130,7 @@ fn ctrl_c(r: &mut Renderer, link: &mut Link) {
         r.push_line("! no longer waiting to open the screen".into(), true);
     } else if link.busy {
         stop(r, link);
-    } else if !link.asks.iter().any(|ask| matches!(ask, Ask::Loops)) {
+    } else if link.can.loops && !link.asks.iter().any(|ask| matches!(ask, Ask::Loops)) {
         // Asked next, behind what the owner is being asked now.
         link.asks.push_back(Ask::Loops);
     }
@@ -1111,6 +1145,21 @@ fn stop(r: &mut Renderer, link: &mut Link) {
     link.request("turn/interrupt", json!({}), Sent::Interrupt);
     r.commit_pending_if_any();
     r.push_line("! stopping…".into(), true);
+}
+
+/// `/stop`: ask the owner to end the session, where it can be asked.
+fn end_session(r: &mut Renderer, link: &mut Link) {
+    if !link.can.stop {
+        r.push_line(
+            "! this session cannot be stopped from here: the atelier that owns it is from \
+             before it could be asked to. It goes on."
+                .into(),
+            false,
+        );
+        return;
+    }
+    r.push_line("! stopping the session…".into(), true);
+    link.request("session/stop", json!({}), Sent::Stop);
 }
 
 /// A line was entered.
@@ -1132,8 +1181,7 @@ fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
     // closing on every front end (`session/closed`), this one included.
     if command == Some("/stop") {
         r.push_line(format!("{PROMPT}{line}"), false);
-        r.push_line("! stopping the session…".into(), true);
-        link.request("session/stop", json!({}), Sent::Stop);
+        end_session(r, link);
         return Next::Stay;
     }
     // A command needs the session, which is the turn's: it waits for the
@@ -1436,7 +1484,6 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
             link.taken(&line);
             link.asks.push_back(Ask::Line(line));
         }
-        // An owner from before sessions could be stopped does not know how.
         (Sent::Stop, Some(_)) => r.push_line(
             format!(
                 "! the session could not be stopped from here ({}): it goes on",
@@ -1452,14 +1499,13 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
         }
         // What waited at the owner is dropped with what waited here. With
         // nothing to drop — the turn took it meanwhile — the key stops the
-        // turn, as it does there. An owner from before it could be asked
-        // drops nothing.
+        // turn, as it does there.
         (Sent::Unsteer { local }, code) => {
             link.steered.clear();
             let dropped = local + result["dropped"].as_u64().unwrap_or(0) as usize;
             if dropped > 0 {
                 r.push_line(format!("! dropped {dropped} queued message(s)"), true);
-            } else if matches!(code, None | Some(METHOD_NOT_FOUND)) && link.busy {
+            } else if code.is_none() && link.busy {
                 stop(r, link);
             }
         }
@@ -1484,8 +1530,7 @@ fn asked(
 ) {
     let result = &message["result"];
     match (ask, code) {
-        // A key is for the moment it was pressed in, and an owner from
-        // before it could be asked this has no answer.
+        // A key is for the moment it was pressed in.
         (Ask::Loops, _) => {}
         // The session was busy when the request arrived. With a turn that
         // started meanwhile, a prompt joins it, as one typed during it
@@ -1533,12 +1578,6 @@ fn asked(
                 selected,
             });
         }
-        // An owner from before the screen could be read from it: the
-        // report it prints for the command, instead.
-        (Ask::Workers { .. }, Some(METHOD_NOT_FOUND)) => {
-            link.screens = false;
-            link.asks.push_front(Ask::Line("/workers".into()));
-        }
         (Ask::View { .. }, None) => {
             let text = result["text"].as_str().unwrap_or_default();
             link.open = Some(Open::Report(text.to_string()));
@@ -1555,6 +1594,31 @@ fn asked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the owner does not say it answers is not asked of it: one
+    /// from before these methods says nothing of them, and one whose
+    /// session a program runs says no.
+    #[test]
+    fn only_what_the_owner_says_it_answers_is_asked() {
+        let now = json!({
+            "steer": true, "workers": true, "unsteer": true, "loops": true,
+            "typing": true, "stop": true,
+        });
+        let all = Can {
+            workers: true,
+            unsteer: true,
+            loops: true,
+            typing: true,
+            stop: true,
+        };
+        assert_eq!(Can::of(&now), all);
+        let before = json!({ "steer": true, "interrupt": true, "shared": true });
+        assert_eq!(Can::of(&before), Can::default());
+        assert_eq!(Can::of(&Value::Null), Can::default());
+        let some = json!({ "workers": true, "unsteer": true, "loops": false, "stop": "yes" });
+        let can = Can::of(&some);
+        assert!(can.workers && can.unsteer && !can.loops && !can.typing && !can.stop);
+    }
 
     #[test]
     fn what_is_typed_to_a_command_is_sent_in_whole_characters() {

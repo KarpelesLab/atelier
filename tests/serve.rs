@@ -37,6 +37,7 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 const TURN_RUNNING: i64 = -32001;
 const NOT_INITIALIZED: i64 = -32002;
 const NO_TURN: i64 = -32003;
@@ -550,6 +551,33 @@ fn initialize_handshake_and_request_errors() {
     );
     assert_eq!(hello["capabilities"]["steer"], true);
     assert_eq!(hello["capabilities"]["approval_timeout"], Value::Null);
+    // Of the methods a terminal's keys and screens use, the ones a
+    // program's own session answers — and it says which.
+    let caps = &hello["capabilities"];
+    assert_eq!(
+        (&caps["workers"], &caps["unsteer"]),
+        (&json!(true), &json!(true))
+    );
+    for (name, method) in [
+        ("loops", "loops/stop"),
+        ("typing", "session/typing"),
+        ("stop", "session/stop"),
+    ] {
+        assert_eq!(caps[name], false, "{name}");
+        client.err(method, json!({"typing": true}), METHOD_NOT_FOUND);
+    }
+    client.err("turn/unsteer", json!({}), NO_TURN);
+    client.err(
+        "workers/view",
+        json!({"view": "everything", "id": "0"}),
+        INVALID_PARAMS,
+    );
+    client.err("workers/view", json!({"view": "diff"}), INVALID_PARAMS);
+    // Nothing to browse outside delegate mode: the reason is the error.
+    let refused = client.err("workers/list", json!({}), INTERNAL_ERROR);
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.contains("delegate mode"), "{refused}");
+    assert_eq!(client.ok("session/status", json!({}))["busy"], false);
 
     client.err("initialize", json!({}), ALREADY_INITIALIZED);
     client.err("turn/rewind", json!({}), METHOD_NOT_FOUND);
@@ -829,6 +857,103 @@ fn a_steering_message_reaches_the_running_turn() {
     assert!(followup.contains("first-step"), "{followup}");
     assert!(followup.contains("and use tabs, not spaces"), "{followup}");
     assert!(!mock.body(0).contains("and use tabs"));
+}
+
+/// `turn/unsteer` takes back what waits for the running turn: the model
+/// never gets it, and it is not handed back at the turn's end either.
+#[test]
+fn a_steering_message_is_dropped_before_the_turn_takes_it() {
+    let mock = Mock::scripted(|n, _| match n {
+        0 => tool_call("call_1", "bash", json!({"command": "echo first-step"})),
+        _ => answer("done"),
+    });
+    let dir = unique_dir("unsteer");
+    let mut client = Client::ready(&mock, &dir, &[]);
+
+    let turn = client.start_turn("begin");
+    let asked = client.asked("approval/request");
+    client.ok("turn/steer", json!({"text": "and use tabs"}));
+    client.ok("turn/steer", json!({"text": "no, spaces"}));
+    assert_eq!(client.ok("session/status", json!({}))["queued"], 2);
+    assert_eq!(
+        client.ok("turn/unsteer", json!({})),
+        json!({"turn": 1, "dropped": 2})
+    );
+    assert_eq!(client.ok("session/status", json!({}))["queued"], 0);
+    // With nothing waiting any more, nothing is dropped.
+    assert_eq!(
+        client.ok("turn/unsteer", json!({})),
+        json!({"turn": 1, "dropped": 0})
+    );
+    client.reply(&asked, json!({"decision": "once"}));
+
+    let ended = client.turn_ended(&turn);
+    assert_eq!(ended["status"], "completed");
+    assert!(ended.get("undelivered").is_none(), "{ended}");
+    assert!(!client.methods().contains(&"event/delivered".to_string()));
+    assert!(!mock.body(1).contains("tabs") && !mock.body(1).contains("spaces"));
+    client.err("turn/unsteer", json!({}), NO_TURN);
+}
+
+/// `workers/list` and `workers/view` are what the terminal interface's
+/// `/workers` screen reads, for a client to show a screen of its own.
+#[test]
+fn the_workers_jobs_and_results_are_read_as_data() {
+    let mock = Mock::scripted(|_, _| answer("unused"));
+    let dir = unique_dir("workers");
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .env("HOME", dir.with_extension("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("notes"), "one\n").unwrap();
+    git(&["add", "notes"]);
+    git(&["commit", "-qm", "start"]);
+    // What a worker will have made: a commit the checkout does not have.
+    std::fs::write(dir.join("notes"), "one\ntwo\n").unwrap();
+    git(&["commit", "-qam", "add the second note"]);
+    let result = git(&["rev-parse", "HEAD"]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let id = "0123456789abcdef0123456789abcdef";
+    git(&["update-ref", &format!("refs/atelier/workers/{id}"), &result]);
+
+    let mut client = Client::ready(&mock, &dir, &["--mode", "delegate"]);
+    let list = client.ok("workers/list", json!({}));
+    assert!(
+        list["status"].as_str().unwrap().starts_with("## main"),
+        "{list}"
+    );
+    assert_eq!(list["jobs"], "No Azusa jobs in this project.", "{list}");
+    let results = list["results"].as_str().unwrap();
+    assert!(
+        results.starts_with(id) && results.contains("add the second note"),
+        "{list}"
+    );
+    let review = client.ok("workers/view", json!({"view": "review", "id": id}));
+    let text = review["text"].as_str().unwrap();
+    assert!(
+        text.contains("Commits") && text.contains("+two"),
+        "{review}"
+    );
+    // An id that names nothing is an error with the reason, and the
+    // session is free again after each.
+    let unknown = "f".repeat(32);
+    client.err(
+        "workers/view",
+        json!({"view": "diff", "id": unknown}),
+        INTERNAL_ERROR,
+    );
+    assert_eq!(client.ok("session/status", json!({}))["busy"], false);
+    assert_eq!(mock.requests(), 0);
 }
 
 /// `turn/interrupt` stops a turn whose response is still streaming: the

@@ -83,6 +83,8 @@ use crate::tools::terminal::{self, CommandEvent, CommandInput};
 
 pub(crate) mod history;
 
+pub(crate) mod workers;
+
 pub(crate) mod query;
 
 /// The protocol version this build speaks (`initialize` reports it).
@@ -324,6 +326,12 @@ enum Job {
         set: bool,
         params: Value,
     },
+    /// `workers/list`, or `workers/view` of this view of this id (see
+    /// [`workers`]).
+    Workers {
+        id: Id,
+        view: Option<(String, String)>,
+    },
     /// stdin ended: the client is gone.
     Eof,
 }
@@ -533,6 +541,19 @@ impl Shared {
                     ..Accepted::default()
                 })
             }
+            // What waits for the running turn is dropped: the messages
+            // it has not taken are not handed back at its end either.
+            "turn/unsteer" => {
+                let Some(Running::Turn(turn)) = state.running else {
+                    return Err(Failure::new(code::NO_TURN, "no turn is running"));
+                };
+                let dropped = state.queue.len();
+                state.queue.clear();
+                Ok(Accepted {
+                    reply: Some(json!({ "turn": turn, "dropped": dropped })),
+                    ..Accepted::default()
+                })
+            }
             "turn/interrupt" => {
                 let Some(Running::Turn(turn)) = state.running else {
                     return Err(Failure::new(code::NO_TURN, "no turn is running"));
@@ -584,6 +605,22 @@ impl Shared {
                         id: id.clone(),
                         set: method == "settings/set",
                         params: params.clone(),
+                    }),
+                    ..Accepted::default()
+                })
+            }
+            // Read with the session's worker tools, hooks and approval
+            // rules included: a job for the session, like a command.
+            "workers/list" | "workers/view" => {
+                let view = workers::view(method, params)?;
+                if let Some(running) = state.running {
+                    return Err(busy(running));
+                }
+                state.running = Some(Running::Command);
+                Ok(Accepted {
+                    job: Some(Job::Workers {
+                        id: id.clone(),
+                        view,
                     }),
                     ..Accepted::default()
                 })
@@ -780,6 +817,15 @@ impl Server {
                     self.shared.wire.respond(&id, page.of(&self.session));
                 }
                 Ok(Job::Settings { id, set, params }) => self.settings(&id, set, &params),
+                Ok(Job::Workers { id, view }) => {
+                    let mut ui = ServeUi::new(&self.shared, &self.session, Scope::Command);
+                    let result = workers::read(&mut self.session, view.as_ref(), &mut ui);
+                    self.release();
+                    match result {
+                        Ok(result) => self.shared.wire.respond(&id, result),
+                        Err(failure) => self.shared.wire.fail(&id, failure),
+                    }
+                }
                 Ok(Job::Query { id, query }) => {
                     let result = query.answer(&self.session);
                     self.release();
@@ -839,6 +885,16 @@ impl Server {
                 "command_input": terminal::supported(),
                 "queries": query::METHODS,
                 "approval_timeout": self.shared.approval_timeout.map(|t| t.as_secs()),
+                // The methods a terminal's keys and screens use (see
+                // `own::hub`, which serves all of them): here the two a
+                // program's own session has a use for. It starts no turn
+                // by itself — no loop to end, nobody's typing to wait
+                // for — and ending it is `shutdown`.
+                "workers": true,
+                "unsteer": true,
+                "loops": false,
+                "typing": false,
+                "stop": false,
             },
         });
         {
