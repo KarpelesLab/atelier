@@ -216,6 +216,7 @@ fn sessions_are_listed_and_named_by_directory_or_pid() {
     let home = project("list");
     let mut tools = Tools::start(&mock, &home, &[]);
     has(&tools.instructions, "session_wait");
+    has(&tools.instructions, "session_approve a tool approval");
     let names: Vec<String> = (tools.listed().iter())
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
@@ -855,6 +856,11 @@ fn approvals_stay_with_the_operator_when_switched_off() {
 
     // What a server that keeps them says, however it was told to.
     let kept = |tools: &mut Tools| {
+        has(
+            &tools.instructions,
+            "Tool approvals are the operator's to decide",
+        );
+        lacks(&tools.instructions, "session_approve");
         let spec = tools.spec("session_approve");
         has(spec["description"].as_str().unwrap(), "switched off");
         assert!(spec["inputSchema"]["properties"]["decision"].is_null());

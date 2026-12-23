@@ -6,7 +6,7 @@
 //! mcp`. What this server adds to it:
 //!
 //! - **`instructions`** in the `initialize` result: how the tools go
-//!   together ([`tools::GUIDE`]), for clients that pass it to their model.
+//!   together ([`tools::guide`]), for clients that pass it to their model.
 //! - **Cancellation.** `session_wait` blocks for as long as it is told to,
 //!   so input is read on a thread of its own and a call can be cut short:
 //!   by `notifications/cancelled` naming it (no response is sent, as the
@@ -69,9 +69,12 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             Policy { approvals: false }
         })
     });
-    let tools = tools::registry(policy);
-    let root = std::env::current_dir()?;
-    serve(&tools, &root, lines(io::stdin()), io::stdout().lock())?;
+    let served = Served {
+        tools: &tools::registry(policy),
+        guide: &tools::guide(policy),
+        root: &std::env::current_dir()?,
+    };
+    serve(&served, lines(io::stdin()), io::stdout().lock())?;
     Ok(0)
 }
 
@@ -121,13 +124,18 @@ fn write(output: &mut impl Write, message: &Value) -> Result<()> {
     Ok(())
 }
 
+/// What one server serves.
+struct Served<'a> {
+    tools: &'a ToolRegistry,
+    /// The `instructions` of the handshake.
+    guide: &'a str,
+    /// What a relative directory in a call is relative to.
+    root: &'a Path,
+}
+
 /// Answer what arrives on `incoming` until it ends, writing to `output`.
-fn serve(
-    tools: &ToolRegistry,
-    root: &Path,
-    incoming: Receiver<Incoming>,
-    mut output: impl Write,
-) -> Result<()> {
+fn serve(served: &Served, incoming: Receiver<Incoming>, mut output: impl Write) -> Result<()> {
+    let Served { tools, guide, root } = *served;
     // Requests that arrived while a call was running, in order.
     let mut waiting: VecDeque<Value> = VecDeque::new();
     let mut fstate = FileState::new();
@@ -216,7 +224,7 @@ fn serve(
         if message["method"] == "initialize"
             && let Some(result) = reply.as_mut().and_then(|r| r.get_mut("result"))
         {
-            result["instructions"] = json!(tools::GUIDE);
+            result["instructions"] = json!(guide);
         }
         if let Some(reply) = reply {
             write(&mut output, &reply)?;
@@ -246,10 +254,15 @@ mod tests {
 
     /// Serve `input` with the default tools; what the server wrote.
     fn exchange(input: &str) -> Vec<Value> {
-        let tools = tools::registry(Policy::default());
+        let policy = Policy::default();
+        let served = Served {
+            tools: &tools::registry(policy),
+            guide: &tools::guide(policy),
+            root: &std::env::temp_dir(),
+        };
         let mut output = Vec::new();
         let incoming = lines(io::Cursor::new(input.to_string()));
-        serve(&tools, &std::env::temp_dir(), incoming, &mut output).unwrap();
+        serve(&served, incoming, &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         let replies = text.lines().map(|l| serde_json::from_str(l).unwrap());
         replies.collect()
