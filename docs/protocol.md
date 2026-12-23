@@ -896,8 +896,8 @@ which calls ask depends on the rules and the mode).
 | Param | Meaning |
 |-------|---------|
 | `turn` | The turn that asks (absent for a command, or work between turns) |
-| `tool`, `arguments` | The call. `arguments` are parsed JSON, or a string when the model wrote something that isn't |
-| `risk` | [Risk signals](permissions.md#risk-signals-bash-only) for the call — warnings worth showing next to the prompt. Empty when there are none |
+| `tool`, `arguments` | The call. `arguments` are parsed JSON, or a string when the model wrote something that isn't. A `web_fetch` whose `arguments` hold `redirected_from` is not a call the model made but a [redirect](permissions.md#redirects) a running fetch met and waits on: `url` is where it leads, `redirected_from` the address that answered, the rest the arguments of the fetch |
+| `risk` | [Risk signals](permissions.md#risk-signals-bash-only) for the call — warnings worth showing next to the prompt. Empty when there are none. For a redirect, one line saying so: `a redirect met by a fetch that was approved: <from> redirects to <to>` |
 | `rule` | The `ask` rule that prompted, when it was a rule (rather than the tool's default or the mode) |
 
 Answer with `{"decision": "once"}`, `{"decision": "always"}` (run it and

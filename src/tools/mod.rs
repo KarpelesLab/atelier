@@ -121,7 +121,24 @@ pub trait Escort {
     fn screen(&mut self) -> Option<Arc<Screen>> {
         None
     }
+    /// Have a further step of the running call decided, which its approval
+    /// did not cover: a call of `tool` with `arguments` that the step
+    /// amounts to — a `web_fetch` of the address a redirect names (see
+    /// [`crate::permissions::redirect`]). It is decided as a call of the
+    /// model's would be, by whoever decides those: hooks, the permission
+    /// rules and the mode, the approval reviewer, the user at the prompt,
+    /// a subagent's parent.
+    fn onward(&mut self, _tool: &str, _arguments: &str) -> Decided {
+        None
+    }
 }
+
+/// What came of putting a further step of a running call to whoever decides
+/// ([`Escort::onward`]). `Some(Ok)` holds the arguments to go on with — the
+/// ones given, or what a hook made of them; `Some(Err)` the refusal, worded
+/// as the result of a refused call. `None` when there is nobody to put it
+/// to: the tool then stops short of the step.
+pub type Decided = Option<Result<String, String>>;
 
 /// A `filter_entry` predicate for a directory tool's walk of the project:
 /// what [`spill::keep_in_walk`] keeps, less what `screen` hides. The walk's

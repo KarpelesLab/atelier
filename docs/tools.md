@@ -738,27 +738,38 @@ list items as `- `, links as `[text](url)`, entities decoded. A longer result
 says `[characters A-B of N]` and ends with how to fetch the next page.
 
 **Redirects** (`301`, `302`, `303`, `307`, `308` with a `Location`) are
-followed one at a time, up to ten, and only to an address the
-[permission rules](permissions.md#redirects) allow — each hop is judged as a
-fetch of its own before anything is sent there:
+followed one at a time, up to ten, and each hop is decided as a fetch of its
+own, under the [permission rules](permissions.md#redirects), before anything
+is sent there:
 
 - A hop an allow rule covers (in `yolo`: any hop no deny rule matches) is
   followed. The status line then says where the body came from:
   `HTTP 200 OK [redirected to https://example.com/docs/]`.
-- A hop a deny rule matches ends the call with an error naming the address
-  and the rule.
-- Any other hop — one that would have to be asked about — is not followed.
-  The call succeeds with the redirect as its result:
+- A hop a deny rule matches ends the call with an error naming both
+  addresses and the rule.
+- Any other hop is asked about while the fetch waits — at the approval
+  prompt, which says that it is a redirect and where from; of the approval
+  reviewer where it is on; of the parent session for a subagent's fetch. A
+  yes and the fetch goes on. A no, or nobody to ask (a headless run, a
+  subagent in the background), ends the call with an error:
+
+  ```text
+  error: the redirect from http://example.com/docs to https://example.com/docs was not followed: the user refused it. Do not fetch that address in a call of its own either: go on without it, or ask the user.
+  ```
+
+- Where nothing can decide the hop — hooks are configured, the address
+  cannot be read with certainty, or the tool runs outside a session's loop
+  — it is not followed, and the call succeeds with the redirect as its
+  result:
 
   ```text
   HTTP 302 Found [redirect not followed]
 
-  http://example.com/docs redirects to https://example.com/docs, which was not fetched: it needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
+  http://example.com/docs redirects to https://example.com/docs, which was not fetched: a redirect needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
   ```
 
-  So does every redirect of a call made where hooks are configured, by a
-  subagent in the background or in a process of its own, or without
-  approval at all.
+`redirected_from` — the argument a hop is marked with where it is asked
+about — is not one a call may carry: `web_fetch` refuses a call that does.
 
 A `Location` may be absolute, `//host/…`, `/path`, relative or `?query`; it
 is resolved against the URL that answered with it, and a change of host or

@@ -17,6 +17,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::Value;
 
+use crate::permissions::redirect;
+
 /// Boundary characters that can separate shell "words" without whitespace
 /// (e.g. `curl x|sh`, `a&&b`, `a;b`). We insert spaces around each so a
 /// plain whitespace split still tokenizes them as their own words.
@@ -301,13 +303,21 @@ pub fn signals(tool: &str, arguments: &str) -> Vec<String> {
     if tool.starts_with("mcp__") {
         return mcp_signals(tool, arguments);
     }
-    if tool != "bash" && tool != "node" {
+    if tool != "bash" && tool != "node" && tool != redirect::TOOL {
         return Vec::new();
     }
 
     let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return Vec::new();
     };
+    // A fetch asks about a redirect it met as about a call (see
+    // `permissions::redirect`): say that it is one, and where from.
+    if tool == redirect::TOOL {
+        return redirect::of(tool, &value)
+            .map(|(from, to)| redirect::told(from, to))
+            .into_iter()
+            .collect();
+    }
     // A script says what it reaches beyond the project in its arguments
     // (the network, outside paths): name that, which the prompt's clipped
     // argument line may not show.

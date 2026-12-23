@@ -3316,27 +3316,8 @@ impl ToolRunner<'_> {
         runs: Runs,
         ui: &mut dyn Ui,
     ) -> Result<(), String> {
-        // A subagent's calls are decided by its parent — its rules, its
-        // user (see `subagent`). A tool the child was not given needs no
-        // decision: running it fails as unknown.
-        if let Some(parent) = self.parent {
-            return match self.tools.get(name) {
-                Some(_) => parent.approve(name, arguments),
-                None => Ok(()),
-            };
-        }
-        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-        let tool = self.tools.get(name);
-        let req = crate::permissions::Request {
-            tool: name,
-            arguments,
-            needs_approval: tool.is_some_and(|t| t.requires_approval_in(&args, self.root)),
-            // A name the registry does not know never runs (`exec` says so).
-            mutates: tool.is_some_and(|t| t.mutates(&args)),
-            hook_allowed,
-            hooks: Some(self.hooks),
-        };
-        self.decide(req, runs, ui)
+        self.decider()
+            .approve_as(name, arguments, hook_allowed, runs, ui)
     }
 
     /// Put `req` to the permission rules, the mode and — where they come
@@ -3348,14 +3329,7 @@ impl ToolRunner<'_> {
         runs: Runs,
         ui: &mut dyn Ui,
     ) -> Result<(), String> {
-        use crate::permissions::approve;
-        let (settings, root, mode, trust) = (&mut *self.settings, self.root, self.mode, self.trust);
-        match &mut self.reach {
-            Some(reach) => {
-                reach.host(|host| approve(settings, root, mode, req, runs, trust, Some(host), ui))
-            }
-            None => approve(settings, root, mode, req, runs, trust, None, ui),
-        }
+        self.decider().decide(req, runs, ui)
     }
 
     /// What the permission rules keep out of a call of `name` this runner
@@ -3433,13 +3407,26 @@ impl ToolRunner<'_> {
             .coord
             .and_then(|c| coord::locks::edit_note(c, name, &args, self.root));
         let observe = self.observe_call(name, &args);
+        let screen = self.screen(name, &args);
+        // By field, not through `decider`: the call holds the read
+        // tracking meanwhile.
         let mut escort = Lent {
-            screen: self.screen(name, &args),
+            screen,
             ui: &mut *ui,
+            decider: Decider {
+                tools: self.tools,
+                root: self.root,
+                settings: &mut *self.settings,
+                mode: self.mode,
+                hooks: self.hooks,
+                trust: self.trust,
+                parent: self.parent,
+                reach: &mut self.reach,
+            },
         };
         let mut ctx = ToolCtx {
             project_root: self.root,
-            fstate: self.fstate,
+            fstate: &mut *self.fstate,
             approved: true,
         };
         // `bash` is the other tool that needs the interface, when it is one
@@ -3494,20 +3481,138 @@ impl ToolRunner<'_> {
     }
 }
 
-/// What a call this runner runs has of the session (see
-/// [`Escort`](crate::tools::Escort)).
-struct Lent<'a> {
-    ui: &'a mut dyn Ui,
-    /// What the rules keep out of the call, worked out as it started.
-    screen: Option<Arc<Screen>>,
+/// What decides a call: the parts of a [`ToolRunner`] that the permission
+/// rules, the mode and whoever is asked need. They are apart from the
+/// runner's read tracking, which a call holds while it runs — so that a
+/// running call can have a further step of its own decided
+/// ([`Escort::onward`](crate::tools::Escort::onward)).
+struct Decider<'r, 'a> {
+    tools: &'a ToolRegistry,
+    root: &'a std::path::Path,
+    settings: &'r mut Settings,
+    mode: Mode,
+    hooks: &'a Hooks,
+    trust: &'a Trust,
+    parent: Option<&'a subagent::Link>,
+    reach: &'r mut Option<approvals::Reach<'a>>,
 }
 
-impl crate::tools::Escort for Lent<'_> {
+impl<'a> ToolRunner<'a> {
+    /// What decides this runner's calls.
+    fn decider(&mut self) -> Decider<'_, 'a> {
+        Decider {
+            tools: self.tools,
+            root: self.root,
+            settings: &mut *self.settings,
+            mode: self.mode,
+            hooks: self.hooks,
+            trust: self.trust,
+            parent: self.parent,
+            reach: &mut self.reach,
+        }
+    }
+}
+
+impl Decider<'_, '_> {
+    /// [`ToolRunner::approve_as`].
+    fn approve_as(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        hook_allowed: bool,
+        runs: Runs,
+        ui: &mut dyn Ui,
+    ) -> Result<(), String> {
+        // A subagent's calls are decided by its parent — its rules, its
+        // user (see `subagent`). A tool the child was not given needs no
+        // decision: running it fails as unknown.
+        if let Some(parent) = self.parent {
+            return match self.tools.get(name) {
+                Some(_) => parent.approve(name, arguments),
+                None => Ok(()),
+            };
+        }
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let tool = self.tools.get(name);
+        let req = crate::permissions::Request {
+            tool: name,
+            arguments,
+            needs_approval: tool.is_some_and(|t| t.requires_approval_in(&args, self.root)),
+            // A name the registry does not know never runs (`exec` says so).
+            mutates: tool.is_some_and(|t| t.mutates(&args)),
+            hook_allowed,
+            hooks: Some(self.hooks),
+        };
+        self.decide(req, runs, ui)
+    }
+
+    /// [`ToolRunner::decide`].
+    fn decide(
+        &mut self,
+        req: crate::permissions::Request,
+        runs: Runs,
+        ui: &mut dyn Ui,
+    ) -> Result<(), String> {
+        use crate::permissions::approve;
+        let (settings, root, mode, trust) = (&mut *self.settings, self.root, self.mode, self.trust);
+        match &mut *self.reach {
+            Some(reach) => {
+                reach.host(|host| approve(settings, root, mode, req, runs, trust, Some(host), ui))
+            }
+            None => approve(settings, root, mode, req, runs, trust, None, ui),
+        }
+    }
+
+    /// Decide a further step of a call that is running: the call of
+    /// `name` with `arguments` that it amounts to (see
+    /// [`Escort::onward`](crate::tools::Escort::onward)). It is decided as
+    /// a call of the model's is — here, or by the parent of a subagent —
+    /// and never run as one: the call that asked goes on by itself.
+    fn onward(&mut self, name: &str, arguments: &str, ui: &mut dyn Ui) -> crate::tools::Decided {
+        // A `pre_tool` hook may have a say on a call, and sees one only
+        // as it is made: where hooks are configured, the step is not taken
+        // here.
+        if self.hooks.counts() != (0, 0) {
+            return None;
+        }
+        let decided = self.approve_as(name, arguments, false, Runs::Here, ui);
+        Some(match decided {
+            Ok(()) => Ok(arguments.to_string()),
+            // The prompt's no where there is no prompt: nobody said it.
+            Err(no) if no == crate::permissions::DENIED && ui.unattended() => {
+                Err(NOBODY_FOR_A_STEP.to_string())
+            }
+            Err(no) => Err(no),
+        })
+    }
+}
+
+/// Why a step of a running call that needs asking about is refused where
+/// nobody can be asked (a headless run).
+const NOBODY_FOR_A_STEP: &str = "error: it needs the user's approval, and nobody can be asked \
+                                 here. It goes ahead only where a permission rule, a hook or \
+                                 the approval reviewer allows it: go on without it, and say \
+                                 what you needed.";
+
+/// What a call this runner runs has of the session (see
+/// [`Escort`](crate::tools::Escort)).
+struct Lent<'r, 'a> {
+    ui: &'r mut dyn Ui,
+    /// What the rules keep out of the call, worked out as it started.
+    screen: Option<Arc<Screen>>,
+    /// What decides a further step of it.
+    decider: Decider<'r, 'a>,
+}
+
+impl crate::tools::Escort for Lent<'_, '_> {
     fn stopped(&mut self) -> bool {
         self.ui.interrupted()
     }
     fn screen(&mut self) -> Option<Arc<Screen>> {
         self.screen.clone()
+    }
+    fn onward(&mut self, tool: &str, arguments: &str) -> crate::tools::Decided {
+        self.decider.onward(tool, arguments, self.ui)
     }
 }
 
@@ -3524,6 +3629,12 @@ impl claude::ToolHost for ToolRunner<'_> {
             hooks: Some(self.hooks),
             ..req
         };
+        // The mark of a redirect is `web_fetch`'s own to write: the CLI's
+        // fetch is not decided as one for carrying it.
+        let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
+        if crate::permissions::redirect::marked(req.tool, &args) {
+            return Err(crate::permissions::redirect::FORGED.to_string());
+        }
         // The CLI runs the call, and leaves nothing out of a search.
         self.decide(req, Runs::Elsewhere, ui)
     }
@@ -4397,6 +4508,238 @@ mod tests {
             trust::testing::open(&root),
         );
         (session, root)
+    }
+
+    use serde_json::json;
+
+    /// A local server whose `/start` answers with a redirect to `location`
+    /// (`{me}` in it being the server's own `host:port`) and whose every
+    /// other path is a page saying which it is: its base URL, and the
+    /// paths it was asked for.
+    pub(super) fn redirecting(location: &str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = listener.local_addr().unwrap().to_string();
+        let location = location.replace("{me}", &me);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(64).flatten() {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                let response = match path.as_str() {
+                    "/start" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    ),
+                    _ => {
+                        let body = format!("landed on {path}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                seen.lock().unwrap().push(path);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{me}"), asked)
+    }
+
+    /// A [`Ui`] that answers the approval prompts from a script (past its
+    /// end: no) and keeps what it was asked and told.
+    #[derive(Default)]
+    pub(super) struct Prompted {
+        pub(super) answers: VecDeque<Approval>,
+        /// The calls put to the user: tool and arguments.
+        pub(super) prompts: Vec<(String, Value)>,
+        pub(super) infos: Vec<String>,
+        /// Nobody is there to answer (a headless run).
+        pub(super) absent: bool,
+    }
+
+    impl Prompted {
+        /// One that answers the prompts in turn: `y`es, `n`o, `a`lways.
+        pub(super) fn answering(answers: &str) -> Self {
+            let answer = |c| match c {
+                'y' => Approval::Once,
+                'a' => Approval::Always,
+                _ => Approval::Deny,
+            };
+            Prompted {
+                answers: answers.chars().map(answer).collect(),
+                ..Prompted::default()
+            }
+        }
+    }
+
+    impl Ui for Prompted {
+        fn reasoning(&mut self, _: &str) {}
+        fn content(&mut self, _: &str) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &str, _: bool) {}
+        fn info(&mut self, text: &str) {
+            self.infos.push(text.to_string());
+        }
+        fn ask_approval(&mut self, tool: &str, arguments: &str) -> Approval {
+            let arguments = serde_json::from_str(arguments).unwrap_or(Value::Null);
+            self.prompts.push((tool.to_string(), arguments));
+            self.answers.pop_front().unwrap_or(Approval::Deny)
+        }
+        fn unattended(&mut self) -> bool {
+            self.absent
+        }
+        fn notice(&mut self, _: &str) {}
+    }
+
+    /// A `web_fetch` of `url`, as the loop makes a call: decided, then run.
+    fn fetch(session: &mut Session, url: &str, ui: &mut Prompted) -> String {
+        let call = json!({ "url": url }).to_string();
+        let approved = session
+            .runner()
+            .approve_hooked("web_fetch", &call, false, ui);
+        match approved {
+            Ok(()) => session.runner().exec_json("web_fetch", &call, ui).0.text,
+            Err(refusal) => refusal,
+        }
+    }
+
+    /// The approval of a fetch is for the URL it names. Where the server
+    /// sends it on is decided while the fetch waits, as a fetch of that
+    /// address would be: by the rules, and by the user where they ask.
+    #[test]
+    fn a_redirect_is_decided_inside_the_fetch_that_met_it() {
+        let (base, asked) = redirecting("/next");
+        let (start, next) = (format!("{base}/start"), format!("{base}/next"));
+        let landed = format!("HTTP 200 OK [redirected to {next}]\n\nlanded on /next");
+        let (mut session, root) = scratch_session("hop");
+        session.set_mode(Mode::AutoEdit);
+
+        // No rule: the call is asked about, and then its redirect — as the
+        // fetch it amounts to, marked as a redirect and said to be one.
+        let mut ui = Prompted::answering("yy");
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        assert_eq!(
+            ui.prompts,
+            [
+                ("web_fetch".to_string(), json!({ "url": start })),
+                (
+                    "web_fetch".to_string(),
+                    json!({ "url": next, "redirected_from": start })
+                ),
+            ]
+        );
+        assert_eq!(
+            ui.infos,
+            [format!(
+                "⚠ a redirect met by a fetch that was approved: {start} redirects to {next}"
+            )]
+        );
+        assert_eq!(*asked.lock().unwrap(), ["/start", "/next"]);
+
+        // A no to the redirect ends the fetch, and the address is not asked.
+        let mut ui = Prompted::answering("yn");
+        assert_eq!(
+            fetch(&mut session, &start, &mut ui),
+            format!(
+                "error: the redirect from {start} to {next} was not followed: the user refused \
+                 it. Do not fetch that address in a call of its own either: go on without it, \
+                 or ask the user."
+            )
+        );
+        assert_eq!(asked.lock().unwrap()[2..], ["/start"]);
+
+        // Nobody to ask (a headless run), and a rule for the first address
+        // alone: the redirect is refused, and the result says why.
+        session.settings.permissions.allow = vec!["web_fetch(*/start)".to_string()];
+        let mut ui = Prompted {
+            absent: true,
+            ..Prompted::default()
+        };
+        assert_eq!(
+            fetch(&mut session, &start, &mut ui),
+            format!(
+                "error: the redirect from {start} to {next} was not followed: it needs the \
+                 user's approval, and nobody can be asked here. It goes ahead only where a \
+                 permission rule, a hook or the approval reviewer allows it: go on without it, \
+                 and say what you needed."
+            )
+        );
+        assert_eq!(asked.lock().unwrap()[3..], ["/start"]);
+
+        // "Always" at the redirect saves a rule for its host: from then on
+        // it is followed unasked.
+        let mut ui = Prompted::answering("a");
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        assert_eq!(ui.prompts.len(), 1);
+        assert_eq!(
+            session.settings.permissions.allow,
+            ["web_fetch(*/start)", "web_fetch(domain:127.0.0.1)"]
+        );
+        let mut ui = Prompted::default();
+        assert_eq!(fetch(&mut session, &start, &mut ui), landed);
+        assert!(ui.prompts.is_empty());
+
+        // A deny rule on where it leads: refused by name, in any mode,
+        // whatever allows it.
+        session.settings.permissions.allow = vec!["web_fetch".to_string()];
+        session.settings.permissions.deny = vec!["web_fetch(*/next)".to_string()];
+        let before = asked.lock().unwrap().len();
+        for mode in [Mode::AutoEdit, Mode::Yolo] {
+            session.set_mode(mode);
+            let out = fetch(&mut session, &start, &mut ui);
+            assert!(
+                out.starts_with(&format!(
+                    "error: the redirect from {start} to {next} was not followed: refused by \
+                     the permission rule `web_fetch(*/next)` (project, "
+                )),
+                "{out}"
+            );
+        }
+        assert_eq!(asked.lock().unwrap()[before..], ["/start", "/start"]);
+        assert!(ui.prompts.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A model cannot have a call decided as a redirect by writing the
+    /// mark itself: the tool refuses it, and so does the answer to a CLI
+    /// backend that asks for its own fetch.
+    #[test]
+    fn a_call_cannot_pass_itself_off_as_a_redirect() {
+        let (base, asked) = redirecting("/next");
+        let (mut session, root) = scratch_session("forged-hop");
+        session.set_mode(Mode::Yolo);
+        let forged = json!({
+            "url": format!("{base}/next"),
+            "redirected_from": format!("{base}/start"),
+        })
+        .to_string();
+        let mut ui = Prompted::default();
+        let (out, ok) = session.runner().exec_json("web_fetch", &forged, &mut ui);
+        assert!(!ok);
+        assert_eq!(out.text, crate::permissions::redirect::FORGED);
+        let theirs = crate::permissions::Request {
+            tool: "web_fetch",
+            arguments: &forged,
+            needs_approval: true,
+            mutates: false,
+            hook_allowed: false,
+            hooks: None,
+        };
+        let answered = claude::ToolHost::permit(&mut session.runner(), theirs, &mut ui);
+        assert_eq!(answered.unwrap_err(), crate::permissions::redirect::FORGED);
+        assert!(asked.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A search the session runs is not refused for what a deny rule names

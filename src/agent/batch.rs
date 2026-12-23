@@ -78,7 +78,7 @@ use super::{Session, Ui};
 use crate::permissions::screen::Screen;
 use crate::provider::ToolCall;
 use crate::settings::Defaults;
-use crate::tools::{Escort, FileState, Tool, ToolCtx, ToolOutput};
+use crate::tools::{Decided, Escort, FileState, Tool, ToolCtx, ToolOutput};
 
 /// The tools whose calls may run at the same time, when the call changes
 /// nothing. A list of names rather than "whatever does not mutate": that
@@ -145,16 +145,44 @@ type Outcome = std::thread::Result<(ToolOutput, bool, FileState)>;
 /// arguments and its screen.
 type Job<'a> = (usize, &'a dyn Tool, &'a str, Option<Arc<Screen>>);
 
-/// What a call that runs with the others has of the session (see
-/// [`Escort`]): what was worked out for it on the loop's thread before it
-/// started. It cannot be stopped, so it is never told to.
-struct Apart {
-    screen: Option<Arc<Screen>>,
+/// What a worker thread tells the loop's.
+enum Word {
+    /// The call at this place of the batch is over.
+    Done(usize, Box<Outcome>),
+    /// A running call has a further step to be decided ([`Escort::onward`]):
+    /// the call it amounts to, and where the answer goes. The loop's thread
+    /// decides — it has the session, and the interface to ask through —
+    /// while the call waits.
+    Onward {
+        tool: String,
+        arguments: String,
+        answer: mpsc::Sender<Decided>,
+    },
 }
 
-impl Escort for Apart {
+/// What a call that runs with the others has of the session (see
+/// [`Escort`]): what was worked out for it on the loop's thread before it
+/// started, and the way back to that thread. It cannot be stopped, so it is
+/// never told to.
+struct Apart<'a> {
+    screen: Option<Arc<Screen>>,
+    to_loop: &'a mpsc::Sender<Word>,
+}
+
+impl Escort for Apart<'_> {
     fn screen(&mut self) -> Option<Arc<Screen>> {
         self.screen.clone()
+    }
+    fn onward(&mut self, tool: &str, arguments: &str) -> Decided {
+        let (answer, decided) = mpsc::channel();
+        let asked = Word::Onward {
+            tool: tool.to_string(),
+            arguments: arguments.to_string(),
+            answer,
+        };
+        // No loop to ask is nobody to ask.
+        self.to_loop.send(asked).ok()?;
+        decided.recv().ok()?
     }
 }
 
@@ -165,6 +193,7 @@ fn run(
     root: &Path,
     arguments: &str,
     screen: Option<Arc<Screen>>,
+    to_loop: &mpsc::Sender<Word>,
 ) -> (ToolOutput, bool, FileState) {
     let mut reads = FileState::new();
     let args = if arguments.trim().is_empty() {
@@ -179,7 +208,7 @@ fn run(
                 fstate: &mut reads,
                 approved: true,
             };
-            tool.call_escorted(&mut ctx, args, &mut Apart { screen })
+            tool.call_escorted(&mut ctx, args, &mut Apart { screen, to_loop })
                 .map_err(|e| format!("error: {e:#}"))
         }
         Err(e) => Err(format!("error: invalid arguments JSON: {e}")),
@@ -254,8 +283,11 @@ impl Session {
             }
         }
 
-        // Step 2: the approved calls, at the same time.
-        let (tools, root) = (&self.tools, self.root.as_path());
+        // Step 2: the approved calls, at the same time. The runner stays
+        // at hand on this thread: a running call may have a further step to
+        // be decided (a redirect).
+        let mut runner = self.runner();
+        let (tools, root) = (runner.tools, runner.root);
         let jobs: Vec<Job> = plans
             .iter()
             .enumerate()
@@ -286,9 +318,10 @@ impl Session {
                         }
                         // A tool that panics costs its own result, not the
                         // calls queued behind it on this thread.
-                        let outcome =
-                            catch_unwind(AssertUnwindSafe(|| run(*tool, root, arguments, screen)));
-                        let _ = done.send((index, outcome));
+                        let outcome = catch_unwind(AssertUnwindSafe(|| {
+                            run(*tool, root, arguments, screen, &done)
+                        }));
+                        let _ = done.send(Word::Done(index, Box::new(outcome)));
                     }
                 });
             }
@@ -297,7 +330,21 @@ impl Session {
             drop(done);
             loop {
                 match inbox.recv_timeout(POLL) {
-                    Ok((index, outcome)) => outcomes[index] = Some(outcome),
+                    Ok(Word::Done(index, outcome)) => outcomes[index] = Some(*outcome),
+                    Ok(Word::Onward {
+                        tool,
+                        arguments,
+                        answer,
+                    }) => {
+                        // Nothing is asked about on behalf of a turn that
+                        // is being stopped.
+                        let decided = if stop.load(Ordering::Relaxed) || ui.interrupted() {
+                            Some(Err(NOT_RUN.to_string()))
+                        } else {
+                            runner.decider().onward(&tool, &arguments, ui)
+                        };
+                        let _ = answer.send(decided);
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -639,6 +686,48 @@ mod tests {
             results[2]
         );
         assert!(results[3].contains("needle"), "{}", results[3]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fetch that runs with others has its redirect decided on the
+    /// loop's thread, through the same prompt, while it waits.
+    #[test]
+    fn a_redirect_met_in_a_batch_is_put_to_the_user() {
+        let (base, asked) = crate::agent::tests::redirecting("/next");
+        let (start, next) = (format!("{base}/start"), format!("{base}/next"));
+        let (mut session, root) = session("hops", builtin_registry());
+        let calls = [
+            call(0, "web_fetch", json!({ "url": start })),
+            call(1, "web_fetch", json!({ "url": start })),
+        ];
+        // Yes to both calls, then yes to one redirect and no to the other.
+        let mut ui = Rec {
+            answers: [true, true, true, false].into(),
+            ..Rec::default()
+        };
+        let mut results = run_batch(&mut session, &calls, &mut ui);
+        assert_eq!(results.len(), 2, "{results:?}");
+        results.sort();
+        assert_eq!(
+            results,
+            [
+                format!("HTTP 200 OK [redirected to {next}]\n\nlanded on /next"),
+                format!(
+                    "error: the redirect from {start} to {next} was not followed: the user \
+                     refused it. Do not fetch that address in a call of its own either: go on \
+                     without it, or ask the user."
+                ),
+            ]
+        );
+        assert_eq!(
+            ui.events.iter().filter(|e| *e == "ask web_fetch").count(),
+            4,
+            "{:?}",
+            ui.events
+        );
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, ["/next", "/start", "/start"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -78,8 +78,8 @@
 //!
 //! - **`web_fetch`** — the URL: `domain:example.com` matches that host and its
 //!   subdomains; anything else is a `*` glob over the whole URL. A redirect
-//!   the fetch meets is judged as a fetch of the address it names, before
-//!   it is followed (see [`redirect`]).
+//!   the fetch meets is decided as a fetch of the address it names, before
+//!   it is followed and while the fetch waits (see [`redirect`]).
 //!
 //! - **anything else** (MCP tools, `node`, …) — the arguments as compact JSON
 //!   (object keys sorted), with `*` matching any run of characters.
@@ -1575,35 +1575,6 @@ fn approve_under(
     ui: &mut dyn Ui,
     runs: Runs,
 ) -> Result<(), String> {
-    // An approved fetch leaves what it was approved under for the tool,
-    // which judges the redirects it meets by it (see [`redirect`]).
-    let fetch = redirect::subject(&req);
-    let mut saved = Vec::new();
-    let approved = approve_call(
-        policy, settings, root, mode, req, trust, host, ui, &mut saved, runs,
-    );
-    if let (Ok(()), Some(fetch)) = (&approved, fetch) {
-        // "Always" saved a rule: it is in force for this very call too.
-        let policy = policy.with_allow(&saved).unwrap_or_else(|| policy.clone());
-        redirect::clear(fetch, policy, mode, root, ui.unattended());
-    }
-    approved
-}
-
-/// [`approve_with`], telling in `saved` which allow rules an "always" added.
-#[allow(clippy::too_many_arguments)]
-fn approve_call(
-    policy: &Policy,
-    settings: &mut Settings,
-    root: &Path,
-    mode: Mode,
-    req: Request,
-    trust: &Trust,
-    host: Option<&mut reviewer::Host>,
-    ui: &mut dyn Ui,
-    saved: &mut Vec<String>,
-    runs: Runs,
-) -> Result<(), String> {
     let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
     let (ruling, verdict) = judge_as(policy, mode, &req, &args, root, runs);
     match ruling {
@@ -1680,7 +1651,7 @@ fn approve_call(
         }
         .unwrap_or_else(|| Err(DENIED.to_string())),
         Approval::Always => {
-            *saved = remember(policy, settings, root, trust, &verdict, req.tool, &args, ui);
+            remember(policy, settings, root, trust, &verdict, req.tool, &args, ui);
             Ok(())
         }
     }
@@ -1740,6 +1711,21 @@ fn reviewed(
 /// could not be followed, the mode, or the tool's own default.
 fn why_asked(req: &Request, verdict: &Verdict, mode: Mode) -> String {
     let tool = req.tool;
+    let why = why_this_asks(req, verdict, mode);
+    // A redirect is not a call the model chose to make: say what it is.
+    let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
+    match redirect::of(tool, &args) {
+        Some((from, to)) => format!(
+            "this is not a call the agent wrote but {}; and {why}",
+            redirect::told(from, to)
+        ),
+        None => why,
+    }
+}
+
+/// [`why_asked`], of the call as a call.
+fn why_this_asks(req: &Request, verdict: &Verdict, mode: Mode) -> String {
+    let tool = req.tool;
     match &verdict.by {
         Some(by) => {
             let mut why = format!("the permission rule `{}` asks before this runs", by.rule);
@@ -1775,7 +1761,7 @@ pub fn approve_unattended(
 ) -> Result<(), String> {
     let args: Value = serde_json::from_str(req.arguments).unwrap_or(Value::Null);
     let (ruling, verdict) = judge(policy, mode, req, &args, root);
-    let approved = match ruling {
+    match ruling {
         Ruling::Run => Ok(()),
         Ruling::Denied => Err(deny_refusal(&verdict, root)),
         Ruling::Planning => Err(plan_refusal(policy, mode, req.tool, &args, root)),
@@ -1785,16 +1771,11 @@ pub fn approve_unattended(
             .zip(host)
             .and_then(|(setup, host)| reviewed(setup, host, req, &verdict, root, mode, show))
             .unwrap_or_else(|| Err(nobody.to_string())),
-    };
-    // As in [`approve_with`]: what an approved fetch's redirects go by.
-    if let (Ok(()), Some(fetch)) = (&approved, redirect::subject(req)) {
-        redirect::clear(fetch, policy.clone(), mode, root, true);
     }
-    approved
 }
 
 /// "Always": save the rules that let this call through, and say which — or
-/// say that none fits and the call ran once. The rules saved, if any.
+/// say that none fits and the call ran once.
 #[allow(clippy::too_many_arguments)]
 fn remember(
     policy: &Policy,
@@ -1805,14 +1786,14 @@ fn remember(
     tool: &str,
     args: &Value,
     ui: &mut dyn Ui,
-) -> Vec<String> {
+) {
     if let Some(by) = &verdict.by {
         // An allow rule would lose to the ask rule that prompted.
         ui.info(&format!(
             "allowed once: the rule `{}` asks every time (remove it to stop the prompt)",
             by.rule
         ));
-        return Vec::new();
+        return;
     }
     let mut rules = policy.propose(tool, args, root);
     // Against the rules in force: in an untrusted project the file may
@@ -1828,7 +1809,7 @@ fn remember(
             "allowed once: no narrow rule fits this call (to always allow it, add a rule to \
              [permissions] allow in atelier.toml)",
         );
-        return Vec::new();
+        return;
     }
     for rule in &rules {
         if !settings.permissions.allow.contains(rule) {
@@ -1848,7 +1829,6 @@ fn remember(
     for rule in &rules {
         ui.info(&format!("always allow: `{rule}` ({saved})"));
     }
-    rules
 }
 
 const USAGE: &str = "usage: atelier permissions check [--mode <mode>] -- <command…>\n       \
@@ -4038,164 +4018,213 @@ mod tests {
         assert_eq!(ui.asked, 0);
     }
 
-    // ── the redirects of an approved fetch ──────────────────────────────
+    // ── a redirect, decided as the fetch it amounts to ──────────────────
 
-    /// A local server whose `/start` redirects to `/next`, which is a
-    /// page: its address, and what it was asked.
-    fn redirecting() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().take(16).flatten() {
-                let mut request = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buf) {
-                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
-                        _ => break,
-                    }
-                }
-                let text = String::from_utf8_lossy(&request);
-                let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
-                let response = match path.as_str() {
-                    "/start" => {
-                        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\
-                                 Connection: close\r\n\r\n"
-                    }
-                    _ => {
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\
-                          Connection: close\r\n\r\nlanded"
-                    }
-                };
-                seen.lock().unwrap().push(path);
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        (base, asked)
+    /// The call a redirect from `https://start.test/a` to `to` amounts to.
+    fn hop(to: &str) -> Value {
+        let from = "https://start.test/a";
+        let hop = redirect::hop(&json!({ "url": from }), from, to, "GET");
+        serde_json::from_str(&hop).unwrap()
     }
 
-    /// Run the `web_fetch` a gate has just approved, as the loop would.
-    fn fetch_approved(gate: &Gate, url: &str) -> String {
-        let registry = tools::builtin_registry();
-        let tool = registry.get("web_fetch").expect("web_fetch");
-        let mut fstate = tools::FileState::new();
-        let mut ctx = tools::ToolCtx {
-            project_root: &gate.dir,
-            fstate: &mut fstate,
-            approved: true,
+    /// A redirect is put to the rules as a fetch of the address it names
+    /// (see [`redirect`]), and whoever is asked about it is told what it
+    /// is.
+    #[test]
+    fn a_redirect_is_decided_as_a_fetch_of_where_it_leads() {
+        let rules = perms(
+            &[
+                "web_fetch(domain:docs.test)",
+                "web_fetch(https://cdn.test/*)",
+            ],
+            &["web_fetch(domain:login.docs.test)"],
+            &["web_fetch(domain:evil.test)", "web_fetch(http://*)"],
+        );
+        let mut gate = Gate::new("hop", rules);
+        let mut ui = Scripted::new(|| Approval::Once);
+        // An allow rule covers it: followed, and nobody is asked.
+        for to in [
+            "https://docs.test/next",
+            "https://api.docs.test/v2",
+            "https://cdn.test/a.js",
+        ] {
+            assert_eq!(
+                gate.call("web_fetch", hop(to), true, &mut ui),
+                Ok(()),
+                "{to}"
+            );
+        }
+        // A deny rule: refused by name, whatever allows the address. A
+        // change of scheme is a change of URL: `https` to `http` lands on
+        // one here, though the host is an allowed one.
+        for (to, rule) in [
+            ("https://evil.test/x", "`web_fetch(domain:evil.test)`"),
+            ("http://docs.test/next", "`web_fetch(http://*)`"),
+        ] {
+            let err = gate.call("web_fetch", hop(to), true, &mut ui).unwrap_err();
+            assert!(
+                err.starts_with(&format!("error: refused by the permission rule {rule}")),
+                "{err}"
+            );
+        }
+        assert_eq!((ui.asked, ui.infos.len()), (0, 0));
+        // No rule: asked — and told that this is a redirect, and where from.
+        let elsewhere = hop("https://elsewhere.test/");
+        assert_eq!(
+            gate.call("web_fetch", elsewhere.clone(), true, &mut ui),
+            Ok(())
+        );
+        assert_eq!(ui.asked, 1);
+        assert_eq!(
+            ui.infos,
+            [
+                "⚠ a redirect met by a fetch that was approved: https://start.test/a redirects \
+                 to https://elsewhere.test/"
+            ]
+        );
+        // An ask rule: named, and it beats the allow rule next to it.
+        ui.infos.clear();
+        let login = hop("https://login.docs.test/sso");
+        assert_eq!(gate.call("web_fetch", login, true, &mut ui), Ok(()));
+        assert_eq!(ui.asked, 2);
+        assert_eq!(
+            ui.infos[0],
+            "the rule `web_fetch(domain:login.docs.test)` asks before this runs"
+        );
+        assert!(
+            ui.infos[1].starts_with("⚠ a redirect met by a fetch"),
+            "{:?}",
+            ui.infos
+        );
+        // A no is the prompt's no.
+        let mut no = Scripted::new(|| Approval::Deny);
+        let refused = gate.call("web_fetch", elsewhere.clone(), true, &mut no);
+        assert_eq!(refused.unwrap_err(), DENIED);
+        // "Always" saves a rule for the host the redirect leads to: the
+        // next one there is followed unasked.
+        let mut always = Scripted::new(|| Approval::Always);
+        assert_eq!(
+            gate.call("web_fetch", elsewhere.clone(), true, &mut always),
+            Ok(())
+        );
+        assert_eq!(
+            gate.settings.permissions.allow.last().unwrap(),
+            "web_fetch(domain:elsewhere.test)"
+        );
+        assert_eq!(gate.call("web_fetch", elsewhere, true, &mut no), Ok(()));
+        assert_eq!(no.asked, 1);
+    }
+
+    #[test]
+    fn the_mode_counts_for_a_redirect_as_for_a_call() {
+        let rules = || {
+            perms(
+                &[],
+                &["web_fetch(domain:ask.test)"],
+                &["web_fetch(domain:evil.test)"],
+            )
         };
-        match tool.call(&mut ctx, json!({ "url": url })) {
-            Ok(out) => out,
-            Err(e) => format!("error: {e:#}"),
+        // `yolo` answers every prompt, and so follows what would ask — and
+        // never what is denied.
+        let mut gate = Gate::new("hop-yolo", rules());
+        gate.mode = Mode::Yolo;
+        let mut ui = Scripted::new(|| Approval::Deny);
+        for to in ["https://anywhere.test/", "https://ask.test/"] {
+            assert_eq!(gate.call("web_fetch", hop(to), true, &mut ui), Ok(()));
+        }
+        assert!(
+            gate.call("web_fetch", hop("https://evil.test/"), true, &mut ui)
+                .is_err()
+        );
+        assert_eq!(ui.asked, 0);
+        // Every other mode asks: a fetch changes nothing, so `plan` has
+        // nothing to add.
+        for mode in [Mode::Plan, Mode::AskEdits, Mode::AutoEdit] {
+            gate.mode = mode;
+            let mut ui = Scripted::new(|| Approval::Once);
+            for to in ["https://anywhere.test/", "https://ask.test/"] {
+                assert_eq!(gate.call("web_fetch", hop(to), true, &mut ui), Ok(()));
+            }
+            assert_eq!(ui.asked, 2, "{mode}");
+            assert!(
+                gate.call("web_fetch", hop("https://evil.test/"), true, &mut ui)
+                    .is_err()
+            );
         }
     }
 
-    /// A session's hooks: `configured` with one, or with none.
-    fn session_hooks(gate: &Gate, configured: bool) -> crate::hooks::Hooks {
-        let hook = crate::settings::HookConfig {
-            event: "post_tool".to_string(),
-            matcher: None,
-            command: "true".to_string(),
-            timeout_secs: None,
-        };
-        let hooks: &[crate::settings::HookConfig] = if configured { &[hook] } else { &[] };
-        crate::hooks::Hooks::load(&gate.dir, hooks, None, crate::trust::State::Trusted)
-    }
-
-    /// The approval of a fetch is for the URL it names: where the server
-    /// sends it on is put to the same rules before the tool goes there.
+    /// Where nobody can be asked — a subagent in the background — a
+    /// redirect that would ask is refused like the call it amounts to, and
+    /// goes to the approval reviewer where there is one, which is told
+    /// what it is looking at.
     #[test]
-    fn an_approved_fetch_follows_only_the_redirects_its_rules_allow() {
-        let (base, asked) = redirecting();
-        let (start, next) = (format!("{base}/start"), format!("{base}/next"));
-        let followed = format!("HTTP 200 OK [redirected to {next}]\n\nlanded");
-        let approve = |gate: &mut Gate, hooked: bool, ui: &mut Scripted| {
-            let hooks = session_hooks(gate, hooked);
-            let args = json!({ "url": start });
-            gate.judged("web_fetch", args, None, Some(&hooks), None, ui)
+    fn with_nobody_to_ask_a_redirect_is_refused_or_reviewed() {
+        let root = Path::new(ROOT);
+        let decide = |policy: &Policy, to: &str, judge: Option<&mut Judge>| {
+            let arguments = hop(to).to_string();
+            let req = Request {
+                tool: "web_fetch",
+                arguments: &arguments,
+                needs_approval: true,
+                mutates: false,
+                hook_allowed: false,
+                hooks: None,
+            };
+            let mode = Mode::AutoEdit;
+            match judge {
+                Some(judge) => {
+                    let mut host = reviewer::Host {
+                        call: &mut |_| judge.answer(),
+                        context: &reviewer::Context::default,
+                        preflight: false,
+                    };
+                    let host = Some(&mut host);
+                    approve_unattended(policy, root, mode, &req, "error: nobody", host, &mut |_| {})
+                }
+                None => {
+                    approve_unattended(policy, root, mode, &req, "error: nobody", None, &mut |_| {})
+                }
+            }
         };
-
-        // An allow rule that covers both: nobody is asked, and it lands.
-        let rule = "web_fetch(domain:127.0.0.1)";
-        let mut gate = Gate::new("redirect-allow", perms(&[rule], &[], &[]));
-        let mut ui = Scripted::new(|| Approval::Deny);
-        assert!(approve(&mut gate, false, &mut ui).is_ok());
-        assert_eq!(fetch_approved(&gate, &start), followed);
-        assert_eq!(ui.asked, 0);
-
-        // Approved once at the prompt — for the URL that was shown. The
-        // one it redirects to was shown to nobody: not fetched.
-        let mut gate = Gate::new("redirect-once", Permissions::default());
-        let mut ui = Scripted::new(|| Approval::Once);
-        assert!(approve(&mut gate, false, &mut ui).is_ok());
-        let out = fetch_approved(&gate, &start);
+        let rules = policy(
+            &["web_fetch(domain:docs.test)"],
+            &[],
+            &["web_fetch(domain:evil.test)"],
+        );
+        assert_eq!(decide(&rules, "https://docs.test/next", None), Ok(()));
         assert_eq!(
-            out,
-            format!(
-                "HTTP 302 Found [redirect not followed]\n\n{start} redirects to {next}, which \
-                 was not fetched: it needs approval of its own. To read it, call web_fetch with \
-                 that URL; that call is approved or refused like any other."
-            )
+            decide(&rules, "https://elsewhere.test/", None).unwrap_err(),
+            "error: nobody"
         );
-        let before = asked.lock().unwrap().len();
-        assert_eq!(asked.lock().unwrap()[before - 1], "/start");
-
-        // "Always" saves a rule for the host, which this very call's
-        // redirects go by as well.
-        let mut ui = Scripted::new(|| Approval::Always);
-        assert!(approve(&mut gate, false, &mut ui).is_ok());
-        assert_eq!(gate.settings.permissions.allow, [rule]);
-        assert_eq!(fetch_approved(&gate, &start), followed);
-
-        // A deny rule on where it leads: refused, by name, in any mode.
-        let rules = perms(&["web_fetch"], &[], &["web_fetch(*/next)"]);
-        let mut gate = Gate::new("redirect-deny", rules);
-        gate.mode = Mode::Yolo;
-        let mut ui = Scripted::new(|| Approval::Deny);
-        assert!(approve(&mut gate, false, &mut ui).is_ok());
-        let before = asked.lock().unwrap().len();
-        let out = fetch_approved(&gate, &start);
-        assert!(
-            out.starts_with(&format!(
-                "error: the redirect from {start} to {next} was refused by the permission rule \
-                 `web_fetch(*/next)` (project, "
-            )),
-            "{out}"
-        );
-        assert_eq!(asked.lock().unwrap()[before..], ["/start"]);
-
-        // Where hooks are configured, a `pre_tool` hook may have a say on
-        // an address, and sees it only as a call: nothing is followed.
-        let mut gate = Gate::new("redirect-hooks", perms(&[rule], &[], &[]));
-        assert!(approve(&mut gate, true, &mut ui).is_ok());
-        let out = fetch_approved(&gate, &start);
-        assert!(out.contains("[redirect not followed]"), "{out}");
-        assert!(out.contains("hooks may have a say on a fetch"), "{out}");
-
-        // A fetch that was refused leaves nothing to go by.
-        let mut gate = Gate::new("redirect-refused", perms(&[], &[], &["web_fetch"]));
-        assert!(approve(&mut gate, false, &mut ui).is_err());
-        assert!(redirect::take(&start).is_none());
-        assert_eq!(ui.asked, 0);
-    }
-
-    /// A subagent in the background has nobody to ask, and hooks its
-    /// approval is not shown: its fetches stop at every redirect, and say
-    /// what the call for the address will come to.
-    #[test]
-    fn an_unattended_fetch_stops_at_its_redirects() {
-        let (base, asked) = redirecting();
-        let (start, next) = (format!("{base}/start"), format!("{base}/next"));
-        let gate = Gate::new("redirect-unattended", Permissions::default());
-        let policy = Policy::new(
-            &perms(&["web_fetch(domain:127.0.0.1)"], &[], &[]),
+        let denied = decide(&rules, "https://evil.test/", None).unwrap_err();
+        assert!(denied.contains("`web_fetch(domain:evil.test)`"), "{denied}");
+        // The reviewer decides what would have been asked — not what a
+        // rule settles.
+        let reviewed = Policy::new(
+            &reviewing(
+                ReviewerWhen::Unattended,
+                &["web_fetch(domain:docs.test)"],
+                &["web_fetch(domain:evil.test)"],
+            ),
             &Permissions::default(),
             None,
         );
-        let arguments = json!({ "url": start }).to_string();
+        let mut judge = Judge::new(ALLOWS);
+        assert_eq!(
+            decide(&reviewed, "https://elsewhere.test/", Some(&mut judge)),
+            Ok(())
+        );
+        assert_eq!(judge.asked, 1);
+        assert!(decide(&reviewed, "https://evil.test/", Some(&mut judge)).is_err());
+        assert_eq!(
+            decide(&reviewed, "https://docs.test/", Some(&mut judge)),
+            Ok(())
+        );
+        assert_eq!(judge.asked, 1);
+        // What it is told of the call: that it is a redirect, and why it
+        // asks.
+        let args = hop("https://elsewhere.test/");
+        let arguments = args.to_string();
         let req = Request {
             tool: "web_fetch",
             arguments: &arguments,
@@ -4204,46 +4233,13 @@ mod tests {
             hook_allowed: false,
             hooks: None,
         };
-        let approved = approve_unattended(
-            &policy,
-            &gate.dir,
-            Mode::AutoEdit,
-            &req,
-            "error: nobody to ask",
-            None,
-            &mut |_| {},
+        let (_, verdict) = judge_as(&rules, Mode::AutoEdit, &req, &args, root, Runs::Child);
+        assert_eq!(
+            why_asked(&req, &verdict, Mode::AutoEdit),
+            "this is not a call the agent wrote but a redirect met by a fetch that was \
+             approved: https://start.test/a redirects to https://elsewhere.test/; and \
+             `web_fetch` asks by default, and no allow rule covers this call"
         );
-        assert!(approved.is_ok());
-        let out = fetch_approved(&gate, &start);
-        assert!(
-            out.starts_with(&format!(
-                "HTTP 302 Found [redirect not followed]\n\n{start} redirects to {next}, which \
-                 was not fetched: hooks may have a say on a fetch"
-            )),
-            "{out}"
-        );
-        assert!(
-            out.ends_with(
-                "Nobody can be asked here: it runs only if a permission rule, a hook or the \
-                 approval reviewer allows it."
-            ),
-            "{out}"
-        );
-        assert_eq!(*asked.lock().unwrap(), ["/start"]);
-
-        // Without a rule for the URL itself there is no fetch at all.
-        let none = Policy::new(&Permissions::default(), &Permissions::default(), None);
-        let refused = approve_unattended(
-            &none,
-            &gate.dir,
-            Mode::AutoEdit,
-            &req,
-            "error: nobody to ask",
-            None,
-            &mut |_| {},
-        );
-        assert_eq!(refused.unwrap_err(), "error: nobody to ask");
-        assert!(redirect::take(&start).is_none());
     }
 
     /// What an MCP call looks like is said above its prompt, as for `bash`.

@@ -7,13 +7,17 @@
 //! # Redirects
 //!
 //! The call was approved for the URL it names. A redirect names another,
-//! so the tool follows redirects itself, one at a time, and puts each
-//! address to the permission rules before going there (see
-//! [`crate::permissions::redirect`], which says what comes of each
-//! answer): one the rules allow is followed, one they deny ends the call
-//! with an error naming the address and the rule, and one that would need
-//! asking ends it with the redirect itself as the result — where it leads,
-//! and that fetching it takes a call of its own.
+//! so the tool follows redirects itself, one at a time, and has each
+//! address decided before going there — as the `web_fetch` call it amounts
+//! to, by whoever decides the calls of the session this one runs in (see
+//! [`crate::permissions::redirect`] and [`Escort::onward`]): one the rules
+//! allow is followed, one that needs asking is asked about while the fetch
+//! waits, and one that is refused — by a deny rule, by whoever was asked, or
+//! because nobody can be — ends the call with an error naming both
+//! addresses and the reason. A call with nobody to turn to (one made
+//! outside a session's loop) stops at its first redirect, with the redirect
+//! itself as the result: where it leads, and that fetching it takes a call
+//! of its own.
 //!
 //! A `Location` is resolved against the URL that answered with it (RFC 3986
 //! §5.2: absolute, `//host/…`, `/path`, relative, `?query`), and what is
@@ -25,8 +29,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use rsurl::{Request, Response};
 use serde_json::{Value, json};
 
-use super::{Tool, ToolCtx, ToolSpec};
-use crate::permissions::redirect::{self, Clearance, Hop};
+use super::{Escort, Tool, ToolCtx, ToolOutput, ToolSpec};
+use crate::permissions::{DENIED, redirect};
 
 /// Default cap on the returned text (in characters), so a large page doesn't
 /// blow up the context window; `offset` pages through the rest.
@@ -57,9 +61,10 @@ impl Tool for WebFetchTool {
             description: "Fetch a URL over HTTP(S) and return its status and body as text. \
                 HTML pages are converted to readable text (links kept as [text](url)); pass \
                 raw=true for the original markup. Long results are cut at max_chars \
-                (default 30000); fetch again with `offset` to read further. A redirect is \
-                followed only to an address the user's permission rules allow; otherwise the \
-                result says where it leads, for you to fetch in a call of its own."
+                (default 30000); fetch again with `offset` to read further. Redirects are \
+                followed: one to an address the user's permission rules do not already allow \
+                is put to the user while the fetch waits, and a refused one ends the call \
+                with an error that says why."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -90,65 +95,86 @@ impl Tool for WebFetchTool {
         }
     }
 
-    fn call(&self, ctx: &mut ToolCtx, args: Value) -> Result<String> {
-        let url = args
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("missing required argument 'url'"))?;
-        let method = args.get("method").and_then(Value::as_str).unwrap_or("GET");
-
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            bail!("url {url:?} must start with http:// or https://");
-        }
-
-        // What the call was approved under, which its redirects go by. A
-        // call nobody approved has none, and follows none.
-        let clearance = ctx.approved.then(|| redirect::take(url)).flatten();
-        let (response, landed) = match fetch(method, url, &args, clearance.as_ref())? {
-            Fetched::Page { response, landed } => (response, landed),
-            Fetched::Halted(told) => return Ok(told),
-        };
-
-        let mut status_line = format!("HTTP {} {}", response.status, response.reason);
-        if let Some(landed) = landed {
-            status_line.push_str(&format!(" [redirected to {}]", shown(&landed)));
-        }
-        let body = response
-            .text()
-            .unwrap_or_else(|_| String::from_utf8_lossy(&response.body).into_owned());
-        let is_html = response
-            .header("content-type")
-            .is_some_and(|t| t.to_ascii_lowercase().contains("html"));
-        let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
-        let text = if is_html && !raw {
-            html_to_text(&body)
-        } else {
-            body
-        };
-
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let max = args
-            .get("max_chars")
-            .and_then(Value::as_u64)
-            .map_or(DEFAULT_MAX_CHARS, |n| n.max(1) as usize);
-        let total = text.chars().count();
-        let page: String = text.chars().skip(offset).take(max).collect();
-        let end = (offset + max).min(total);
-
-        let mut out = status_line;
-        if end < total || offset > 0 {
-            out.push_str(&format!(" [characters {offset}-{end} of {total}]"));
-        }
-        out.push_str("\n\n");
-        out.push_str(&page);
-        if end < total {
-            out.push_str(&format!(
-                "\n[{} more characters: fetch again with offset {end}]",
-                total - end
-            ));
-        }
-        Ok(out)
+    fn call(&self, _ctx: &mut ToolCtx, args: Value) -> Result<String> {
+        // Nobody to put a redirect to.
+        run(&args, None)
     }
+
+    fn call_escorted(
+        &self,
+        ctx: &mut ToolCtx,
+        args: Value,
+        escort: &mut dyn Escort,
+    ) -> Result<ToolOutput> {
+        // A call nobody approved has nobody decide its redirects either.
+        let escort = ctx.approved.then_some(escort);
+        run(&args, escort).map(ToolOutput::text)
+    }
+}
+
+/// The call: fetch what `args` name, and make text of it. A redirect is put
+/// to `escort` before it is followed; without one, none is.
+fn run(args: &Value, escort: Option<&mut dyn Escort>) -> Result<String> {
+    // The mark of a redirect is the tool's to write (see
+    // [`crate::permissions::redirect`]): a call that carries it was
+    // decided as something it is not.
+    if redirect::marked(redirect::TOOL, args) {
+        bail!("{}", redirect::FORGED.trim_start_matches("error: "));
+    }
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing required argument 'url'"))?;
+    let method = args.get("method").and_then(Value::as_str).unwrap_or("GET");
+
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("url {url:?} must start with http:// or https://");
+    }
+
+    let (response, landed) = match fetch(method, url, args, escort)? {
+        Fetched::Page { response, landed } => (response, landed),
+        Fetched::Halted(told) => return Ok(told),
+    };
+
+    let mut status_line = format!("HTTP {} {}", response.status, response.reason);
+    if let Some(landed) = landed {
+        status_line.push_str(&format!(" [redirected to {}]", shown(&landed)));
+    }
+    let body = response
+        .text()
+        .unwrap_or_else(|_| String::from_utf8_lossy(&response.body).into_owned());
+    let is_html = response
+        .header("content-type")
+        .is_some_and(|t| t.to_ascii_lowercase().contains("html"));
+    let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let text = if is_html && !raw {
+        html_to_text(&body)
+    } else {
+        body
+    };
+
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_MAX_CHARS, |n| n.max(1) as usize);
+    let total = text.chars().count();
+    let page: String = text.chars().skip(offset).take(max).collect();
+    let end = (offset + max).min(total);
+
+    let mut out = status_line;
+    if end < total || offset > 0 {
+        out.push_str(&format!(" [characters {offset}-{end} of {total}]"));
+    }
+    out.push_str("\n\n");
+    out.push_str(&page);
+    if end < total {
+        out.push_str(&format!(
+            "\n[{} more characters: fetch again with offset {end}]",
+            total - end
+        ));
+    }
+    Ok(out)
 }
 
 /// How a fetch ended.
@@ -159,29 +185,35 @@ enum Fetched {
         response: Box<Response>,
         landed: Option<String>,
     },
-    /// At a redirect that was not followed: the result that says so.
+    /// At a redirect nobody could decide: the result that says where it
+    /// leads.
     Halted(String),
 }
 
-/// Fetch `url`, following the redirects `clearance` lets it follow.
-fn fetch(method: &str, url: &str, args: &Value, clearance: Option<&Clearance>) -> Result<Fetched> {
+/// Fetch `url`, following the redirects `escort` lets it follow.
+fn fetch(
+    method: &str,
+    url: &str,
+    args: &Value,
+    mut escort: Option<&mut dyn Escort>,
+) -> Result<Fetched> {
     let mut method = method.to_string();
     // Every address this fetch has asked, the last being the current one.
     let mut been = vec![url.to_string()];
     loop {
-        let current = been.last().expect("the URL asked for");
-        let from = shown(current);
-        let response = Request::new(&method, current)
+        let current = been.last().expect("the URL asked for").clone();
+        let from = shown(&current);
+        let response = Request::new(&method, &current)
             .with_context(|| format!("building {method} request for {from:?}"))?
             .follow_redirects(false)
             .send()
             .with_context(|| format!("fetching {from:?}"))?;
         let Some(location) = location(&response) else {
-            let landed = (been.len() > 1).then(|| current.clone());
+            let landed = (been.len() > 1).then_some(current);
             let response = Box::new(response);
             return Ok(Fetched::Page { response, landed });
         };
-        let target = resolve(current, location)
+        let target = resolve(&current, location)
             .map_err(|why| anyhow!("{from} redirects to {location:?}, {why}"))?;
         let to = shown(&target);
         if been.contains(&target) {
@@ -195,43 +227,90 @@ fn fetch(method: &str, url: &str, args: &Value, clearance: Option<&Clearance>) -
                 "too many redirects: gave up after {MAX_REDIRECTS}, at {from} redirecting to {to}"
             );
         }
-        let hop = match clearance {
-            Some(clearance) => clearance.hop(args, &target, client_host(&target).as_deref()),
-            None => Hop::Stop("a redirect needs approval of its own".to_string()),
-        };
-        match hop {
-            Hop::Follow => {}
-            Hop::Stop(why) => {
-                let mut told = format!(
-                    "HTTP {} {} [redirect not followed]\n\n{from} redirects to {to}, which was \
-                     not fetched: {why}. To read it, call web_fetch with that URL; that call is \
-                     approved or refused like any other.",
-                    response.status, response.reason
-                );
-                if clearance.is_some_and(Clearance::unattended) {
-                    told.push_str(
-                        " Nobody can be asked here: it runs only if a permission rule, a hook \
-                         or the approval reviewer allows it.",
-                    );
-                }
-                return Ok(Fetched::Halted(told));
-            }
-            Hop::Refused(rule) => bail!(
-                "the redirect from {from} to {to} was refused by the permission rule {rule}. \
-                 The user has ruled that address out: do not fetch it in another form — take an \
-                 approach the rule does not cover, or ask the user."
-            ),
-        }
         // As a browser has it: `303` turns anything but a `HEAD` into a
         // `GET`, `301` and `302` do so for a `POST`, `307` and `308` keep
         // the method.
         let post = method.eq_ignore_ascii_case("POST");
         let head = method.eq_ignore_ascii_case("HEAD");
-        if (response.status == 303 && !head) || (matches!(response.status, 301 | 302) && post) {
-            method = "GET".to_string();
+        let turned =
+            (response.status == 303 && !head) || (matches!(response.status, 301 | 302) && post);
+        let next = if turned { "GET" } else { method.as_str() };
+        // The redirect as a result: what a fetch says when it goes no
+        // further and the address may still be fetched by a call.
+        let halted = |to: &str, why: &str| {
+            Fetched::Halted(format!(
+                "HTTP {} {} [redirect not followed]\n\n{from} redirects to {to}, which was not \
+                 fetched: {why}. To read it, call web_fetch with that URL; that call is \
+                 approved or refused like any other.",
+                response.status, response.reason
+            ))
+        };
+        // The rules read a host off the URL; so does the client. Where the
+        // two do not agree, a decision on the address would be one on
+        // another than the address fetched.
+        if !redirect::read_alike(&target, client_host(&target).as_deref()) {
+            return Ok(halted(&to, "its address cannot be read with certainty"));
         }
-        been.push(target);
+        // The hop is decided as the call it amounts to.
+        let decided = match &mut escort {
+            Some(escort) => {
+                escort.onward(redirect::TOOL, &redirect::hop(args, &from, &target, next))
+            }
+            None => None,
+        };
+        let approved = match decided {
+            None => return Ok(halted(&to, "a redirect needs approval of its own")),
+            Some(Err(refusal)) => bail!(
+                "the redirect from {from} to {to} was not followed: {}",
+                refused(&refusal)
+            ),
+            Some(Ok(approved)) => approved,
+        };
+        // What was approved is what is fetched: the hop as it was put, or
+        // as a hook rewrote it on the way.
+        let approved: Value = serde_json::from_str(&approved).unwrap_or(Value::Null);
+        let onward = match approved.get("url").and_then(Value::as_str) {
+            Some(url) if url != target => {
+                let rewritten = shown(url);
+                if !(url.starts_with("http://") || url.starts_with("https://"))
+                    || !redirect::read_alike(url, client_host(url).as_deref())
+                {
+                    bail!(
+                        "the redirect from {from} to {to} was not followed: a hook sent it on \
+                         to {rewritten:?}, which is not an address that can be read"
+                    );
+                }
+                if been.iter().any(|b| b == url) {
+                    bail!(
+                        "redirect loop: {from} redirects to {to}, which a hook sent on to \
+                         {rewritten}, which this fetch has already been through"
+                    );
+                }
+                url.to_string()
+            }
+            _ => target,
+        };
+        method = match approved.get("method").and_then(Value::as_str) {
+            Some(method) => method.to_string(),
+            None => next.to_string(),
+        };
+        been.push(onward);
     }
+}
+
+/// Why a hop was refused, to follow "the redirect … was not followed: ".
+/// A refusal is worded for a call; one of a hop is the same refusal, of
+/// something the model did not ask for.
+fn refused(refusal: &str) -> String {
+    if refusal == DENIED {
+        return "the user refused it. Do not fetch that address in a call of its own either: \
+                go on without it, or ask the user."
+            .to_string();
+    }
+    refusal
+        .strip_prefix("error: ")
+        .unwrap_or(refusal)
+        .to_string()
 }
 
 /// The `Location` of a response that is a redirect. A `3xx` without one —
@@ -570,9 +649,7 @@ fn squeeze(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions::Mode;
-    use crate::permissions::redirect::testing::{clearance, leave, unattended};
-    use crate::tools::FileState;
+    use crate::tools::{Decided, FileState};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
@@ -669,8 +746,21 @@ mod tests {
         })
     }
 
-    /// The tool, called as the loop calls it: approved or not.
-    fn call(args: Value, approved: bool) -> Result<String> {
+    /// The tool, called with nobody to turn to.
+    fn call(args: Value) -> Result<String> {
+        let root = project_root();
+        let mut fstate = FileState::new();
+        let mut ctx = ToolCtx {
+            project_root: &root,
+            fstate: &mut fstate,
+            approved: true,
+        };
+        WebFetchTool.call(&mut ctx, args)
+    }
+
+    /// The tool, called as a session's loop calls it — with `escort`, and
+    /// approved or not.
+    fn escorted(args: Value, approved: bool, escort: &mut dyn Escort) -> Result<String> {
         let root = project_root();
         let mut fstate = FileState::new();
         let mut ctx = ToolCtx {
@@ -678,12 +768,51 @@ mod tests {
             fstate: &mut fstate,
             approved,
         };
-        WebFetchTool.call(&mut ctx, args)
+        WebFetchTool
+            .call_escorted(&mut ctx, args, escort)
+            .map(|out| out.text)
     }
 
-    /// A fetch of `url` under `clearance`: what the tool would return.
-    fn fetched(url: &str, clearance: &Clearance) -> Result<String> {
-        match fetch("GET", url, &json!({ "url": url }), Some(clearance))? {
+    /// Whoever decides a redirect, scripted: what it answers to each hop,
+    /// and the hops it was put.
+    struct Decides<'a> {
+        hops: Vec<Value>,
+        answer: Box<dyn FnMut(&Value) -> Decided + 'a>,
+    }
+
+    impl<'a> Decides<'a> {
+        fn with(answer: impl FnMut(&Value) -> Decided + 'a) -> Self {
+            Decides {
+                hops: Vec::new(),
+                answer: Box::new(answer),
+            }
+        }
+
+        /// Every hop may be followed, as it was put.
+        fn yes() -> Self {
+            Self::with(|hop| Some(Ok(hop.to_string())))
+        }
+
+        /// Every hop is refused with `refusal`.
+        fn no(refusal: &'a str) -> Self {
+            Self::with(move |_| Some(Err(refusal.to_string())))
+        }
+    }
+
+    impl Escort for Decides<'_> {
+        fn onward(&mut self, tool: &str, arguments: &str) -> Decided {
+            assert_eq!(tool, "web_fetch");
+            let hop: Value = serde_json::from_str(arguments).expect("a hop's arguments");
+            let answer = (self.answer)(&hop);
+            self.hops.push(hop);
+            answer
+        }
+    }
+
+    /// A fetch of `url` with `escort` to decide its redirects: what came
+    /// of it, in short.
+    fn fetched(url: &str, escort: &mut dyn Escort) -> Result<String> {
+        match fetch("GET", url, &json!({ "url": url }), Some(escort))? {
             Fetched::Halted(told) => Ok(told),
             Fetched::Page { response, landed } => Ok(format!(
                 "{} {:?} {}",
@@ -695,42 +824,108 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_is_not_followed_by_a_call_nobody_cleared() {
+    fn a_redirect_is_not_followed_with_nobody_to_decide_it() {
         let server = redirecting(302, "/next".into());
         let (start, next) = (server.url("/start"), server.url("/next"));
-        // Called without approval: even with a clearance waiting.
-        leave(&start, clearance(Mode::Yolo, &["web_fetch"], &[], &[]));
-        let out = call(json!({ "url": start }), false).unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "HTTP 302 Moved [redirect not followed]\n\n{start} redirects to {next}, which \
-                 was not fetched: a redirect needs approval of its own. To read it, call \
-                 web_fetch with that URL; that call is approved or refused like any other."
-            )
+        let halted = format!(
+            "HTTP 302 Moved [redirect not followed]\n\n{start} redirects to {next}, which \
+             was not fetched: a redirect needs approval of its own. To read it, call \
+             web_fetch with that URL; that call is approved or refused like any other."
         );
-        assert_eq!(server.asked(), ["GET /start"]);
-        // Approved, with it: followed, and the result says so.
-        let out = call(json!({ "url": start }), true).unwrap();
+        // Called outside a session's loop.
+        assert_eq!(call(json!({ "url": start })).unwrap(), halted);
+        // Called by one, without approval: whoever is there is not asked.
+        let mut all = Decides::yes();
+        let out = escorted(json!({ "url": start }), false, &mut all).unwrap();
+        assert_eq!(out, halted);
+        assert!(all.hops.is_empty());
+        // Whoever is there has nobody to put it to (`None`).
+        let mut nobody = Decides::with(|_| None);
+        let out = escorted(json!({ "url": start }), true, &mut nobody).unwrap();
+        assert_eq!(out, halted);
+        assert_eq!(nobody.hops.len(), 1);
+        assert_eq!(server.asked(), ["GET /start", "GET /start", "GET /start"]);
+        // Approved, and the hop allowed: followed, and the result says so.
+        let out = escorted(json!({ "url": start }), true, &mut all).unwrap();
         assert_eq!(
             out,
             format!("HTTP 200 OK [redirected to {next}]\n\nlanded on GET /next")
         );
-        // Each clearance is for one call: approved elsewhere (a subagent
-        // run as a process), the next one finds none.
-        let out = call(json!({ "url": start }), true).unwrap();
-        assert!(out.contains("[redirect not followed]"), "{out}");
-        assert_eq!(
-            server.asked(),
-            ["GET /start", "GET /start", "GET /next", "GET /start"]
-        );
         // A page that is where it was asked for says nothing of redirects.
-        let out = call(json!({ "url": next }), true).unwrap();
+        let out = call(json!({ "url": next })).unwrap();
         assert_eq!(out, "HTTP 200 OK\n\nlanded on GET /next");
     }
 
+    /// What is put to whoever decides: the call the hop amounts to — the
+    /// same arguments for the address the redirect names, marked with the
+    /// one that answered.
     #[test]
-    fn redirects_the_rules_allow_are_followed_relative_ones_included() {
+    fn a_hop_is_put_as_the_call_it_amounts_to() {
+        let server = Server::start(|line, _| match line {
+            "GET /start" => moved(302, "/middle"),
+            "GET /middle" => moved(302, "/end"),
+            other => page(&format!("landed on {other}")),
+        });
+        let start = server.url("/start");
+        let mut all = Decides::yes();
+        let args = json!({ "url": start, "raw": true, "max_chars": 50 });
+        let out = escorted(args, true, &mut all).unwrap();
+        assert!(out.ends_with("landed on GET /end"), "{out}");
+        assert_eq!(
+            all.hops,
+            [
+                json!({
+                    "url": server.url("/middle"),
+                    "raw": true,
+                    "max_chars": 50,
+                    "redirected_from": start,
+                }),
+                json!({
+                    "url": server.url("/end"),
+                    "raw": true,
+                    "max_chars": 50,
+                    "redirected_from": server.url("/middle"),
+                }),
+            ]
+        );
+        // The credentials an address carries are not said again.
+        let with_login = format!("http://me:secret@{}/start", server.addr);
+        let mut all = Decides::yes();
+        assert!(escorted(json!({ "url": with_login }), true, &mut all).is_ok());
+        assert_eq!(all.hops[0]["redirected_from"], json!(start));
+        // …and go on where the redirect stays with the address they were for.
+        assert_eq!(
+            all.hops[0]["url"],
+            json!(format!("http://me:secret@{}/middle", server.addr))
+        );
+    }
+
+    /// The mark of a hop is the tool's to write: a call that carries it is
+    /// refused, whoever decides and whatever they said.
+    #[test]
+    fn a_call_marked_as_a_redirect_is_refused() {
+        let server = redirecting(302, "/next".into());
+        let forged = json!({
+            "url": server.url("/next"),
+            "redirected_from": server.url("/start"),
+        });
+        let mut all = Decides::yes();
+        for out in [
+            call(forged.clone()),
+            escorted(forged.clone(), true, &mut all),
+        ] {
+            let err = format!("{:#}", out.unwrap_err());
+            assert!(
+                err.starts_with("`redirected_from` is not an argument of web_fetch."),
+                "{err}"
+            );
+        }
+        assert!(server.asked().is_empty(), "{:?}", server.asked());
+        assert!(all.hops.is_empty());
+    }
+
+    #[test]
+    fn redirects_that_are_allowed_are_followed_relative_ones_included() {
         let server = Server::start(|line, me| match line {
             "GET /start" => moved(301, "/docs/v1/index?lang=en"),
             "GET /docs/v1/index?lang=en" => moved(302, "../v2/./intro#top"),
@@ -739,8 +934,8 @@ mod tests {
             "GET /a/final" => moved(303, &format!("http://{me}/end")),
             other => page(&format!("landed on {other}")),
         });
-        let allowed = clearance(Mode::AutoEdit, &["web_fetch(domain:127.0.0.1)"], &[], &[]);
-        let out = fetched(&server.url("/start"), &allowed).unwrap();
+        let mut all = Decides::yes();
+        let out = fetched(&server.url("/start"), &mut all).unwrap();
         let end = server.url("/end");
         assert_eq!(out, format!("200 Some({end:?}) landed on GET /end"));
         assert_eq!(
@@ -754,98 +949,116 @@ mod tests {
                 "GET /end",
             ]
         );
+        // Each was decided on the address it resolves to.
+        let decided: Vec<&str> = (all.hops.iter())
+            .map(|hop| hop["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            decided,
+            [
+                server.url("/docs/v1/index?lang=en"),
+                server.url("/docs/v2/intro"),
+                server.url("/docs/v2/intro?page=2"),
+                server.url("/a/final"),
+                end,
+            ]
+        );
     }
 
     #[test]
-    fn a_denied_redirect_ends_the_fetch_naming_the_address_and_the_rule() {
+    fn a_refused_redirect_ends_the_fetch_naming_the_addresses_and_the_reason() {
         let target = redirecting(302, "/unused".into());
         let secret = target.url("/secret?token=1");
         let server = redirecting(302, secret.clone());
         let start = server.url("/start");
-        let rule = format!("web_fetch(http://{}/*)", target.addr);
-        // Allowed as widely as can be, and in `yolo`: a deny rule refuses.
-        for mode in [Mode::AutoEdit, Mode::Yolo] {
-            let denied = clearance(mode, &["web_fetch"], &[], &[&rule]);
-            let err = format!("{:#}", fetched(&start, &denied).unwrap_err());
-            assert_eq!(
-                err,
-                format!(
-                    "the redirect from {start} to {secret} was refused by the permission rule \
-                     `{rule}` (project, /work/redirects/atelier.toml). The user has ruled that \
-                     address out: do not fetch it in another form — take an approach the rule \
-                     does not cover, or ask the user."
-                )
-            );
-        }
+        // A refusal is worded for a call: "error: " is the result's.
+        let by_rule = "error: refused by the permission rule `web_fetch(domain:x.test)` \
+                       (project, /p/atelier.toml). The user has ruled this out: do not retry it \
+                       in another form — take an approach the rule does not cover, or ask the \
+                       user.";
+        let err = fetched(&start, &mut Decides::no(by_rule)).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "the redirect from {start} to {secret} was not followed: refused by the \
+                 permission rule `web_fetch(domain:x.test)` (project, /p/atelier.toml). The \
+                 user has ruled this out: do not retry it in another form — take an approach \
+                 the rule does not cover, or ask the user."
+            )
+        );
+        // The user's no at the prompt was to the redirect, not to a tool.
+        let err = fetched(&start, &mut Decides::no(DENIED)).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "the redirect from {start} to {secret} was not followed: the user refused it. \
+                 Do not fetch that address in a call of its own either: go on without it, or \
+                 ask the user."
+            )
+        );
         // The address was never asked.
         assert_eq!(server.asked(), ["GET /start", "GET /start"]);
         assert!(target.asked().is_empty(), "{:?}", target.asked());
-        // A deny on a later hop: the ones before it were followed.
+        // A refusal of a later hop: the ones before it were followed.
         let chain = Server::start(move |line, _| match line {
             "GET /start" => moved(302, "/middle"),
             _ => moved(302, &secret),
         });
-        let denied = clearance(Mode::AutoEdit, &["web_fetch"], &[], &[&rule]);
-        let err = format!("{:#}", fetched(&chain.url("/start"), &denied).unwrap_err());
+        let mut picky = Decides::with(|hop| {
+            let url = hop["url"].as_str().unwrap();
+            Some(match url.ends_with("/middle") {
+                true => Ok(hop.to_string()),
+                false => Err("error: no".to_string()),
+            })
+        });
+        let err = format!(
+            "{:#}",
+            fetched(&chain.url("/start"), &mut picky).unwrap_err()
+        );
         assert!(
             err.starts_with(&format!("the redirect from {} to ", chain.url("/middle"))),
             "{err}"
         );
+        assert!(err.ends_with("was not followed: no"), "{err}");
         assert_eq!(chain.asked(), ["GET /start", "GET /middle"]);
         assert!(target.asked().is_empty());
     }
 
+    /// What was approved is what is fetched: a hook may have sent the hop
+    /// to another address.
     #[test]
-    fn a_redirect_that_would_ask_stops_the_fetch_and_says_where_it_leads() {
-        let target = redirecting(302, "/unused".into());
-        let other = target.url("/page");
-        let server = redirecting(302, other.clone());
-        let start = server.url("/start");
-        let here = format!("web_fetch(http://{}/*)", server.addr);
-        let there = format!("web_fetch(http://{}/*)", target.addr);
-
-        // No rule for where it leads.
-        let out = fetched(&start, &clearance(Mode::AutoEdit, &[&here], &[], &[])).unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "HTTP 302 Moved [redirect not followed]\n\n{start} redirects to {other}, which \
-                 was not fetched: it needs approval of its own. To read it, call web_fetch with \
-                 that URL; that call is approved or refused like any other."
-            )
-        );
-        // An ask rule: named. It beats the allow rule next to it.
-        let asking = clearance(Mode::AutoEdit, &["web_fetch"], &[&there], &[]);
-        let out = fetched(&start, &asking).unwrap();
-        assert!(
-            out.contains(&format!(
-                "which was not fetched: the permission rule `{there}` (project, \
-                 /work/redirects/atelier.toml) asks before it is fetched. To read it,"
-            )),
-            "{out}"
-        );
-        // Where nobody can be asked, the model is told what that call
-        // will come to.
-        let alone = unattended(clearance(Mode::AutoEdit, &[&here], &[], &[]));
-        let out = fetched(&start, &alone).unwrap();
-        assert!(
-            out.ends_with(
-                "like any other. Nobody can be asked here: it runs only if a permission rule, \
-                 a hook or the approval reviewer allows it."
+    fn a_hop_goes_where_it_was_approved_to_go() {
+        let server = redirecting(302, "/next".into());
+        let (start, mirror) = (server.url("/start"), server.url("/mirror"));
+        let mut rewriting = Decides::with(|hop| {
+            let mut hop = hop.clone();
+            hop["url"] = json!(mirror);
+            Some(Ok(hop.to_string()))
+        });
+        let out = fetched(&start, &mut rewriting).unwrap();
+        assert_eq!(out, format!("200 Some({mirror:?}) landed on GET /mirror"));
+        assert_eq!(server.asked(), ["GET /start", "GET /mirror"]);
+        // …but nowhere this tool does not go, and not round in a circle.
+        for (to, why) in [
+            (
+                "file:///etc/passwd",
+                "a hook sent it on to \"file:///etc/passwd\", which is not an address that can \
+                 be read",
             ),
-            "{out}"
-        );
-        // In none of these was the address asked.
-        assert_eq!(server.asked().len(), 3);
-        assert!(target.asked().is_empty(), "{:?}", target.asked());
-        // `yolo` answers the prompt this would have been.
-        let out = fetched(&start, &clearance(Mode::Yolo, &[], &[], &[])).unwrap();
-        assert_eq!(out, format!("200 Some({other:?}) landed on GET /page"));
+            (start.as_str(), "which this fetch has already been through"),
+        ] {
+            let mut astray = Decides::with(|hop| {
+                let mut hop = hop.clone();
+                hop["url"] = json!(to);
+                Some(Ok(hop.to_string()))
+            });
+            let err = format!("{:#}", fetched(&start, &mut astray).unwrap_err());
+            assert!(err.ends_with(why), "{err}");
+        }
     }
 
     #[test]
     fn a_redirect_loop_and_a_long_chain_end_the_fetch() {
-        let all = clearance(Mode::AutoEdit, &["web_fetch"], &[], &[]);
         let server = Server::start(|line, me| match line {
             "GET /a" => moved(302, "/b"),
             "GET /b" => moved(302, &format!("http://{me}/a#again")),
@@ -855,7 +1068,8 @@ mod tests {
                 moved(302, &format!("/n/{}", n + 1))
             }
         });
-        let err = format!("{:#}", fetched(&server.url("/a"), &all).unwrap_err());
+        let mut all = Decides::yes();
+        let err = format!("{:#}", fetched(&server.url("/a"), &mut all).unwrap_err());
         assert_eq!(
             err,
             format!(
@@ -865,12 +1079,14 @@ mod tests {
             )
         );
         assert_eq!(server.asked(), ["GET /a", "GET /b"]);
-        let err = format!("{:#}", fetched(&server.url("/self"), &all).unwrap_err());
+        let err = format!("{:#}", fetched(&server.url("/self"), &mut all).unwrap_err());
         assert!(err.starts_with("redirect loop: "), "{err}");
         assert_eq!(server.asked().len(), 3);
+        // Nobody is asked about a hop that leads nowhere.
+        assert_eq!(all.hops.len(), 1);
 
         // Ten redirects are followed; the eleventh is not.
-        let err = format!("{:#}", fetched(&server.url("/n/0"), &all).unwrap_err());
+        let err = format!("{:#}", fetched(&server.url("/n/0"), &mut all).unwrap_err());
         assert_eq!(
             err,
             format!(
@@ -886,7 +1102,7 @@ mod tests {
 
     #[test]
     fn a_redirect_out_of_http_ends_the_fetch() {
-        let all = clearance(Mode::Yolo, &["web_fetch"], &[], &[]);
+        let mut all = Decides::yes();
         for (location, why) in [
             (
                 "ftp://files.test/x",
@@ -909,25 +1125,40 @@ mod tests {
         ] {
             let server = redirecting(302, location.to_string());
             let start = server.url("/start");
-            let err = format!("{:#}", fetched(&start, &all).unwrap_err());
+            let err = format!("{:#}", fetched(&start, &mut all).unwrap_err());
             assert_eq!(err, format!("{start} redirects to {location:?}, {why}"));
             assert_eq!(server.asked(), ["GET /start"]);
         }
+        assert!(all.hops.is_empty());
+        // An address the client and the rules would not read alike is not
+        // put to anybody: a decision on it would be one on another.
+        let server = redirecting(302, "http://exämple.test/x".to_string());
+        let start = server.url("/start");
+        let out = fetched(&start, &mut all).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "HTTP 302 Moved [redirect not followed]\n\n{start} redirects to \
+                 http://exämple.test/x, which was not fetched: its address cannot be read with \
+                 certainty. To read it, call web_fetch with that URL; that call is approved or \
+                 refused like any other."
+            )
+        );
+        assert!(all.hops.is_empty());
         // A `3xx` that names nowhere is the answer itself.
         let server = Server::start(|_, _| {
             "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
         });
-        let out = fetched(&server.url("/"), &all).unwrap();
+        let out = fetched(&server.url("/"), &mut all).unwrap();
         assert_eq!(out, "304 None ");
         let server = Server::start(|_, _| {
             "HTTP/1.1 302 Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".into()
         });
-        assert_eq!(fetched(&server.url("/"), &all).unwrap(), "302 None hi");
+        assert_eq!(fetched(&server.url("/"), &mut all).unwrap(), "302 None hi");
     }
 
     #[test]
     fn a_redirect_changes_the_method_as_a_browser_would() {
-        let all = clearance(Mode::AutoEdit, &["web_fetch"], &[], &[]);
         let server = Server::start(|line, _| match line.split_once(' ').unwrap().1 {
             "/see-other" => moved(303, "/done"),
             "/found" => moved(302, "/done"),
@@ -944,12 +1175,15 @@ mod tests {
         ] {
             let url = server.url(path);
             let args = json!({ "url": url, "method": method });
-            assert!(fetch(method, &url, &args, Some(&all)).is_ok());
+            let mut all = Decides::yes();
+            assert!(fetch(method, &url, &args, Some(&mut all)).is_ok());
             let asked = server.asked();
             assert_eq!(
                 asked[asked.len() - 2..],
                 [format!("{method} {path}"), format!("{then} /done")]
             );
+            // The hop was decided with the method it goes on with.
+            assert_eq!(all.hops[0]["method"], json!(then), "{method} {path}");
         }
     }
 

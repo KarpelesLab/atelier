@@ -363,41 +363,61 @@ These tools used to be matched on their JSON arguments. A pattern holding a
 
 A `web_fetch` call is approved for the URL it names. A server that answers
 with a redirect names another, so `web_fetch` follows redirects itself, one
-hop at a time, and each address is judged — before anything is sent there —
-as the `web_fetch` call it amounts to: the same rules, the same mode.
+hop at a time, and each address is decided — before anything is sent there,
+and while the fetch waits — as the `web_fetch` call it amounts to: the same
+rules, the same mode, the same people asked.
 
 | The rules say, of the address | The fetch |
 |-------------------------------|-----------|
-| **deny** | ends with an error naming the address, the rule and the file it is in. Nothing is sent to the address |
+| **deny** | ends with an error naming both addresses, the rule and the file it is in. Nothing is sent to the address |
 | **allow** — or, in `yolo`, anything but deny | goes there, and the result says so: `HTTP 200 OK [redirected to https://…]` |
-| **ask**, or nothing (a fetch asks by default) | ends at the redirect. Nothing is sent to the address; the result says where it leads |
+| **ask**, or nothing (a fetch asks by default) | waits while the redirect is put to whoever a `web_fetch` of that address would be put to. A yes and it goes there; a no — or nobody to ask — ends it with an error. Nothing is sent to the address before the answer |
 
 ```text
-error: the redirect from https://example.com/go to https://tracker.example/x was refused by the permission rule `web_fetch(domain:tracker.example)` (project, /work/proj/atelier.toml). The user has ruled that address out: do not fetch it in another form — take an approach the rule does not cover, or ask the user.
+error: the redirect from https://example.com/go to https://tracker.example/x was not followed: refused by the permission rule `web_fetch(domain:tracker.example)` (project, /work/proj/atelier.toml). The user has ruled this out: do not retry it in another form — take an approach the rule does not cover, or ask the user.
 ```
 
-```text
-HTTP 302 Found [redirect not followed]
+Who is asked, in the third case, is who would be asked about a call:
 
-http://example.com/docs redirects to https://example.com/docs, which was not fetched: it needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
-```
+- **You, at the prompt.** It shows the call the redirect amounts to — the
+  arguments of the fetch with the new `url`, and `redirected_from`, the
+  address that answered — under a line that says what it is:
 
-The third case is where a prompt would be, and a running call has nobody
-to ask: the model asks for the address in a call of its own, and that call
-goes through everything a call goes through — the rules, `pre_tool` and
-`permission_request` hooks, the [approval reviewer](#the-approval-reviewer),
-your prompt. Where nobody can be asked (a headless run, a subagent in the
-background) the result adds that the call will run only if a rule, a hook
-or the reviewer allows it. An ask rule that matched is named in place of
-"it needs approval of its own".
+  ```text
+  ⚠ a redirect met by a fetch that was approved: http://example.com/docs redirects to https://example.com/docs
+  ```
+
+  *Once* lets this fetch go there. *Always* also saves
+  `web_fetch(domain:<host>)` for the address the redirect leads to, as it
+  would for a call. *Deny* ends the fetch:
+
+  ```text
+  error: the redirect from http://example.com/docs to https://example.com/docs was not followed: the user refused it. Do not fetch that address in a call of its own either: go on without it, or ask the user.
+  ```
+
+  An ask rule that matched the address is named above the prompt, as for a
+  call.
+- **A `permission_request` [hook](hooks.md)**, and **the
+  [approval reviewer](#the-approval-reviewer)** where it is on, in the
+  user's place as for a call. The reviewer is told that what it is shown is
+  a redirect a running fetch met, not a call the agent wrote.
+- **The session that started a [subagent](#subagents)**, for a subagent's
+  fetch — on a thread or in a [process of its own](agents.md#as-a-process)
+  — under the rules that session judges that subagent's calls by, its own
+  [agent file's](agents.md#rules-of-its-own) included.
+- **Nobody**, in a headless run and for a subagent in the background: a
+  redirect that would ask is refused (unless a rule allows the address, or
+  the reviewer does), and the error says that nobody could be asked.
 
 So answering *once* at a prompt approves the URL you were shown and no
 other: `http://example.com/docs` redirecting to `https://example.com/docs`
-comes back as above, and fetching that asks again. Answering *always* saves
-`web_fetch(domain:<host>)`, which is in force for that very call — its
-redirects within the host are followed — and an allow rule you write
+brings a second prompt, for that address. An allow rule
 (`web_fetch(domain:example.com)`, `web_fetch(https://docs.rs/*)`) covers
 redirects exactly as far as it covers URLs.
+
+`redirected_from` is written by the fetch, never by a model: a `web_fetch`
+call that carries it is refused, so a call cannot pass itself off as a
+redirect.
 
 What is judged is where the redirect leads, not what the server wrote:
 
@@ -420,30 +440,25 @@ What is judged is where the redirect leads, not what the server wrote:
 - `301` and `302` turn a `POST` into a `GET`, `303` turns every method but
   `HEAD` into a `GET`, `307` and `308` keep the method.
 
-An allowed hop is followed inside the call only where nothing else could
-object to the address. Where [hooks](hooks.md) are configured — any hook:
-atelier does not tell which ones would look at a fetch — every redirect
-ends the fetch as in the third case, because a `pre_tool` hook sees an
-address only as a call. The same holds for a subagent in the background,
-whose approval is not shown its hooks, and where the rules and the HTTP
-client do not read the same host out of an address. A `web_fetch` run by a
-[subagent in a process of its own](agents.md#as-a-process) is approved in
-the parent process and knows nothing of the rules: it stops at every
-redirect too.
+Three cases end a fetch at a redirect without a decision on it. The fetch
+then succeeds with the redirect itself as its result, and the model may ask
+for the address in a call of its own, which goes through everything a call
+goes through:
 
-One more case ends a fetch at a redirect the rules allow. An approval and
-the call it is for are matched by the URL, so where the same URL has been
-approved under different rules or modes and not yet fetched under each —
-two agents with [rules of their own](agents.md#rules-of-its-own) asking for
-one address at once — a redirect is followed, or refused, only if all of
-them say so. Otherwise the hop ends the fetch, and the call for its address
-is judged under the rules of the agent that makes it.
+```text
+HTTP 302 Found [redirect not followed]
 
-Only HTTP redirects are followed: a page that sends a browser elsewhere
-(`<meta http-equiv="refresh">`, a script) is returned as the page it is.
-This is atelier's own `web_fetch`; on the Claude backend claude's
-`WebFetch` does its own fetching, and the rules judge the URL of its
-permission request (see [the Claude backend](#the-claude-backend)).
+http://example.com/docs redirects to https://example.com/docs, which was not fetched: a redirect needs approval of its own. To read it, call web_fetch with that URL; that call is approved or refused like any other.
+```
+
+- Where [hooks](hooks.md) are configured — any hook: atelier does not tell
+  which ones would look at a fetch — because a `pre_tool` hook sees an
+  address only as a call.
+- Where the rules and the HTTP client do not read the same host out of the
+  address (the result says that it "cannot be read with certainty"): a
+  decision on it would be a decision on another address.
+- A `web_fetch` that runs outside a session's loop, with nobody to turn to
+  (a tool run directly by a [manager](manager.md)).
 
 ### `bash` patterns
 
@@ -870,7 +885,9 @@ Signals are informational only — they don't block the call or change whether
 approval is required. A command can trigger multiple distinct signals at
 once (each category is reported at most once per call). A `node` call's
 signals name what its arguments reach beyond the project (the network,
-outside paths); its code is not scanned.
+outside paths); its code is not scanned. A `web_fetch` has one signal: that
+what is asked about is a [redirect](#redirects) a running fetch met, with the
+two addresses.
 
 ### MCP tools
 
