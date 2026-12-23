@@ -15,8 +15,19 @@
 //!   that turn (`turn/steer`). A command typed during a turn waits here
 //!   for its end, with whatever is typed behind it, as at the owner's
 //!   terminal: lines are served in the order they were typed.
-//! - **Ctrl-C** on an empty line drops what is waiting, or else stops the
-//!   running turn (`turn/interrupt`).
+//! - **Ctrl-C** on an empty line does one thing, the first there is to do:
+//!   it drops what is waiting — here, and what this terminal sent to the
+//!   turn that the turn has not taken (`turn/unsteer`) — or else stops the
+//!   running turn (`turn/interrupt`), or else, between turns, ends the
+//!   `/loop`s (`loops/stop`).
+//! - **The screens** are this terminal's own, over what the owner answers:
+//!   `/config` is [`config`]'s settings screen on `settings/get`, saved
+//!   with `settings/set`; `/workers` is [`workers`](super::workers)'s
+//!   review screen on `workers/list` and `workers/view`. The session goes
+//!   on behind a screen, which says so in its title ([`Link::behind`]).
+//! - **A line under way** — text on the input line, a screen open — is
+//!   said to the owner (`session/typing`), which starts no turn of its own
+//!   meanwhile: no `/loop` fires under this terminal's fingers either.
 //! - **An approval or a question** is put to every front end; answered
 //!   here it is answered for all, and answered elsewhere it is taken down
 //!   here with a line saying where.
@@ -33,19 +44,24 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use super::config::{self, Behind, Change};
 use super::term::{self, Event, Key};
+use super::workers::{Review, Step};
 use super::{
     CommandNews, KEY_POLL, KeyAction, PROMPT, RawGuard, Renderer, SPINNER_TICK, TYPING_POLL,
     approval_key, edit_key, question_key, truncate_tail_head,
 };
 use crate::agent::Approval;
 use crate::own::Live;
+use crate::rpc::code::METHOD_NOT_FOUND;
+use crate::serve::code::{NO_TURN, TURN_RUNNING};
 use crate::tools::ask::{Answer, Question};
 use crate::tools::terminal::CommandInput;
 
@@ -56,19 +72,65 @@ const HISTORY: usize = 200;
 /// How long a line the owner was too busy to take waits before it is sent
 /// again.
 const AGAIN: Duration = Duration::from_millis(200);
+/// The least time between two looks at what the strip shows, when it is
+/// what the session reports between turns that makes it stale.
+const STRIP: Duration = Duration::from_millis(500);
+
+/// Something asked of the owner that needs the session to itself: one at
+/// a time, and between turns.
+enum Ask {
+    /// A line for it to serve as typed (`command/run`).
+    Line(String),
+    /// The settings, to put the settings screen up on (`settings/get`).
+    Config,
+    /// A row the settings screen changed (`settings/set`).
+    Save { label: &'static str, params: Value },
+    /// The jobs and the results, to put the review screen up on
+    /// (`workers/list`) with this entry under the cursor.
+    Workers { selected: Option<String> },
+    /// A report for the review screen (`workers/view`).
+    View { view: &'static str, id: String },
+    /// `loops/stop`: Ctrl-C between turns.
+    Loops,
+}
+
+impl Ask {
+    /// Whether a screen of this terminal waits for the answer.
+    fn screen(&self) -> bool {
+        matches!(self, Ask::Config | Ask::Workers { .. } | Ask::View { .. })
+    }
+}
 
 /// What a request sent to the owner was, for when its answer comes.
 enum Sent {
-    /// A line typed while the session was idle (`command/run`).
-    Line(String),
+    Ask(Ask),
     /// A message for the running turn (`turn/steer`).
     Steer(String),
     /// `turn/interrupt`.
     Interrupt,
+    /// `turn/unsteer`, sent with this many lines dropped here.
+    Unsteer {
+        local: usize,
+    },
     /// `session/status`, asked to redraw the strip.
     Status,
     /// `session/stop`: the owner's answer is the session closing.
     Stop,
+    /// `owner/status`, for what the strip says of the owner's jobs.
+    Owner,
+}
+
+/// A screen to put up, on what the owner answered.
+enum Open {
+    /// The settings screen, on `settings/get`'s result.
+    Config(Value),
+    /// The review screen, on `workers/list`'s three sections.
+    Workers {
+        sections: [String; 3],
+        selected: Option<String>,
+    },
+    /// The review screen again, with the report it asked for.
+    Report(String),
 }
 
 /// The connection to the owner, and what this remote knows of the session.
@@ -76,27 +138,59 @@ struct Link {
     out: UnixStream,
     /// Messages from the owner; `None` once it closed the connection.
     incoming: Receiver<Option<Value>>,
-    /// Read while waiting for an answer, not yet looked at.
-    backlog: VecDeque<Value>,
+    /// Read while waiting for an answer or behind a screen, not yet
+    /// looked at.
+    backlog: VecDeque<Option<Value>>,
     next_id: u64,
     waiting: BTreeMap<u64, Sent>,
     /// This remote, as events name it (`remote-2`).
     me: String,
     owner: String,
+    /// The owner has a terminal of its own, where somebody may type.
+    owner_tty: bool,
     /// A program controls the session. Only answer its pending requests.
     request_only: bool,
     /// A turn is running.
     busy: bool,
-    /// A line was sent and the owner has not said what it was yet.
+    /// Something was asked that needs the session ([`Ask`]) and the owner
+    /// has not answered yet.
     sending: bool,
-    /// A line the owner was too busy to take, to send again once it can,
-    /// and since when it waits.
-    again: Option<(String, Instant)>,
+    /// What the owner was too busy to take, to ask again once it can, and
+    /// since when it waits.
+    again: Option<(Ask, Instant)>,
+    /// What waits to be asked, ahead of the lines that wait.
+    asks: VecDeque<Ask>,
     /// The owner's request that is up here, to answer by id.
     asked: Option<Value>,
-    /// The session, for the strip: model, directory, mode.
+    /// The session, for the strip: model, directory, mode, usage.
     session: Value,
     turn: u64,
+    /// The branch checked out in the session's directory.
+    branch: Option<String>,
+    /// Azusa jobs running there, as the owner counts them.
+    workers: u64,
+    /// The strip may be out of date, and when it was last asked about.
+    stale: bool,
+    looked: Instant,
+    /// The messages this terminal sent to the running turn that the turn
+    /// has not taken yet.
+    steered: Vec<String>,
+    /// What the owner was last told of a line being under way here.
+    typing: bool,
+    /// The end of what was typed to a command that stops inside a
+    /// character.
+    partial: Vec<u8>,
+    /// The owner serves the review screen (one from before it does not).
+    screens: bool,
+    /// A screen to put up, now that its answer is here.
+    open: Option<Open>,
+    /// The review screen, between two things it asked for.
+    review: Option<Review>,
+    /// What is known of the session behind a screen, from the messages
+    /// that wait: it ended, a turn runs, a request waits for an answer.
+    ended: bool,
+    behind_turn: bool,
+    behind_asked: Option<Value>,
 }
 
 // The reader has another descriptor for this socket. Wake it when we
@@ -151,19 +245,160 @@ impl Link {
                 }
                 return Ok(message["result"].clone());
             }
-            self.backlog.push_back(message);
+            self.backlog.push_back(Some(message));
         }
     }
 
     /// The next message, if one is there.
     fn next(&mut self) -> Option<Option<Value>> {
         if let Some(message) = self.backlog.pop_front() {
-            return Some(Some(message));
+            return Some(message);
         }
         match self.incoming.try_recv() {
             Ok(message) => Some(message),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(None),
+        }
+    }
+
+    /// Ask the owner for something that needs the session.
+    fn ask(&mut self, ask: Ask) {
+        let (method, params) = match &ask {
+            Ask::Line(line) => ("command/run", json!({ "line": line, "start": true })),
+            Ask::Config => ("settings/get", json!({})),
+            Ask::Save { params, .. } => ("settings/set", params.clone()),
+            Ask::Workers { .. } => ("workers/list", json!({})),
+            Ask::View { view, id } => ("workers/view", json!({ "view": view, "id": id })),
+            Ask::Loops => ("loops/stop", json!({})),
+        };
+        self.sending = true;
+        self.request(method, params, Sent::Ask(ask));
+    }
+
+    /// Send a message to the running turn, and remember it until the turn
+    /// has taken it.
+    fn steer(&mut self, line: String) {
+        self.steered.push(line.clone());
+        self.request("turn/steer", json!({ "text": line }), Sent::Steer(line));
+    }
+
+    /// The turn took `text`, or will not.
+    fn taken(&mut self, text: &str) {
+        if let Some(at) = self.steered.iter().position(|line| line == text) {
+            self.steered.remove(at);
+        }
+    }
+
+    /// Ask what the strip shows of the session and of its owner.
+    fn look(&mut self) {
+        self.stale = false;
+        self.looked = Instant::now();
+        if self.request_only {
+            return;
+        }
+        self.request("session/status", json!({}), Sent::Status);
+        self.request("owner/status", json!({}), Sent::Owner);
+    }
+
+    /// What `session/status` or `session/updated` says the session is.
+    fn learn(&mut self, status: &Value) {
+        for key in ["model", "mode", "cwd", "backend", "usage"] {
+            if let Some(value) = status.get(key) {
+                self.session[key] = value.clone();
+            }
+        }
+    }
+
+    /// Whether a screen of this terminal is up, or about to be: its
+    /// answer is awaited, or here.
+    fn at_screen(&self) -> bool {
+        let screen = |ask: &Ask| ask.screen();
+        self.open.is_some()
+            || self.review.is_some()
+            || self.asks.iter().any(screen)
+            || self.again.as_ref().is_some_and(|(ask, _)| ask.screen())
+            || self
+                .waiting
+                .values()
+                .any(|sent| matches!(sent, Sent::Ask(ask) if ask.screen()))
+    }
+
+    /// Tell the owner whether a line is under way here, when that changed.
+    fn tell_typing(&mut self, typing: bool) {
+        if typing != self.typing {
+            self.typing = typing;
+            let params = json!({ "typing": typing });
+            self.send(&json!({ "jsonrpc": "2.0", "method": "session/typing", "params": params }));
+        }
+    }
+
+    /// A screen goes up: what is behind it is what is known now.
+    fn screen_up(&mut self) {
+        self.behind_turn = self.busy;
+        self.behind_asked = self.asked.clone();
+    }
+
+    /// What the session does behind the screen that is up. The messages
+    /// that say so are kept for when the screen is down, in their order:
+    /// they are only looked at here.
+    fn behind(&mut self) -> Behind {
+        while !self.ended {
+            let message = match self.incoming.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            self.glance(message.as_ref());
+            self.backlog.push_back(message);
+        }
+        let note = if self.behind_asked.is_some() {
+            Some("⚠ the session waits for your answer: leave this screen to give it")
+        } else if self.behind_turn {
+            Some("a turn is running")
+        } else {
+            None
+        };
+        Behind {
+            gone: self.ended,
+            note: note.map(str::to_string),
+        }
+    }
+
+    /// What one message says of the session, without serving it.
+    fn glance(&mut self, message: Option<&Value>) {
+        let Some(message) = message else {
+            self.ended = true;
+            return;
+        };
+        let params = &message["params"];
+        match (message["method"].as_str(), message.get("id")) {
+            (Some("approval/request" | "question/request"), Some(id)) => {
+                self.behind_asked = Some(id.clone());
+            }
+            (Some("request/cancelled"), None)
+                if self.behind_asked.as_ref() == Some(&params["id"]) =>
+            {
+                self.behind_asked = None;
+            }
+            (Some("turn/started"), None) => self.behind_turn = true,
+            (Some("turn/ended"), None) => {
+                self.behind_turn = false;
+                self.behind_asked = None;
+            }
+            (Some("session/closed"), None) => self.ended = true,
+            _ => {}
+        }
+    }
+
+    /// Another front end, as this one names it: by what events call it.
+    /// `terminal` is the owner's own input — or, where the owner has no
+    /// terminal, the session itself (a `/loop`, a wake-up, a line that
+    /// waited in its queue).
+    fn whose(&self, from: &str) -> String {
+        match from.strip_prefix("remote-") {
+            Some(n) => format!("remote {n}"),
+            None if self.owner_tty => "the owner's terminal".to_string(),
+            None => "the session itself".to_string(),
         }
     }
 
@@ -176,20 +411,64 @@ impl Link {
         let s = &self.session;
         let cwd = s["cwd"].as_str().unwrap_or("?");
         let cwd = cwd.rsplit('/').next().unwrap_or(cwd);
-        let mut strip = format!(
-            " remote of {} · {} · {cwd} · turn {}",
+        // A screen that was asked for comes up once the session can be
+        // asked what it shows: said first, where clipping spares it.
+        let waits = self.again.as_ref().is_some_and(|(ask, _)| ask.screen())
+            || (self.busy && self.asks.iter().any(Ask::screen));
+        let mut strip = match waits {
+            true => " the screen opens once the session is free [Ctrl-C: never mind] ·".to_string(),
+            false => String::new(),
+        };
+        strip.push_str(&format!(
+            " remote of {} · {} · {cwd}",
             self.owner,
-            s["model"].as_str().unwrap_or("?"),
-            self.turn
-        );
+            s["model"].as_str().unwrap_or("?")
+        ));
+        if let Some(branch) = &self.branch {
+            strip.push_str(&format!(" · {branch}"));
+        }
+        strip.push_str(&format!(" · turn {}", self.turn));
+        if self.workers != 0 {
+            strip.push_str(&format!(" · {} running in Azusa", self.workers));
+        }
         match s["mode"].as_str() {
             Some(mode) if mode != crate::permissions::Mode::default().name() => {
                 strip.push_str(&format!(" · {mode}"));
             }
             _ => {}
         }
+        let tokens = |key: &str| s["usage"][key].as_u64().unwrap_or(0);
+        let (context, output) = (tokens("context_tokens"), tokens("output_tokens"));
+        if context != 0 || output != 0 {
+            strip.push_str(&format!(" · {context} ctx · {output} out"));
+        }
         strip
     }
+}
+
+/// The branch checked out in `cwd`, as the owner's strip shows it
+/// (best-effort: `git branch --show-current`).
+fn git_branch(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !branch.is_empty()).then_some(branch)
+}
+
+/// What was typed to a command, as whole characters: `bytes` behind what
+/// `partial` held, less the start of a character whose end has not been
+/// read yet, which waits there. (`command/input` takes text.)
+fn whole_chars(partial: &mut Vec<u8>, bytes: &[u8]) -> String {
+    partial.extend_from_slice(bytes);
+    let whole = match std::str::from_utf8(partial) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => partial.len(),
+    };
+    String::from_utf8_lossy(&partial.drain(..whole).collect::<Vec<u8>>()).into_owned()
 }
 
 /// How the remote's loop goes on after something happened.
@@ -227,13 +506,28 @@ fn open(live: &Live, terminal: bool) -> Result<Link> {
         waiting: BTreeMap::new(),
         me: String::new(),
         owner,
+        owner_tty: live.record.tty.is_some(),
         request_only: false,
         busy: false,
         sending: false,
         again: None,
+        asks: VecDeque::new(),
         asked: None,
         session: Value::Null,
         turn: 0,
+        branch: None,
+        workers: 0,
+        stale: false,
+        looked: Instant::now(),
+        steered: Vec::new(),
+        typing: false,
+        partial: Vec::new(),
+        screens: true,
+        open: None,
+        review: None,
+        ended: false,
+        behind_turn: false,
+        behind_asked: None,
     };
     let status = link.call("owner/status", json!({}))?;
     anyhow::ensure!(live.record.matches(&status), "that session has ended");
@@ -282,6 +576,7 @@ pub fn run(live: &Live) -> Result<u8> {
 pub(super) fn attend(live: &Live) -> Result<bool> {
     let mut link = open(live, true)?;
     let history = link.call("session/history", json!({ "limit": HISTORY }))?;
+    link.look();
 
     let guard = RawGuard::enable()?;
     let mut r = Renderer::new();
@@ -399,10 +694,17 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
         for input in keys {
             let params = match input {
                 CommandInput::Attach => json!({ "attached": true }),
-                CommandInput::Detach => json!({ "attached": false }),
+                CommandInput::Detach => {
+                    link.partial.clear();
+                    json!({ "attached": false })
+                }
                 CommandInput::Resize { cols, rows } => json!({ "cols": cols, "rows": rows }),
                 CommandInput::Bytes(bytes) => {
-                    json!({ "data": String::from_utf8_lossy(&bytes) })
+                    let data = whole_chars(&mut link.partial, &bytes);
+                    if data.is_empty() {
+                        continue;
+                    }
+                    json!({ "data": data })
                 }
             };
             link.send(&json!({ "jsonrpc": "2.0", "method": "command/input", "params": params }));
@@ -421,17 +723,18 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
                 return Ok(line);
             }
         }
-        // What waited for the session to be free, one line at a time.
-        if !link.request_only && !link.busy && !link.sending {
-            if let Some((line, since)) = link.again.take() {
-                match since.elapsed() >= AGAIN {
-                    true => run_line(link, &line),
-                    false => link.again = Some((line, since)),
-                }
-            } else if let Some(line) = r.pop_queued() {
-                r.push_line(format!("{PROMPT}{line}"), false);
-                run_line(link, &line);
-                dirty = true;
+        // A screen whose answer that brought goes up, until it is left or
+        // needs the next thing from the owner.
+        if let Some(open) = link.open.take() {
+            screen(r, link, open)?;
+            dirty = true;
+        }
+        dirty |= serve(r, link);
+        if !link.request_only {
+            let typing = !r.editor.is_empty() || link.at_screen();
+            link.tell_typing(typing);
+            if link.stale && link.looked.elapsed() >= STRIP {
+                link.look();
             }
         }
         r.status = link.status();
@@ -440,6 +743,146 @@ fn pump(r: &mut Renderer, link: &mut Link) -> Result<Option<String>> {
             last_paint = Instant::now();
         }
     }
+}
+
+/// What waits for the session, as far as the session can take it now: one
+/// thing at a time between turns, and during a turn the messages that are
+/// the turn's. Returns whether the screen changed.
+fn serve(r: &mut Renderer, link: &mut Link) -> bool {
+    if link.request_only || link.sending {
+        return false;
+    }
+    if link.busy {
+        // A key is for the moment it was pressed in: a turn started
+        // before the loops could be ended, and Ctrl-C now means the turn.
+        link.asks.retain(|ask| !matches!(ask, Ask::Loops));
+        // Lines typed before the owner said that a turn had started are
+        // that turn's, as they are when typed during it; a command, and
+        // what is behind it, waits for the turn's end.
+        let mut sent = false;
+        if link.again.is_none() && link.asks.is_empty() {
+            while let Some(line) = pop_message(r) {
+                link.steer(line);
+                sent = true;
+            }
+        }
+        return sent;
+    }
+    if let Some((ask, since)) = link.again.take() {
+        match since.elapsed() >= AGAIN {
+            true => link.ask(ask),
+            false => link.again = Some((ask, since)),
+        }
+        return false;
+    }
+    if let Some(ask) = link.asks.pop_front() {
+        link.ask(ask);
+        return false;
+    }
+    let Some(line) = r.pop_queued() else {
+        return false;
+    };
+    r.push_line(format!("{PROMPT}{line}"), false);
+    let ask = typed(r, link, line);
+    link.ask(ask);
+    true
+}
+
+/// The first of the lines that wait here, if it is a message rather than
+/// a command.
+fn pop_message(r: &mut Renderer) -> Option<String> {
+    let mut queue = super::lock(&r.queue);
+    match queue.front() {
+        Some(line) if !line.starts_with('/') => queue.pop_front(),
+        _ => None,
+    }
+}
+
+/// What to ask of the owner for a line entered here.
+fn typed(r: &Renderer, link: &Link, line: String) -> Ask {
+    // The review screen is this terminal's own, as it is the owner
+    // terminal's: with a line under way it is the report that prints.
+    if line == "/workers" && link.screens && r.editor.is_empty() {
+        return Ask::Workers { selected: None };
+    }
+    let here = std::env::current_dir().ok();
+    let there = link.session["cwd"].as_str();
+    Ask::Line(seen_from(&line, here.as_deref(), there).unwrap_or(line))
+}
+
+/// `/image` names a file as seen from where it is typed, and the owner
+/// reads it from where the session is: the line with the path made whole,
+/// when the two places differ and that changes it.
+fn seen_from(line: &str, here: Option<&Path>, there: Option<&str>) -> Option<String> {
+    let mut words = line.split_whitespace();
+    let (command, path) = (words.next()?, words.next()?);
+    let here = here?;
+    if command != "/image"
+        || path.starts_with("data:")
+        || Path::new(path).is_absolute()
+        || there.is_some_and(|there| Path::new(there) == here)
+    {
+        return None;
+    }
+    let whole = here.join(path);
+    // The command takes one word.
+    let whole = whole
+        .to_str()
+        .filter(|p| !p.contains(char::is_whitespace))?;
+    Some(format!("/image {whole}"))
+}
+
+/// Put a screen up on what the owner answered, until the user leaves it or
+/// it needs the next thing from the owner. The session goes on behind it:
+/// what the owner says meanwhile waits, in order, for the screen to be
+/// down ([`Link::behind`]).
+fn screen(r: &mut Renderer, link: &mut Link, open: Open) -> Result<()> {
+    link.screen_up();
+    match open {
+        Open::Config(settings) => {
+            let session = link.session.clone();
+            let changes = config::remote(&settings, &session, &mut || link.behind())?;
+            // Saved as the owner's screen saves on leaving: there, by it.
+            for change in changes {
+                link.asks.push_back(match change {
+                    Change::Set { label, params } => Ask::Save { label, params },
+                    Change::Line(line) => {
+                        r.push_line(format!("{PROMPT}{line}"), false);
+                        Ask::Line(line)
+                    }
+                });
+            }
+        }
+        Open::Workers { sections, selected } => {
+            link.review = Some(Review::open(sections, selected.as_deref()));
+        }
+        Open::Report(text) => {
+            if let Some(review) = &mut link.review {
+                review.report(&text);
+            }
+        }
+    }
+    let Some(mut review) = link.review.take() else {
+        return Ok(());
+    };
+    match review.step(&mut || link.behind())? {
+        Step::Close => {}
+        // Read on the normal screen, where what the reading asks about
+        // can be answered.
+        Step::Refresh(selected) => link.asks.push_front(Ask::Workers { selected }),
+        Step::Open { view, id } => {
+            link.review = Some(review);
+            link.asks.push_front(Ask::View { view, id });
+        }
+        // The action was chosen on the screen: it is the line now.
+        Step::Fill(command) => {
+            r.editor.clear();
+            for ch in command.chars() {
+                r.editor.insert(ch);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A key, with the keyboard this terminal's own.
@@ -478,17 +921,8 @@ fn key(r: &mut Renderer, link: &mut Link, k: Key) -> Result<Next> {
     if link.request_only {
         return Ok(Next::Stay);
     }
-    // Ctrl-C on an empty line drops what is waiting here, or else stops
-    // the turn that is running, whoever started it.
     if k == Key::Ctrl('c') && r.editor.is_empty() {
-        let dropped = r.clear_queue();
-        if dropped > 0 {
-            r.push_line(format!("! dropped {dropped} queued message(s)"), true);
-        } else if link.busy {
-            link.request("turn/interrupt", json!({}), Sent::Interrupt);
-            r.commit_pending_if_any();
-            r.push_line("! stopping…".into(), true);
-        }
+        ctrl_c(r, link);
         return Ok(Next::Stay);
     }
     match edit_key(r, k) {
@@ -496,6 +930,41 @@ fn key(r: &mut Renderer, link: &mut Link, k: Key) -> Result<Next> {
         KeyAction::Submit(line) => Ok(submit(r, link, line.trim())),
         KeyAction::Edited => Ok(Next::Stay),
     }
+}
+
+/// Ctrl-C on an empty line does the first thing there is to do, as at the
+/// owner's terminal: drop what waits, or else stop the turn that runs,
+/// whoever started it, or else — between turns — end the `/loop`s.
+fn ctrl_c(r: &mut Renderer, link: &mut Link) {
+    let dropped = r.clear_queue();
+    // A screen that has not come up is not waited for any longer.
+    let screens = link.asks.iter().filter(|ask| ask.screen()).count()
+        + usize::from(link.again.as_ref().is_some_and(|(ask, _)| ask.screen()))
+        + usize::from(link.review.is_some());
+    link.asks.retain(|ask| !ask.screen());
+    link.again.take_if(|(ask, _)| ask.screen());
+    link.review = None;
+    // What this terminal sent to the turn waits at the owner: dropped
+    // there, and said once it is known how much that was.
+    if link.busy && !link.steered.is_empty() {
+        link.request("turn/unsteer", json!({}), Sent::Unsteer { local: dropped });
+    } else if dropped > 0 {
+        r.push_line(format!("! dropped {dropped} queued message(s)"), true);
+    } else if screens > 0 {
+        r.push_line("! no longer waiting to open the screen".into(), true);
+    } else if link.busy {
+        stop(r, link);
+    } else if !link.asks.iter().any(|ask| matches!(ask, Ask::Loops)) {
+        // Asked next, behind what the owner is being asked now.
+        link.asks.push_back(Ask::Loops);
+    }
+}
+
+/// Stop the turn that is running.
+fn stop(r: &mut Renderer, link: &mut Link) {
+    link.request("turn/interrupt", json!({}), Sent::Interrupt);
+    r.commit_pending_if_any();
+    r.push_line("! stopping…".into(), true);
 }
 
 /// A line was entered.
@@ -524,33 +993,20 @@ fn submit(r: &mut Renderer, link: &mut Link, line: &str) -> Next {
     // A command needs the session, which is the turn's: it waits for the
     // turn's end, and so does what is typed behind it. So does anything
     // typed before the owner has said what the last line was.
-    let waiting = link.sending || link.again.is_some() || r.queued_len() > 0;
-    if waiting || (link.busy && command.is_some()) {
+    let ahead = link.sending || link.again.is_some() || !link.asks.is_empty();
+    if ahead || r.queued_len() > 0 || (link.busy && command.is_some()) {
         r.enqueue(line.to_string());
         return Next::Stay;
     }
     if link.busy {
         r.push_line(format!("{PROMPT}{line}  (queued)"), true);
-        link.request(
-            "turn/steer",
-            json!({ "text": line }),
-            Sent::Steer(line.to_string()),
-        );
+        link.steer(line.to_string());
         return Next::Stay;
     }
     r.push_line(format!("{PROMPT}{line}"), false);
-    run_line(link, line);
+    let ask = typed(r, link, line.to_string());
+    link.ask(ask);
     Next::Stay
-}
-
-/// Send a line for the owner to serve as typed.
-fn run_line(link: &mut Link, line: &str) {
-    link.sending = true;
-    link.request(
-        "command/run",
-        json!({ "line": line, "start": true }),
-        Sent::Line(line.to_string()),
-    );
 }
 
 /// One message from the owner.
@@ -582,14 +1038,6 @@ fn incoming(r: &mut Renderer, link: &mut Link, message: &Value) -> Next {
     Next::Stay
 }
 
-/// Another front end, as this one names it: by what events call it.
-fn whose(from: &str) -> String {
-    match from.strip_prefix("remote-") {
-        Some(n) => format!("remote {n}"),
-        None => "the owner's terminal".to_string(),
-    }
-}
-
 /// A notification.
 fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> Next {
     let text = params["text"].as_str().unwrap_or_default();
@@ -603,7 +1051,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
         let from = params["from"].as_str().unwrap_or("terminal");
         if from != link.me {
             r.commit_pending_if_any();
-            r.push_line(format!("{PROMPT}{text}  ← {}", whose(from)), false);
+            r.push_line(format!("{PROMPT}{text}  ← {}", link.whose(from)), false);
         }
         return Next::Stay;
     }
@@ -611,17 +1059,21 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
         "turn/started" => {
             link.busy = true;
             link.turn = params["turn"].as_u64().unwrap_or(link.turn);
+            link.steered.clear();
             r.working = Some(Instant::now());
             r.commit_pending_if_any();
             // What this terminal sent is on its screen already.
             let from = params["from"].as_str().unwrap_or("terminal");
             if from != link.me {
-                r.push_line(format!("{PROMPT}{text}  ← {}", whose(from)), false);
+                r.push_line(format!("{PROMPT}{text}  ← {}", link.whose(from)), false);
             }
         }
         "turn/ended" => {
             link.busy = false;
+            // What the turn did not take is the owner's to serve now.
+            link.steered.clear();
             r.working = None;
+            r.progress = None;
             r.approval_pending = false;
             r.question = None;
             link.asked = None;
@@ -633,7 +1085,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             // A blank line separates turns in the scrollback.
             r.push_line(String::new(), false);
             // The strip may have changed with the turn.
-            link.request("session/status", json!({}), Sent::Status);
+            link.look();
         }
         "request/cancelled" => {
             let ours = link.asked.as_ref() == Some(&params["id"]);
@@ -647,7 +1099,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             }
             let by = params["by"].as_str().unwrap_or_default();
             if by != link.me && params["reason"] == "answered" {
-                let who = whose(by);
+                let who = link.whose(by);
                 let what = match (params["decision"].as_str(), &params["answer"]) {
                     (Some("once"), _) => "allowed once".to_string(),
                     (Some("always"), _) => "allowed, and from now on".to_string(),
@@ -667,11 +1119,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             }
         }
         // The model or the mode was changed, here or elsewhere.
-        "session/updated" => {
-            for key in ["model", "mode", "cwd", "backend"] {
-                link.session[key] = params[key].clone();
-            }
-        }
+        "session/updated" => link.learn(params),
         "session/closed" => {
             let line = match params["reason"].as_str() {
                 Some("taken_over") => format!(
@@ -683,7 +1131,7 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
                     let by = params["by"].as_str().unwrap_or_default();
                     let at = match by == link.me {
                         true => String::new(),
-                        false => format!(" at {}", whose(by)),
+                        false => format!(" at {}", link.whose(by)),
                     };
                     format!(
                         "the session was stopped{at}: it has ended, with what it was running. \
@@ -699,10 +1147,15 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
             };
             return Next::Leave(Some(line));
         }
-        "event/idle" => event(r, params["kind"].as_str().unwrap_or(""), params, text),
+        // Between turns: a job that ended, a message from another
+        // instance, a wake-up. What the strip counts may have moved.
+        "event/idle" => {
+            link.stale = true;
+            event(r, link, params["kind"].as_str().unwrap_or(""), params, text);
+        }
         _ => {
             if let Some(kind) = method.strip_prefix("event/") {
-                event(r, kind, params, text);
+                event(r, link, kind, params, text);
             }
         }
     }
@@ -710,8 +1163,12 @@ fn notified(r: &mut Renderer, link: &mut Link, method: &str, params: &Value) -> 
 }
 
 /// An event of the session, drawn as the owner's terminal draws it.
-fn event(r: &mut Renderer, kind: &str, params: &Value, text: &str) {
+fn event(r: &mut Renderer, link: &mut Link, kind: &str, params: &Value, text: &str) {
+    // What the model's server is doing stands in the strip until anything
+    // else happens.
+    r.progress = None;
     match kind {
+        "progress" => r.progress = Some(text.to_string()).filter(|text| !text.is_empty()),
         "text" => r.emit(text, false),
         "reasoning" => r.emit(text, true),
         "tool_start" => {
@@ -730,6 +1187,7 @@ fn event(r: &mut Renderer, kind: &str, params: &Value, text: &str) {
         "notice" => r.emit_block(&format!("! {text}"), false),
         "review" => r.emit_block(&format!("💭 {text}"), true),
         "delivered" => {
+            link.taken(text);
             r.commit_pending_if_any();
             r.push_line(format!("{PROMPT}{text}"), false);
         }
@@ -759,46 +1217,21 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
     let code = error.map(|e| e["code"].as_i64().unwrap_or(0));
     let why = error.map(|e| e["message"].as_str().unwrap_or("refused").to_string());
     let result = &message["result"];
-    if matches!(sent, Sent::Line(_)) {
-        link.sending = false;
-    }
     match (sent, code) {
+        (Sent::Ask(ask), code) => {
+            link.sending = false;
+            asked(r, link, ask, code, why, message);
+        }
         (Sent::Status, None) => {
-            for key in ["model", "mode", "cwd", "backend"] {
-                link.session[key] = result[key].clone();
-            }
+            link.learn(result);
+            link.branch = link.session["cwd"].as_str().and_then(git_branch);
         }
-        // The session was busy when the line arrived. With a turn that
-        // started meanwhile, a prompt joins it, as one typed during it
-        // would have; anything else is sent again once the session is free
-        // (the end of that turn, or of the command another front end is
-        // running).
-        (Sent::Line(line), Some(crate::serve::code::TURN_RUNNING)) => {
-            let in_turn = message["error"]["data"]["turn"].is_u64();
-            if in_turn && !line.starts_with('/') {
-                link.request("turn/steer", json!({ "text": line }), Sent::Steer(line));
-            } else {
-                link.again = Some((line, Instant::now()));
-            }
-        }
-        (Sent::Line(_), None) => match result["kind"].as_str() {
-            Some("config") => r.push_line(
-                format!(
-                    "! the settings screen is the owner terminal's ({}): /model, /mode and the \
-                     others work from here",
-                    link.owner
-                ),
-                true,
-            ),
-            Some("quit") => {}
-            // A command ran: what it changed may show in the strip.
-            Some("handled") => link.request("session/status", json!({}), Sent::Status),
-            _ => {}
-        },
+        (Sent::Owner, None) => link.workers = result["workers"].as_u64().unwrap_or(0),
         // The turn ended first: the message is a prompt of its own.
-        (Sent::Steer(line), Some(crate::serve::code::NO_TURN)) => {
+        (Sent::Steer(line), Some(NO_TURN)) => {
             link.busy = false;
-            run_line(link, &line);
+            link.taken(&line);
+            link.asks.push_back(Ask::Line(line));
         }
         // An owner from before sessions could be stopped does not know how.
         (Sent::Stop, Some(_)) => r.push_line(
@@ -808,12 +1241,156 @@ fn answered(r: &mut Renderer, link: &mut Link, id: &Value, message: &Value) {
             ),
             false,
         ),
-        (Sent::Steer(_) | Sent::Interrupt | Sent::Status, _) if why.is_none() => {}
-        (Sent::Interrupt, Some(crate::serve::code::NO_TURN)) => {}
-        (_, _) => {
-            if let Some(why) = why {
-                r.push_line(format!("! {why}"), false);
+        // Its answer is the session closing.
+        (Sent::Stop, None) => {}
+        (Sent::Steer(line), Some(_)) => {
+            link.taken(&line);
+            r.push_line(format!("! {}", why.unwrap_or_default()), false);
+        }
+        // What waited at the owner is dropped with what waited here. With
+        // nothing to drop — the turn took it meanwhile — the key stops the
+        // turn, as it does there. An owner from before it could be asked
+        // drops nothing.
+        (Sent::Unsteer { local }, code) => {
+            link.steered.clear();
+            let dropped = local + result["dropped"].as_u64().unwrap_or(0) as usize;
+            if dropped > 0 {
+                r.push_line(format!("! dropped {dropped} queued message(s)"), true);
+            } else if matches!(code, None | Some(METHOD_NOT_FOUND)) && link.busy {
+                stop(r, link);
             }
         }
+        // A turn that ended before it could be stopped needs no stopping.
+        (Sent::Interrupt, Some(NO_TURN)) => {}
+        (Sent::Steer(_) | Sent::Interrupt, None) => {}
+        (Sent::Interrupt | Sent::Status | Sent::Owner, Some(_)) => {
+            r.push_line(format!("! {}", why.unwrap_or_default()), false);
+        }
+    }
+}
+
+/// The owner's answer to something that needed the session: `code` and
+/// `why` are its refusal, if it refused.
+fn asked(
+    r: &mut Renderer,
+    link: &mut Link,
+    ask: Ask,
+    code: Option<i64>,
+    why: Option<String>,
+    message: &Value,
+) {
+    let result = &message["result"];
+    match (ask, code) {
+        // A key is for the moment it was pressed in, and an owner from
+        // before it could be asked this has no answer.
+        (Ask::Loops, _) => {}
+        // The session was busy when the request arrived. With a turn that
+        // started meanwhile, a prompt joins it, as one typed during it
+        // would have; anything else is asked again once the session is
+        // free (the end of that turn, or of the command another front end
+        // is running).
+        (ask, Some(TURN_RUNNING)) => {
+            let in_turn = message["error"]["data"]["turn"].is_u64();
+            match ask {
+                Ask::Line(line) if in_turn && !line.starts_with('/') => link.steer(line),
+                ask => link.again = Some((ask, Instant::now())),
+            }
+        }
+        (Ask::Line(_), None) => match result["kind"].as_str() {
+            // The settings screen is each terminal's own: here it is put
+            // up on what the owner says the settings are.
+            Some("config") => link.asks.push_front(Ask::Config),
+            // A command ran: what it changed may show in the strip.
+            Some("handled") => link.stale = true,
+            _ => {}
+        },
+        (Ask::Config, None) => link.open = Some(Open::Config(result.clone())),
+        (Ask::Save { label, .. }, None) => {
+            link.stale = true;
+            // Said only where it is not simply in effect.
+            let by = &result["by"];
+            let by = by["name"].as_str().or(by["source"].as_str());
+            match (result["applies"].as_str(), result["note"].as_str()) {
+                (_, Some(note)) => r.push_line(format!("! {label}: {note}"), true),
+                (Some("overridden"), None) => {
+                    let by = by.unwrap_or("another setting");
+                    r.push_line(format!("! {label} is saved, but {by} overrides it"), true);
+                }
+                _ => {}
+            }
+        }
+        (Ask::Save { label, .. }, Some(_)) => {
+            let why = why.unwrap_or_default();
+            r.push_line(format!("! failed to save {label}: {why}"), false);
+        }
+        (Ask::Workers { selected }, None) => {
+            let section = |name: &str| result[name].as_str().unwrap_or_default().to_string();
+            link.open = Some(Open::Workers {
+                sections: [section("status"), section("jobs"), section("results")],
+                selected,
+            });
+        }
+        // An owner from before the screen could be read from it: the
+        // report it prints for the command, instead.
+        (Ask::Workers { .. }, Some(METHOD_NOT_FOUND)) => {
+            link.screens = false;
+            link.asks.push_front(Ask::Line("/workers".into()));
+        }
+        (Ask::View { .. }, None) => {
+            let text = result["text"].as_str().unwrap_or_default();
+            link.open = Some(Open::Report(text.to_string()));
+        }
+        // What could not be read closes the screen, as it does at the
+        // owner's terminal.
+        (_, Some(_)) => {
+            link.review = None;
+            r.push_line(format!("! {}", why.unwrap_or_default()), false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_typed_to_a_command_is_sent_in_whole_characters() {
+        let mut partial = Vec::new();
+        assert_eq!(whole_chars(&mut partial, b"ab"), "ab");
+        // "é" read in two halves, then "日" one byte at a time.
+        assert_eq!(whole_chars(&mut partial, b"x\xc3"), "x");
+        assert_eq!(whole_chars(&mut partial, b"\xa9y"), "éy");
+        assert_eq!(whole_chars(&mut partial, b"\xe6"), "");
+        assert_eq!(whole_chars(&mut partial, b"\x97"), "");
+        assert_eq!(whole_chars(&mut partial, b"\xa5!"), "日!");
+        assert!(partial.is_empty());
+        // What is no character at all is not waited on.
+        assert_eq!(whole_chars(&mut partial, b"\xffz"), "\u{fffd}z");
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn an_image_is_named_from_where_the_line_is_typed() {
+        let here = Some(Path::new("/work/project/sub"));
+        let there = Some("/work/project");
+        let seen = |line| seen_from(line, here, there);
+        assert_eq!(
+            seen("/image shot.png").as_deref(),
+            Some("/image /work/project/sub/shot.png")
+        );
+        // Already whole, not a file, another command, or nothing to say.
+        assert_eq!(seen("/image /tmp/shot.png"), None);
+        assert_eq!(seen("/image data:image/png;base64,AAAA"), None);
+        assert_eq!(seen("/model shot.png"), None);
+        assert_eq!(seen("/image"), None);
+        assert_eq!(seen("look at shot.png"), None);
+        // The same place: the owner reads the path as typed.
+        assert_eq!(
+            seen_from("/image shot.png", here, Some("/work/project/sub")),
+            None
+        );
+        // A path the one-word command could not carry is left alone.
+        let spaced = Some(Path::new("/work/my project"));
+        assert_eq!(seen_from("/image shot.png", spaced, there), None);
     }
 }

@@ -14,14 +14,45 @@
 //! then `session.save_settings()`. The user backend is saved separately
 //! through `settings/set`. Restore the main screen on every exit path.
 //! Do not edit files outside `src/tui/`.
+//!
+//! # At a remote
+//!
+//! A terminal that is a remote of somebody else's session (see
+//! [`super::client`]) has no `Session` to read: [`remote`] is the same
+//! screen over what the owner answered to `settings/get`, and it hands back
+//! what was changed as the requests that change it there ([`Change`]) —
+//! `settings/set` for each row the protocol can write, and `/mode` for
+//! auto-approve, which it cannot (see [`crate::settings_api`]): the session
+//! switches as it does here, and the project's file is left as it is.
+//!
+//! The session a remote looks at goes on behind the screen, so the screen
+//! looks behind it now and then ([`Behind`]): it closes when the session
+//! ends, and says in its title when something waits for the user.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use super::term::{self, Event, Key};
 use anyhow::Result;
+use serde_json::{Value, json};
 
 use crate::agent::Session;
 use crate::settings_api::{self, Kind, Spec};
+
+/// What goes on behind a full-screen screen. Nothing, at the terminal that
+/// owns the session: its loop stands still while a screen is up. At a
+/// remote the session goes on, and the screen is told.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Behind {
+    /// There is no session to show a screen of any more: close it.
+    pub(super) gone: bool,
+    /// What the user should know is going on, in a few words.
+    pub(super) note: Option<String>,
+}
+
+/// How long a screen waits for a key before it looks behind it (and at
+/// the window's size).
+pub(super) const BEHIND_POLL: Duration = Duration::from_millis(200);
 
 /// Which setting a row edits. The order here is the on-screen order.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +104,7 @@ impl Row {
 /// the `Session` on exit.
 #[derive(Clone)]
 struct State {
-    active_backend: &'static str,
+    active_backend: String,
     backend: String,
     model: String,
     auto_approve: bool,
@@ -84,12 +115,16 @@ struct State {
     selected: usize,
     /// When editing a value row, the in-progress text buffer.
     editing: Option<String>,
+    /// The screen of a remote: what it changes is sent to the owner.
+    remote: bool,
+    /// What goes on behind the screen, for its title.
+    note: Option<String>,
 }
 
 impl State {
     fn from_session(session: &Session) -> Self {
         Self {
-            active_backend: session.backend_name(),
+            active_backend: session.backend_name().to_string(),
             backend: crate::settings::Settings::load_user()
                 .unwrap_or_default()
                 .defaults
@@ -102,6 +137,49 @@ impl State {
             preflight: session.preflight_enabled(),
             selected: 0,
             editing: None,
+            remote: false,
+            note: None,
+        }
+    }
+
+    /// The same from what the session's owner answered: `settings` is
+    /// `settings/get`'s result, `session` what `session/status` says the
+    /// session is. A value the answer lacks shows as the built-in one.
+    fn from_settings(settings: &Value, session: &Value) -> Self {
+        let entries = settings["settings"].as_array();
+        let entry = |row: Row| {
+            let key = row.spec().key;
+            entries.and_then(|list| list.iter().find(|e| e["key"] == key))
+        };
+        let value = |row: Row| entry(row).map_or(&Value::Null, |e| &e["value"]);
+        let active = session["backend"].as_str().unwrap_or("?");
+        // A CLI picks its own model, which the settings do not know: the
+        // session says which, as it does on the owner's screen.
+        let model = match active {
+            "claude" | "codex" => &session["model"],
+            _ => value(Row::Model),
+        };
+        // The user's own choice for new sessions, not what this one runs.
+        let backend = entry(Row::Backend)
+            .and_then(|e| e["layers"].as_array())
+            .and_then(|layers| layers.iter().find(|l| l["source"] == "user"))
+            .and_then(|layer| layer["value"].as_str());
+        let limit = value(Row::ContextLimit).as_u64();
+        Self {
+            active_backend: active.to_string(),
+            backend: backend.unwrap_or("auto").to_string(),
+            model: model
+                .as_str()
+                .unwrap_or(crate::config::DEFAULT_MODEL)
+                .into(),
+            auto_approve: value(Row::AutoApprove) == true,
+            context_limit: limit.and_then(|n| u32::try_from(n).ok()).unwrap_or(1),
+            review: value(Row::ReviewMode) == true,
+            preflight: value(Row::Preflight) == true,
+            selected: 0,
+            editing: None,
+            remote: true,
+            note: None,
         }
     }
 
@@ -110,6 +188,10 @@ impl State {
         match row {
             Row::Backend => format!("{} (user, next session)", self.backend),
             Row::Model => self.model.clone(),
+            // From a remote it is the session's mode that changes.
+            Row::AutoApprove if self.remote => {
+                format!("{} (this session)", bool_text(self.auto_approve))
+            }
             Row::AutoApprove => bool_text(self.auto_approve).to_string(),
             Row::ContextLimit => self.context_limit.to_string(),
             Row::ReviewMode => bool_text(self.review).to_string(),
@@ -198,6 +280,33 @@ impl Drop for ScreenGuard {
     }
 }
 
+/// The screen itself, on the alternate screen its caller entered: edit
+/// `state` until the user leaves, or there is nothing behind it any more.
+fn edit(state: &mut State, behind: &mut dyn FnMut() -> Behind) -> Result<()> {
+    draw(state)?;
+    loop {
+        match term::poll(BEHIND_POLL)? {
+            None => {
+                let now = behind();
+                if now.gone {
+                    return Ok(());
+                }
+                if now.note != state.note {
+                    state.note = now.note;
+                    draw(state)?;
+                }
+            }
+            Some(Event::Resize) => draw(state)?,
+            Some(Event::Key(k)) => {
+                if handle_key(state, k) {
+                    return Ok(());
+                }
+                draw(state)?;
+            }
+        }
+    }
+}
+
 /// Run the full-screen settings editor. Reads live values from the `Session`,
 /// lets the user edit them, applies the changes via the setters and persists
 /// them on exit. The alternate screen is always restored (see [`ScreenGuard`]).
@@ -208,19 +317,7 @@ pub fn run(session: &mut Session) -> Result<()> {
 
     let before = State::from_session(session);
     let mut state = before.clone();
-    draw(&state)?;
-
-    loop {
-        match term::read()? {
-            Event::Resize => draw(&state)?,
-            Event::Key(k) => {
-                if handle_key(&mut state, k) {
-                    break;
-                }
-                draw(&state)?;
-            }
-        }
-    }
+    edit(&mut state, &mut Behind::default)?;
 
     if state.backend != before.backend
         && let Err(e) = settings_api::set(
@@ -240,6 +337,75 @@ pub fn run(session: &mut Session) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// What a remote's screen changed, as what to ask of the session's owner.
+#[derive(Debug, PartialEq)]
+pub(super) enum Change {
+    /// A `settings/set` with these params, for the row `label`.
+    Set { label: &'static str, params: Value },
+    /// A command line, served there as if typed.
+    Line(String),
+}
+
+/// The settings screen at a remote: the same screen over what the owner
+/// answered (`settings/get`'s result and the session's status), and what
+/// the user changed on it, for the owner to carry out.
+pub(super) fn remote(
+    settings: &Value,
+    session: &Value,
+    behind: &mut dyn FnMut() -> Behind,
+) -> Result<Vec<Change>> {
+    let before = State::from_settings(settings, session);
+    let mut state = before.clone();
+    {
+        let _guard = ScreenGuard::enter()?;
+        edit(&mut state, behind)?;
+    }
+    Ok(changes(&state, &before))
+}
+
+/// The rows that were changed, as the owner's own screen saves them: the
+/// backend to the user's file, the others to the project's, and only those
+/// that changed (see [`apply`]).
+fn changes(state: &State, before: &State) -> Vec<Change> {
+    let mut out = Vec::new();
+    let mut set = |row: Row, value: Value, project: bool| {
+        let mut params = json!({ "key": row.spec().key, "value": value });
+        if project {
+            params["scope"] = Value::from("project");
+        }
+        out.push(Change::Set {
+            label: row.label(),
+            params,
+        });
+    };
+    if state.backend != before.backend {
+        set(Row::Backend, Value::from(&*state.backend), false);
+    }
+    if state.model != before.model {
+        set(Row::Model, Value::from(&*state.model), true);
+    }
+    if state.context_limit != before.context_limit {
+        set(Row::ContextLimit, Value::from(state.context_limit), true);
+    }
+    if state.review != before.review {
+        set(Row::ReviewMode, Value::Bool(state.review), true);
+    }
+    if state.preflight != before.preflight {
+        set(Row::Preflight, Value::Bool(state.preflight), true);
+    }
+    // `settings/set` does not write the approval switch (it would have a
+    // file switch every prompt off): the session's mode is what a remote
+    // changes, to where the owner's screen would leave it.
+    if state.auto_approve != before.auto_approve {
+        let mode = match state.auto_approve {
+            true => crate::permissions::Mode::Yolo,
+            false => crate::permissions::Mode::AutoEdit,
+        };
+        out.push(Change::Line(format!("/mode {}", mode.name())));
+    }
+    out
 }
 
 /// Handle one key. Returns `true` when the editor should save & exit.
@@ -356,16 +522,11 @@ fn draw(state: &State) -> io::Result<()> {
 
     // Title bar (reverse video, full width).
     let mut line: u16 = 0;
-    put_line(
-        &mut out,
-        &mut line,
-        rows,
-        &pad_to(
-            &format!(" {TITLE} · active backend {}", state.active_backend),
-            width,
-        ),
-        true,
-    )?;
+    let mut title = format!(" {TITLE} · active backend {}", state.active_backend);
+    if let Some(note) = &state.note {
+        title.push_str(&format!(" · {note}"));
+    }
+    put_line(&mut out, &mut line, rows, &pad_to(&title, width), true)?;
     put_blank(&mut out, &mut line, rows)?;
 
     for (i, &row) in Row::ALL.iter().enumerate() {
@@ -512,5 +673,97 @@ mod tests {
         assert!(Row::Preflight.cycles());
         assert!(!Row::Model.cycles());
         assert!(!Row::ContextLimit.cycles());
+    }
+
+    /// What a session's owner answers to `settings/get`, as far as the
+    /// screen reads it.
+    fn answered() -> Value {
+        let entry = |key: &str, value: Value, layers: Value| json!({ "key": key, "value": value, "layers": layers });
+        json!({ "settings": [
+            entry("defaults.model", json!("big"), json!([])),
+            entry("defaults.approve", json!(true), json!([])),
+            entry("defaults.context_limit", json!(4096), json!([])),
+            entry("review.enabled", json!(true), json!([])),
+            entry("review.preflight", json!(false), json!([])),
+            entry("defaults.backend", json!("oxinfer"), json!([
+                { "source": "env", "value": "oxinfer" },
+                { "source": "user", "value": "claude" },
+            ])),
+        ]})
+    }
+
+    #[test]
+    fn a_remotes_screen_shows_what_the_owner_answered() {
+        let session = json!({ "backend": "oxinfer", "model": "big", "mode": "yolo" });
+        let state = State::from_settings(&answered(), &session);
+        assert!(state.remote);
+        assert_eq!(state.active_backend, "oxinfer");
+        // The user's own choice, not what the environment makes of it.
+        assert_eq!(state.backend, "claude");
+        assert_eq!(state.model, "big");
+        assert!(state.auto_approve && state.review && !state.preflight);
+        assert_eq!(state.context_limit, 4096);
+        assert_eq!(state.value_text(Row::AutoApprove), "on (this session)");
+
+        // A CLI names its own model, and an answer may lack a setting.
+        let session = json!({ "backend": "claude", "model": "claude (sonnet)" });
+        let state = State::from_settings(&json!({ "settings": [] }), &session);
+        assert_eq!(state.model, "claude (sonnet)");
+        assert_eq!(state.backend, "auto");
+        assert!(!state.auto_approve && !state.review);
+    }
+
+    #[test]
+    fn a_remotes_screen_hands_back_what_was_changed() {
+        let session = json!({ "backend": "oxinfer", "model": "big", "mode": "yolo" });
+        let before = State::from_settings(&answered(), &session);
+        assert_eq!(changes(&before, &before), Vec::new());
+
+        let mut state = before.clone();
+        state.model = "small".into();
+        state.context_limit = 8192;
+        state.review = false;
+        state.preflight = true;
+        state.backend = "auto".into();
+        state.auto_approve = false;
+        let set = |label: &'static str, params: Value| Change::Set { label, params };
+        assert_eq!(
+            changes(&state, &before),
+            vec![
+                // The backend is the user's; the others are the project's,
+                // as the owner's screen saves them.
+                set(
+                    Row::Backend.label(),
+                    json!({ "key": "defaults.backend", "value": "auto" })
+                ),
+                set(
+                    "model",
+                    json!({ "key": "defaults.model", "value": "small", "scope": "project" })
+                ),
+                set(
+                    "context limit",
+                    json!({ "key": "defaults.context_limit", "value": 8192, "scope": "project" })
+                ),
+                set(
+                    Row::ReviewMode.label(),
+                    json!({ "key": "review.enabled", "value": false, "scope": "project" })
+                ),
+                set(
+                    Row::Preflight.label(),
+                    json!({ "key": "review.preflight", "value": true, "scope": "project" })
+                ),
+                // Not a setting the protocol writes: the session's mode.
+                Change::Line("/mode auto-edit".into()),
+            ]
+        );
+        state = before.clone();
+        state.auto_approve = true;
+        assert_eq!(changes(&state, &before), Vec::new());
+        let mut off = before.clone();
+        off.auto_approve = false;
+        assert_eq!(
+            changes(&before, &off),
+            vec![Change::Line("/mode yolo".into())]
+        );
     }
 }

@@ -1,9 +1,17 @@
-//! Browse jobs and Git results on the owner terminal. Tool calls, prompts
+//! Browse jobs and Git results on a terminal. Tool calls, prompts
 //! and notifications stay on the normal screen, outside the screen guard.
+//!
+//! The screen is the same at the terminal that owns the session ([`run`])
+//! and at a remote of it ([`Review`], driven by [`super::client`]): a
+//! [`Panel`] over the three sections `/workers list` prints, which says
+//! after each look what it needs next ([`Step`]) — the list read again, a
+//! report, a command put in the input line. Only where that is read
+//! differs: from the session here, from its owner there (`workers/list`,
+//! `workers/view`).
 
 use std::io::{self, Write};
 
-use super::config::ScreenGuard;
+use super::config::{BEHIND_POLL, Behind, ScreenGuard};
 use super::term::{self, Event, Key};
 use super::{Renderer, Session, TuiUi, pad_to};
 use anyhow::Result;
@@ -53,6 +61,22 @@ struct Panel {
     detail: Option<Vec<String>>,
     scroll: usize,
     offset: usize,
+    /// What goes on behind the screen, for its header (see [`Behind`]).
+    note: Option<String>,
+}
+
+/// What the screen needs once the user pressed a key that is not its own
+/// to serve.
+#[derive(Debug, PartialEq)]
+pub(super) enum Step {
+    /// Nothing more: the screen is closed.
+    Close,
+    /// The list read again, with this entry selected if it is still there.
+    Refresh(Option<String>),
+    /// The report `view` (`job`, `review`) of the entry `id`.
+    Open { view: &'static str, id: String },
+    /// This command in the input line, for the user to review and send.
+    Fill(String),
 }
 
 impl Panel {
@@ -79,7 +103,13 @@ impl Panel {
             detail: None,
             scroll: 0,
             offset: 0,
+            note: None,
         }
+    }
+
+    /// The report that was asked for ([`Step::Open`]), to show.
+    fn report(&mut self, text: &str) {
+        self.detail = Some(text.lines().map(String::from).collect());
     }
 
     fn entry(&self) -> Option<&Entry> {
@@ -100,7 +130,10 @@ impl Panel {
             }
             Ok(())
         };
-        line(0, term::REVERSE, &self.header)?;
+        match &self.note {
+            Some(note) => line(0, term::REVERSE, &format!("{}  ·  {note}", self.header))?,
+            None => line(0, term::REVERSE, &self.header)?,
+        }
         let Some(entry) = self.entry() else {
             line(
                 2,
@@ -156,8 +189,10 @@ impl Panel {
 
     /// Leave the alternate screen for any operation that might trigger a
     /// permission prompt. An action shortcut only fills the input line.
-    fn browse(&mut self) -> io::Result<Key> {
+    fn browse(&mut self, behind: &mut dyn FnMut() -> Behind) -> io::Result<Key> {
         let _guard = ScreenGuard::enter()?;
+        // Drawn again after a key or a resize, not after every wait.
+        let mut stale = true;
         loop {
             let (cols, rows) = term::size().unwrap_or((80, 24));
             let height = usize::from(rows.saturating_sub(4)).max(1);
@@ -166,12 +201,24 @@ impl Panel {
                 |lines| lines.len().saturating_sub(height),
             );
             self.scroll = self.scroll.min(max);
-            let mut out = io::stdout().lock();
-            self.draw(&mut out, cols, rows, height)?;
-            out.flush()?;
-            drop(out);
-            let Event::Key(k) = term::read()? else {
-                continue;
+            if std::mem::replace(&mut stale, true) {
+                let mut out = io::stdout().lock();
+                self.draw(&mut out, cols, rows, height)?;
+                out.flush()?;
+            }
+            let k = match term::poll(BEHIND_POLL)? {
+                Some(Event::Key(k)) => k,
+                Some(Event::Resize) => continue,
+                None => {
+                    let now = behind();
+                    // Nothing is left to browse: closed, as by its key.
+                    if now.gone {
+                        return Ok(Key::Char('q'));
+                    }
+                    stale = now.note != self.note;
+                    self.note = now.note;
+                    continue;
+                }
             };
             let cursor = if self.detail.is_some() {
                 &mut self.scroll
@@ -199,6 +246,34 @@ impl Panel {
             }
         }
     }
+
+    /// Show the screen until it needs something read or is done with:
+    /// what the key that ended the look asks for.
+    fn step(&mut self, behind: &mut dyn FnMut() -> Behind) -> io::Result<Step> {
+        let key = self.browse(behind)?;
+        Ok(self.asked(key))
+    }
+
+    /// What `key`, which [`browse`](Self::browse) did not serve, asks for.
+    fn asked(&self, key: Key) -> Step {
+        let entry = self.entry();
+        if key == Key::Char('r') && self.detail.is_none() {
+            return Step::Refresh(entry.map(|e| e.id.clone()));
+        }
+        let Some(entry) = entry else {
+            return Step::Close;
+        };
+        if let Some(command) = entry.command(key) {
+            return Step::Fill(command);
+        }
+        if !matches!(key, Key::Enter | Key::Char('r')) {
+            return Step::Close;
+        }
+        Step::Open {
+            view: if entry.job() { "job" } else { "review" },
+            id: entry.id.clone(),
+        }
+    }
 }
 
 /// Each refresh is explicit. Repeated polling would repeatedly trigger
@@ -206,28 +281,50 @@ impl Panel {
 pub(super) fn run(session: &mut Session, r: &mut Renderer) -> Result<()> {
     let mut panel = Panel::new(session.worker_overview(&mut TuiUi { r })?, None);
     loop {
-        let key = panel.browse()?;
-        let entry = panel.entry();
-        if key == Key::Char('r') && panel.detail.is_none() {
-            panel = Panel::new(
-                session.worker_overview(&mut TuiUi { r })?,
-                entry.map(|e| e.id.as_str()),
-            );
-            continue;
-        }
-        let Some(entry) = entry else { return Ok(()) };
-        if let Some(command) = entry.command(key) {
-            for ch in command.chars() {
-                r.editor.insert(ch);
+        match panel.step(&mut Behind::default)? {
+            Step::Close => return Ok(()),
+            Step::Refresh(selected) => {
+                panel = Panel::new(
+                    session.worker_overview(&mut TuiUi { r })?,
+                    selected.as_deref(),
+                );
             }
-            return Ok(());
+            Step::Fill(command) => {
+                for ch in command.chars() {
+                    r.editor.insert(ch);
+                }
+                return Ok(());
+            }
+            Step::Open { view, id } => {
+                let report = session.worker_detail(view, &id, &mut TuiUi { r })?;
+                panel.report(&report);
+            }
         }
-        if !matches!(key, Key::Enter | Key::Char('r')) {
-            return Ok(());
-        }
-        let action = if entry.job() { "job" } else { "review" };
-        let report = session.worker_detail(action, &entry.id, &mut TuiUi { r })?;
-        panel.detail = Some(report.lines().map(String::from).collect());
+    }
+}
+
+/// The screen at a remote, between two things its owner is asked for: the
+/// caller reads what a [`Step`] names (`workers/list`, `workers/view`) on
+/// the normal screen, where a prompt that reading causes can be answered,
+/// and comes back with it.
+pub(super) struct Review(Panel);
+
+impl Review {
+    /// The screen over the three sections `workers/list` answered with,
+    /// the entry `selected` under the cursor if it is among them.
+    pub(super) fn open(sections: [String; 3], selected: Option<&str>) -> Self {
+        Review(Panel::new(sections, selected))
+    }
+
+    /// The report that was asked for, to show at the next look.
+    pub(super) fn report(&mut self, text: &str) {
+        self.0.report(text);
+    }
+
+    /// Show the screen until it needs something or is closed. `behind`
+    /// says what the session does meanwhile.
+    pub(super) fn step(&mut self, behind: &mut dyn FnMut() -> Behind) -> io::Result<Step> {
+        self.0.step(behind)
     }
 }
 
@@ -265,5 +362,56 @@ mod tests {
             assert!(text.contains(s), "{text}");
         }
         panel.draw(&mut Vec::new(), 1, 1, 1).unwrap();
+    }
+
+    #[test]
+    fn a_key_the_screen_does_not_serve_says_what_it_needs() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let sections = || {
+            [
+                String::new(),
+                format!("job-{id} running test 2s"),
+                format!("{id} c0ffee tidy"),
+            ]
+        };
+        let mut panel = Panel::new(sections(), None);
+        // The first entry is the job: its report, its cancellation.
+        let job = format!("job-{id}");
+        let report = Step::Open {
+            view: "job",
+            id: job.clone(),
+        };
+        assert_eq!(panel.asked(Key::Enter), report);
+        assert_eq!(
+            panel.asked(Key::Char('x')),
+            Step::Fill(format!("/workers cancel {job}"))
+        );
+        assert_eq!(panel.asked(Key::Char('r')), Step::Refresh(Some(job)));
+        assert_eq!(panel.asked(Key::Esc), Step::Close);
+        assert_eq!(panel.asked(Key::Char('q')), Step::Close);
+        // The second is the result: its review, read again with `r` once
+        // it is open.
+        panel.index = 1;
+        let review = Step::Open {
+            view: "review",
+            id: id.into(),
+        };
+        assert_eq!(panel.asked(Key::Enter), review);
+        panel.report("one\ntwo");
+        assert_eq!(panel.detail.as_ref().map(Vec::len), Some(2));
+        assert_eq!(panel.asked(Key::Char('r')), review);
+        // The title says what goes on behind the screen.
+        panel.note = Some("a turn is running".into());
+        let mut buf = Vec::new();
+        panel.draw(&mut buf, 120, 24, 20).unwrap();
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("a turn is running")
+        );
+        // With nothing to select there is only the list to read again.
+        let empty = Panel::new([String::new(), String::new(), String::new()], None);
+        assert_eq!(empty.asked(Key::Char('r')), Step::Refresh(None));
+        assert_eq!(empty.asked(Key::Enter), Step::Close);
     }
 }

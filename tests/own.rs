@@ -2813,9 +2813,10 @@ fn remote_control_makes_a_second_terminal_of_the_same_session() {
     remote.wait_for("› /mode ask-edits  ← the owner's terminal");
     remote.wait_for("mode: ask-edits");
     remote.wait_for("· ask-edits");
-    // What cannot be done from here says so.
+    // The settings screen is each terminal's own.
     remote.line("/config");
-    remote.wait_for("the settings screen is the owner terminal's");
+    remote.wait_for("atelier · settings · active backend");
+    remote.keys(b"q");
 
     // One owner, one instance: the remote is nobody among them.
     assert_eq!(instances(), 1);
@@ -3035,6 +3036,349 @@ fn a_remote_terminal_outlives_nothing_and_ends_nothing() {
     assert_eq!(remote.exit(), 0);
     assert_eq!(owner.exit(), -1);
     assert!(ateliers_in(&dir).is_empty());
+}
+
+// ------------------------------------- a remote terminal, like the owner's
+
+/// How often `needle` was drawn on `term` so far: a screen is drawn again
+/// with every key.
+fn drawn(term: &Term, needle: &str) -> usize {
+    term.text().matches(needle).count()
+}
+
+/// The settings screen is every terminal's own. At a remote it is put up on
+/// what the owner says the settings are, says what the session does behind
+/// it, and what is changed on it is saved where the owner's screen saves
+/// it: by the owner, in the project's file and the user's.
+#[test]
+fn a_remote_terminal_edits_the_settings_on_a_screen_of_its_own() {
+    let mock = Mock::scripted(|n, body| {
+        if after_tool(body) {
+            return answer("finished");
+        }
+        match last_user(body).contains("hold") {
+            true => gated_bash(&format!("call_{n}")),
+            false => answer("re"),
+        }
+    });
+    let dir = project("settings");
+    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    cmd.env_remove("ATELIER_APPROVE");
+    let mut owner = Term::spawn(cmd);
+    wait_owner(&dir, owner.pid());
+    owner.wait_for("/help for commands");
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session");
+
+    // The session goes on behind the screen, and the screen says when it
+    // waits for an answer: given on the normal screen, once this one is
+    // left.
+    remote.line("/config");
+    remote.wait_for("atelier · settings · active backend openai");
+    remote.wait_for("off (this session)");
+    owner.line("hold");
+    remote.wait_for("the session waits for your answer: leave this screen to give it");
+    remote.keys(b"q");
+    remote.wait_for("› hold  ← the owner's terminal");
+    remote.wait_for("approval needed [y/a/n]");
+    remote.keys(b"y");
+    wait_until("the command to start", || dir.join("started").exists());
+    std::fs::write(dir.join("go"), "").unwrap();
+    remote.wait_for("finished");
+    wait_idle(&dir);
+    // Nothing was changed, so nothing was written.
+    assert!(!dir.join("atelier.toml").exists());
+
+    // The model and the context limit are edited, auto-approve and the
+    // backend are switched; leaving the screen saves.
+    let shown = drawn(&remote, "atelier · settings");
+    remote.line("/config");
+    remote.wait_times("atelier · settings", shown + 1);
+    let erase = [0x7f_u8; 12];
+    remote.keys(b"\r");
+    remote.keys(&erase);
+    remote.keys(b"tuned\rj j\r");
+    remote.keys(&erase);
+    remote.keys(b"9000\rjjj ");
+    remote.wait_for("codex (user, next session)");
+    remote.keys(b"s");
+    // Auto-approve is the session's mode: switched, as `/mode` switches it.
+    remote.wait_for("› /mode yolo");
+    remote.wait_for("mode: yolo");
+    owner.wait_for("› /mode yolo  ← remote ");
+    remote.wait_for("· tuned ·");
+    remote.wait_for("· yolo");
+    owner.wait_for(" tuned ·");
+    let saved = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
+    let project_file = dir.join("atelier.toml");
+    wait_until("the project's settings to be saved", || {
+        let saved = saved(&project_file);
+        saved.contains("model = \"tuned\"") && saved.contains("context_limit = 9000")
+    });
+    // Not a file's to switch every prompt off: the mode is this session's.
+    assert!(!saved(&project_file).contains("approve"));
+    let user_file = dir.join(".no-user-config/atelier/atelier.toml");
+    wait_until("the user's settings to be saved", || {
+        saved(&user_file).contains("backend = \"codex\"")
+    });
+    assert!(!saved(&project_file).contains("backend"));
+
+    // The owner's own answer is what the next look at the screen shows.
+    wait_idle(&dir);
+    let shown = drawn(&remote, "9000");
+    remote.line("/config");
+    remote.wait_times("9000", shown + 1);
+    remote.wait_for("on (this session)");
+    remote.keys(b"q");
+
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}
+
+/// The review screen of Azusa's jobs and results is every terminal's own
+/// too: at a remote the list and the reports are read by the owner, and
+/// the action chosen on the screen is a line to send like any other.
+#[test]
+fn a_remote_terminal_reviews_the_workers_on_a_screen_of_its_own() {
+    let mock = echo();
+    let dir = project("review");
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&*dir)
+            .env("HOME", dir.with_extension("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("notes"), "one\n").unwrap();
+    git(&["add", "notes"]);
+    git(&["commit", "-qm", "start"]);
+    // What a worker will have made: a commit the checkout does not have.
+    std::fs::write(dir.join("notes"), "one\ntwo\n").unwrap();
+    git(&["commit", "-qam", "add the second note"]);
+    let result = git(&["rev-parse", "HEAD"]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let id = "0123456789abcdef0123456789abcdef";
+
+    let mut owner = Term::owner(&mock, &dir, &["--mode", "delegate"]);
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session");
+    remote.line("/workers");
+    remote.wait_for("Azusa workers  ·  main");
+    remote.wait_for("No jobs or Git results yet.");
+
+    // `r` reads the list again: the result that came meanwhile is on it.
+    git(&["update-ref", &format!("refs/atelier/workers/{id}"), &result]);
+    remote.keys(b"r");
+    remote.wait_for("add the second note");
+    remote.wait_for("t test   b rebase   m merge");
+    // Enter reads its review, Esc is back on the list.
+    let listed = drawn(&remote, "Enter review");
+    remote.keys(b"\r");
+    remote.wait_for("Commits");
+    remote.wait_for("+two");
+    remote.keys(b"\x1b");
+    remote.wait_times("Enter review", listed + 1);
+    // An action is a command put on the input line, to look at and send:
+    // the merge asks before it moves the checkout, and is answered here.
+    remote.keys(b"m");
+    remote.wait_for(&format!("› /workers merge {id}"));
+    remote.keys(b"\r");
+    remote.wait_for("Fast-forward your checkout from");
+    owner.wait_for("Fast-forward your checkout from");
+    remote.line("2");
+    wait_until("the checkout to have the result", || {
+        std::fs::read_to_string(dir.join("notes")).is_ok_and(|notes| notes == "one\ntwo\n")
+    });
+    assert_eq!(git(&["rev-parse", "HEAD"]), result);
+
+    // The same over the socket, for any front end; and what cannot be
+    // read is an error, not a screen.
+    wait_idle(&dir);
+    let mut raw = Remote::attach(&dir, false);
+    let list = raw.result("workers/list", json!({}));
+    assert!(
+        list["status"].as_str().unwrap().starts_with("## main"),
+        "{list}"
+    );
+    assert_eq!(list["jobs"], "No Azusa jobs in this project.", "{list}");
+    assert!(list["results"].as_str().unwrap().starts_with(id), "{list}");
+    let log = raw.result("workers/view", json!({ "view": "log", "id": id }));
+    assert!(log["text"].is_string(), "{log}");
+    let unknown = "f".repeat(32);
+    for (params, code) in [
+        (json!({ "view": "everything", "id": id }), -32602),
+        (json!({ "view": "diff" }), -32602),
+        (json!({ "view": "diff", "id": unknown }), -32603),
+    ] {
+        let refused = raw.call("workers/view", params);
+        assert_eq!(refused["error"]["code"], code, "{refused}");
+    }
+
+    // Without delegate mode there is nothing to browse: the screen does
+    // not open, and the reason is said.
+    remote.line("/mode auto-edit");
+    remote.wait_for("mode: auto-edit");
+    remote.line("/workers");
+    remote.wait_for("Azusa workers need delegate mode");
+
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}
+
+/// Ctrl-C on an empty line does at a remote what it does at the owner's
+/// terminal: it drops what waits for the turn — what this terminal sent to
+/// it included — or else stops the turn, or else, between turns, ends the
+/// `/loop`s. And nothing starts under the fingers of somebody typing at a
+/// remote: a loop waits for the line to be sent or given up.
+#[test]
+fn a_remote_terminal_is_typed_at_and_interrupts_like_the_owners() {
+    let mock = Mock::scripted(|n, body| {
+        if after_tool(body) {
+            return answer("finished");
+        }
+        match last_user(body).contains("hold") {
+            true => gated_bash(&format!("call_{n}")),
+            false => answer("all green"),
+        }
+    });
+    let dir = project("keys");
+    let mut owner = Term::owner(&mock, &dir, &[]);
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session");
+
+    // A line is under way at the remote: the loop does not run.
+    remote.keys(b"hal");
+    remote.wait_for("› hal");
+    owner.line("/loop 10m look at the build");
+    owner.wait_for("loop 1: every 10m");
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(mock.requests(), 0);
+    // The line is given up: it does.
+    remote.keys(b"\x7f\x7f\x7f");
+    remote.wait_for("⏰ loop 1 (run 1 of 50): look at the build");
+    remote.wait_for("all green");
+    remote.line("/loop");
+    remote.wait_for("1 of 50 runs, next in");
+    // Between turns, Ctrl-C ends the loops.
+    remote.keys(b"\x03");
+    remote.wait_for("⏰ stopped 1 loop(s)");
+    owner.wait_for("⏰ stopped 1 loop(s)");
+
+    // During a turn, it first drops what waits for the turn...
+    remote.line("hold");
+    wait_until("the command to start", || dir.join("started").exists());
+    remote.line("one more thing");
+    owner.wait_for("› one more thing  (queued · remote ");
+    remote.keys(b"\x03");
+    remote.wait_for("! dropped 1 queued message(s)");
+    owner.wait_for("! dropped 1 queued message(s) (asked at remote ");
+    // ... and then, with nothing left to drop, stops the turn.
+    remote.keys(b"\x03");
+    remote.wait_for("! stopping…");
+    wait_idle(&dir);
+    let heard = |text: &str| (0..mock.requests()).any(|n| mock.body(n).contains(text));
+    assert!(!heard("one more thing"));
+
+    // What is typed before the owner has said that a turn started is that
+    // turn's, as it is at the owner's terminal: it does not wait for the
+    // turn's end to become a prompt of its own.
+    std::fs::remove_file(dir.join("started")).unwrap();
+    remote.keys(b"hold on\rand then this\r");
+    wait_until("the command to start", || dir.join("started").exists());
+    owner.wait_for("› and then this  (queued · remote ");
+    std::fs::write(dir.join("go"), "").unwrap();
+    remote.wait_times("all green", 2);
+    wait_idle(&dir);
+    assert!(heard("and then this"));
+    // Three turns: the loop's, the one that was stopped, and this one.
+    remote.wait_for("· turn 3");
+    assert!(!remote.text().contains("· turn 4"));
+
+    // The same over the socket. With no turn there is nothing to take
+    // back, and no loop to stop.
+    let mut raw = Remote::attach(&dir, false);
+    let none = raw.call("turn/unsteer", json!({}));
+    assert_eq!(none["error"]["code"], -32003, "{none}");
+    assert_eq!(
+        raw.result("loops/stop", json!({})),
+        json!({ "stopped": false })
+    );
+    let odd = raw.call("session/typing", json!({ "typing": "yes" }));
+    assert_eq!(odd["error"]["code"], -32602, "{odd}");
+    // A remote that leaves in the middle of a line holds nothing up.
+    assert_eq!(
+        raw.result("session/typing", json!({ "typing": true })),
+        json!({})
+    );
+    owner.line("/loop 10m look again");
+    owner.wait_for("loop 2: every 10m");
+    thread::sleep(Duration::from_millis(600));
+    assert!(!heard("look again"));
+    drop(raw);
+    remote.wait_for("⏰ loop 2 (run 1 of 50): look again");
+    remote.wait_times("all green", 3);
+    wait_idle(&dir);
+
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    owner.line("/quit");
+    assert_eq!(owner.exit(), 0);
+}
+
+/// A session with no terminal of its own has no screen to draw the
+/// settings on: `/config` reaching it as a line of its own — steered into a
+/// turn, served when the turn is over — prints them, and the session goes
+/// on. (A remote terminal's `/config` is its own screen, above.)
+#[test]
+fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
+    let mock = Mock::scripted(|n, body| {
+        if after_tool(body) {
+            return answer("finished");
+        }
+        match last_user(body).contains("hold") {
+            true => gated_bash(&format!("call_{n}")),
+            false => answer("re"),
+        }
+    });
+    let dir = project("bare");
+    let _guard = Managed(&dir);
+    let mut manager = Term::start(&mock, &dir, &["manager"]);
+    manager.wait_for("Atelier Manager");
+    manager.keys(b"n\r");
+    manager.wait_for("Managed session ready");
+    let owner = record(&dir).unwrap();
+    assert_eq!(owner["kind"], "managed");
+
+    let mut raw = Remote::attach(&dir, false);
+    raw.result("turn/start", json!({ "text": "hold" }));
+    wait_until("the command to start", || dir.join("started").exists());
+    raw.result("turn/steer", json!({ "text": "/config" }));
+    std::fs::write(dir.join("go"), "").unwrap();
+    let (_, ended) = raw.turn();
+    assert!(ended["error"].is_null(), "{ended}");
+    let said = raw.next("the settings, printed", |m| {
+        m["method"] == "event/idle"
+            && m["params"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("context limit:"))
+    });
+    assert_eq!(said["params"]["kind"], "info", "{said}");
+    // And it is still there to be asked.
+    wait_idle(&dir);
+    assert_eq!(raw.result("owner/status", json!({}))["pid"], owner["pid"]);
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
 }
 
 /// `--attach` where it cannot be had: an owner that takes no remote is

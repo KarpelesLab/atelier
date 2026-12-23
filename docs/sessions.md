@@ -325,8 +325,11 @@ Fixed the off-by-one in `parser::nested`.
 - **During a turn** a line typed at the remote joins it, as at the owner's
   (`(queued)`, then delivered at the turn's next step); a slash command
   waits for the turn's end, with what is typed behind it. Ctrl-C on an
-  empty line drops what is waiting, or else stops the turn — from either
-  terminal.
+  empty line drops what is waiting — what the remote sent to the turn
+  included — or else stops the turn, from either terminal; between turns
+  it ends the [`/loop`s](loops.md), from either too. And nothing starts
+  under the fingers of either: a loop waits while a line is under way at
+  the remote, as it does for the owner's input line.
 - **An approval or a question** (`⚠ allow tool 'bash'?`, the
   [`ask` tool](tools.md#ask)) is put to both. Whoever answers first has
   answered; the other terminal takes its prompt down with a line saying so
@@ -340,10 +343,15 @@ Fixed the off-by-one in `parser::nested`.
   leaves echo on; a password is read without).
 - **Slash commands run in the owner**, where the session and its settings
   live: `/model`, `/mode`, `/compact`, `/new`, `/mcp add`, `/agents`, a
-  custom command — each changes the one session, for both terminals. Three
+  custom command — each changes the one session, for both terminals. Four
   are the terminal's own: `/quit` (also `/exit`, `/detach`, Ctrl-D) leaves
-  the remote and nothing else, `/stop` ends the session, and `/config`
-  says that the settings screen is the owner terminal's.
+  the remote and nothing else; `/stop` ends the session; `/config` is the
+  settings screen on the remote's own terminal, showing the owner's
+  settings and saving where the owner's screen saves (its auto-approve row
+  switches the session's mode, as `/mode yolo` does, and writes no file);
+  and `/workers` is the [review screen](worker-review.md) there, the same
+  way. The session goes on behind either screen, whose title says when a
+  turn runs or an answer is waited for.
 - **Leaving ends nothing**: quit, Ctrl-D, a closed terminal, a killed
   remote — the session, the turn in progress and everything it runs go on,
   and the owner's transcript notes `· remote 2 detached`. The last line on

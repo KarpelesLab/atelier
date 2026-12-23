@@ -1230,6 +1230,26 @@ mod tests {
         }
     }
 
+    /// The `/config` screen of a remote saves through `settings/set`: the
+    /// backend to the user's file and the other rows to the project's (see
+    /// `tui::config`). Auto-approve is the one row that is not written
+    /// here: a remote switches the session's mode instead.
+    #[test]
+    fn the_screens_rows_are_what_a_remote_saves_them_as() {
+        for spec in screen() {
+            let scope = match spec.key {
+                "defaults.backend" => Scope::User,
+                _ => Scope::Project,
+            };
+            assert_eq!(
+                spec.scopes.contains(&scope),
+                spec.key != "defaults.approve",
+                "{}",
+                spec.key
+            );
+        }
+    }
+
     #[test]
     fn choices_are_the_names_the_code_knows() {
         let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
