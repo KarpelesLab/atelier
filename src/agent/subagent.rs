@@ -92,7 +92,9 @@
 //! happens, not when the session next looks), with a copy of that event's
 //! hooks the job took along ([`Watch`]); what the hooks say is appended to
 //! the report. A child in a process of its own is watched from here like
-//! any other: its process fires neither.
+//! any other: its process fires neither. A child that was announced and
+//! then cannot be started (no worktree, no thread) gets its stop all the
+//! same, as a failure: every start has one.
 
 mod background;
 pub(super) mod process;
@@ -370,6 +372,7 @@ struct Job {
 
 /// What a job takes along to fire `subagent_stop` when its child ends: the
 /// hooks of that event, and the child as its `task` call described it.
+#[derive(Clone)]
 struct Watch {
     hooks: Hooks,
     /// Where the project stands when the child ends, which may not be where
@@ -391,11 +394,46 @@ impl Watch {
     /// `outcome`, leaving `worktree` behind if it left one. What the hooks
     /// have to say about it, for its report.
     fn stopped(
-        mut self,
+        self,
         agent: &str,
         outcome: &Outcome,
         worktree: Option<&Path>,
         link: &Link,
+    ) -> Option<String> {
+        let end = hooks::SubagentEnd {
+            status: outcome.status.word(),
+            steps: outcome.steps,
+            report: &outcome.text,
+            worktree,
+        };
+        // Like the notices of the child's own hooks: a line of its activity.
+        let mut notify = |notice: &str| link.activity(clip(&format!("! {notice}")));
+        self.fire(agent, &end, &mut notify)
+    }
+
+    /// The child of `agent` was announced to the `subagent_start` hooks and
+    /// then could not be started — no worktree to be had, no thread —
+    /// which `error`, the call's result, says. Every start the hooks let
+    /// through has its stop: this one failed before its first step. What
+    /// the hooks say is added to `error` like to any report.
+    fn never_started(self, agent: &str, error: &mut String, ui: &mut dyn Ui) {
+        let end = hooks::SubagentEnd {
+            status: Status::Failed.word(),
+            steps: 0,
+            report: error,
+            worktree: None,
+        };
+        if let Some(said) = self.fire(agent, &end, &mut |notice| ui.notice(notice)) {
+            error.push_str("\n\n");
+            error.push_str(&hooks::context_block(&said));
+        }
+    }
+
+    fn fire(
+        mut self,
+        agent: &str,
+        end: &hooks::SubagentEnd,
+        notify: &mut dyn FnMut(&str),
     ) -> Option<String> {
         self.hooks.set_trust(self.trust.hooks_state());
         let subagent = hooks::Subagent {
@@ -407,15 +445,7 @@ impl Watch {
             worktree: self.worktree,
             process: self.process,
         };
-        let end = hooks::SubagentEnd {
-            status: outcome.status.word(),
-            steps: outcome.steps,
-            report: &outcome.text,
-            worktree,
-        };
-        // Like the notices of the child's own hooks: a line of its activity.
-        let mut notify = |notice: &str| link.activity(clip(&format!("! {notice}")));
-        self.hooks.subagent_stop(&subagent, &end, &mut notify)
+        self.hooks.subagent_stop(&subagent, end, notify)
     }
 }
 
@@ -593,7 +623,10 @@ impl Session {
                     let worktree = match self.isolate(task.isolation, id) {
                         Ok(worktree) => worktree,
                         // Asked for and not to be had: the call fails.
-                        Err(msg) => {
+                        Err(mut msg) => {
+                            if let Some(watch) = watch {
+                                watch.never_started(&task.agent.name, &mut msg, ui);
+                            }
                             ui.tool_end(&call.name, &msg, false);
                             slots.push(Slot::Settled(msg));
                             continue;
@@ -755,8 +788,11 @@ impl Session {
         };
         let worktree = match self.isolate(task.isolation, || id.clone()) {
             Ok(worktree) => worktree,
-            Err(msg) => {
+            Err(mut msg) => {
                 seat.withdraw();
+                if let Some(watch) = watch {
+                    watch.never_started(&name, &mut msg, ui);
+                }
                 return Err(msg);
             }
         };
@@ -807,14 +843,20 @@ impl Session {
             prompt: task.prompt,
             link,
             worktree,
-            watch,
+            // The job goes to its thread, or — if there is none to be
+            // had — nowhere: a copy stays to say so.
+            watch: watch.clone(),
         };
         let thread = std::thread::Builder::new().name(id.clone());
         if let Err(e) = thread.spawn(move || job.run()) {
             seat.withdraw();
             // The worktree made for it went with the job; nobody is in it.
             worktree::clean(&self.root, &[], Some(&id));
-            return Err(format!("error: could not start the agent's thread: {e}"));
+            let mut msg = format!("error: could not start the agent's thread: {e}");
+            if let Some(watch) = watch {
+                watch.never_started(&name, &mut msg, ui);
+            }
+            return Err(msg);
         }
         ui.info(&format!(
             "⤷ {name} {id}: {} (in the background)",

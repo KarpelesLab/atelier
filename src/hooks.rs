@@ -238,6 +238,7 @@ pub struct SubagentEnd<'a> {
 }
 
 /// The hooks of a session and whether the project's may run.
+#[derive(Clone)]
 pub struct Hooks {
     root: PathBuf,
     /// The user's hooks, then the project's.
@@ -609,11 +610,9 @@ impl Hooks {
             .cloned()
             .collect();
         (!hooks.is_empty()).then(|| Hooks {
-            root: self.root.clone(),
             hooks,
             problems: Vec::new(),
-            trust: self.trust,
-            session: self.session.clone(),
+            ..self.clone()
         })
     }
 

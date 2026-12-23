@@ -6338,6 +6338,55 @@ fn an_isolated_subagents_hooks_are_told_of_its_worktree() {
     }
 }
 
+/// Subagent hooks 4b — a start that comes to nothing. The hooks let the
+/// subagent start, and then there is no worktree to give it (the project
+/// is no git repository): the call fails, no request is made for the
+/// agent — and `subagent_stop` still fires, as a failure before its first
+/// step, so that every start a hook saw has its stop. In the background
+/// alike, where the agent is not left listed.
+#[test]
+fn a_subagent_that_cannot_be_started_still_gets_its_stop() {
+    for background in [false, true] {
+        let call = serde_json::json!({"isolation": "worktree", "background": background});
+        // No notice will come: the parent goes on once it has the error.
+        let mock = Mock::by_body(Arc::new(move |body| {
+            match messages_of(&request(body), "tool").len() {
+                0 => {
+                    let mut arguments = serde_json::json!({
+                        "agent": "general",
+                        "prompt": "CHILD-TASK",
+                        "description": "look around",
+                    });
+                    for (key, value) in call.as_object().into_iter().flatten() {
+                        arguments[key] = value.clone();
+                    }
+                    json_tool_call("call_task", "task", arguments)
+                }
+                _ => text_response("parent done"),
+            }
+        }));
+        let dir = unique_dir(&format!("hook-subagent-nowhere-{background}"));
+        let out = run_with_hooks(&mock, &dir, SUBAGENT_HOOKS, true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(mock.requests(), 2, "{stderr}");
+
+        let (start, stop) = one_subagents_events(&dir);
+        assert_eq!(start["isolation"], "worktree");
+        assert_eq!(stop["background"], background);
+        assert_eq!(stop["status"], "failed");
+        assert_eq!(stop["steps"], 0);
+        let report = stop["report"].as_str().unwrap();
+        assert!(report.starts_with("error: "), "{report}");
+        assert!(stop.get("worktree").is_none(), "{stop}");
+        let results = messages_of(&request(&mock.body(1)), "tool");
+        assert!(
+            results[0].starts_with(report) && results[0].ends_with(&hook_note("STOP")),
+            "{results:?}"
+        );
+    }
+}
+
 /// Subagent hooks 5 — as a process. The parent fires both events, once
 /// each, for an agent that runs in a process of its own exactly as for one
 /// on a thread: the process is handed the task with the start hook's

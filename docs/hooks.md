@@ -209,7 +209,7 @@ Notes on the details:
 | `id` | both | A background agent's id (`agent-1`), as `/agents` shows it. Absent in the foreground |
 | `isolation` | both | `"worktree"` when it works in a [git worktree of its own](agents.md#worktree-isolation), else `"none"` |
 | `process` | both | `true` when it runs [as a process of its own](agents.md#as-a-process) |
-| `status` | stop | `done` — it answered; `wrapped-up` — it used up its steps and its answer is the wrap-up report; `failed` — its conversation failed, or its process died; `stopped` — a background agent that was stopped before it answered |
+| `status` | stop | `done` — it answered; `wrapped-up` — it used up its steps and its answer is the wrap-up report; `failed` — its conversation failed, its process died, or it could not be started after all (see below); `stopped` — a background agent that was stopped before it answered |
 | `steps` | stop | Model requests it made |
 | `report` | stop | What the session that started it is given, cut at 16 KiB: its final message with the footer and, after a worktree, what is in it — or the error |
 | `worktree` | stop | The path of its worktree, when it left changes in one. Absent when it had none, or changed nothing and the worktree was removed |
@@ -242,8 +242,13 @@ Notes on the details:
   stand in their place: `subagent_start` after the [permission
   rules](permissions.md) have let `task` through (so `allow` has nothing
   left to decide, and is ignored), `subagent_stop` when there is a report.
-  A call that never starts a subagent — refused by a rule, by you or by a
-  `subagent_start` hook, malformed, past a limit — fires no `subagent_stop`.
+  A call that never comes to `subagent_start` — refused by a rule or by
+  you, malformed, past a limit — or that a `subagent_start` hook refuses,
+  fires no `subagent_stop`.
+- **Every start the hooks let through has its stop.** A subagent that
+  then cannot be started — there is no worktree to give it, say — fails
+  the `task` call, and `subagent_stop` fires for it with `status`
+  `failed`, `steps` 0 and the error as `report`.
 - **Several `task` calls in one step** fire `subagent_start` one after the
   other, in call order. Their `subagent_stop` hooks run as each subagent
   ends, possibly at the same time.
