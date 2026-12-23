@@ -191,12 +191,13 @@ pub fn tool_call(id: &str, name: &str, arguments: Value) -> Vec<u8> {
     sse(&[format!("data: {chunk}\n\n")])
 }
 
-/// A `bash` call that says it started (the file `started`) and waits for
-/// the test to let it go (the file `go`): a turn held open for as long as
-/// the test wants, in the session's directory. It gives up by itself after
-/// a minute, so that a session killed under it leaves no loop behind.
+/// A `bash` call that says it started (its shell's pid in the file
+/// `started`) and waits for the test to let it go (the file `go`): a turn
+/// held open for as long as the test wants, in the session's directory. It
+/// gives up by itself after a minute, so that a session killed under it
+/// leaves no loop behind.
 pub fn gated_bash(id: &str) -> Vec<u8> {
-    let command = "echo > started; i=0; while [ ! -e go ] && [ $i -lt 3000 ]; do sleep 0.02; \
+    let command = "echo $$ > started; i=0; while [ ! -e go ] && [ $i -lt 3000 ]; do sleep 0.02; \
                    i=$((i+1)); done; echo released";
     tool_call(id, "bash", json!({ "command": command }))
 }
@@ -236,6 +237,9 @@ impl std::ops::Deref for Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        // A session in the background is detached from whoever started it,
+        // by design: none outlives its test, passed or not.
+        end_ateliers_in(&self.0);
         // The test's coordinator goes with it, passed or not.
         stop_coordinator(&self.0);
         if thread::panicking() {
@@ -325,6 +329,7 @@ pub fn atelier(mock: &Mock, home: &Path, cwd: &Path, args: &[&str]) -> Command {
         .env("HOME", home.with_extension("home"))
         .env("TERM", "xterm")
         .env_remove("ATELIER_NO_COORDINATOR")
+        .env_remove("ATELIER_FOREGROUND")
         .env_remove("ATELIER_COORDINATOR_WAKE")
         .env_remove("ATELIER_TRUST_HOOKS")
         .env_remove("ATELIER_TRUST_PROJECT")
@@ -394,6 +399,37 @@ pub fn ateliers_in(dir: &Path) -> Vec<u32> {
         }
     }
     found
+}
+
+/// Kill every atelier still running in `dir`, and what each started: a
+/// session's background process is the leader of a process group of its
+/// own.
+pub fn end_ateliers_in(dir: &Path) {
+    let left = ateliers_in(dir);
+    for pid in &left {
+        for target in [format!("-{pid}"), pid.to_string()] {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while left.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pid a process wrote to `file`, once it has.
+pub fn pid_in(file: &Path) -> u32 {
+    let mut pid = None;
+    wait_until(&format!("a pid in {}", file.display()), || {
+        pid = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        pid.is_some()
+    });
+    pid.unwrap()
 }
 
 // ------------------------------------------------- a process on pipes
@@ -640,9 +676,9 @@ impl Client {
 
 // ------------------------------------------------- a managed session
 
-/// Keep a managed session — detached from the test by design — from
-/// outliving a test that failed before closing it: asked to yield, which no
-/// tool under test ever does.
+/// Let a background session — detached from the test by design — end in
+/// good order when its test failed before ending it: asked to yield, which
+/// no tool under test ever does. ([`Project`] kills what is left after.)
 pub struct Managed<'a>(pub &'a Path);
 
 impl Drop for Managed<'_> {

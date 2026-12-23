@@ -8,9 +8,10 @@
 //! words, and by nothing having happened.
 //!
 //! Every session a test starts is ended by it: a process on the test's own
-//! pipes is killed with the test, a managed one — detached by design — is
-//! closed through the tools and guarded by [`Managed`] in case the test
-//! fails first, and each test's coordinator ends with its [`Project`].
+//! pipes is killed with the test, one in the background — detached by
+//! design — is closed or stopped through the tools, and whatever a failed
+//! test left in its directories is killed with its [`Project`], whose
+//! coordinator ends there too.
 
 #![cfg(all(target_os = "linux", feature = "tui"))]
 #![allow(dead_code)]
@@ -233,6 +234,7 @@ fn sessions_are_listed_and_named_by_directory_or_pid() {
             "session_answer",
             "session_approve",
             "session_close",
+            "session_stop",
         ]
     );
 
@@ -326,6 +328,7 @@ fn a_directory_with_several_sessions_names_none_of_them() {
         ),
         ("session_interrupt", json!({ "session": path(&shared) })),
         ("session_close", json!({ "session": path(&shared) })),
+        ("session_stop", json!({ "session": path(&shared) })),
         ("session_wait", json!({ "sessions": [path(&shared)] })),
     ] {
         let err = tools.refused(tool, arguments);
@@ -347,8 +350,11 @@ fn a_directory_with_several_sessions_names_none_of_them() {
     has(&err, "Nothing was done");
     let err = tools.refused("session_interrupt", json!({ "session": two.pid() }));
     has(&err, "is view only");
-    let err = tools.refused("session_close", json!({ "session": two.pid() }));
-    has(&err, "is not a managed session");
+    for ending in ["session_close", "session_stop"] {
+        let err = tools.refused(ending, json!({ "session": two.pid() }));
+        has(&err, "is not a background session");
+        has(&err, "Nothing was done");
+    }
 
     // Neither was told anything, stopped or ended.
     assert!(!mock.prompts().iter().any(|p| p.contains("stray")));
@@ -1001,8 +1007,11 @@ fn a_programs_session_takes_answers_only_and_a_view_only_one_nothing() {
         has(&err, &format!("(pid {program_pid}) takes answers only"));
         has(&err, "Nothing was done");
     }
-    let err = tools.refused("session_close", json!({ "session": dir }));
-    has(&err, "is not a managed session");
+    for ending in ["session_close", "session_stop"] {
+        let err = tools.refused(ending, json!({ "session": dir }));
+        has(&err, "is not a background session (its kind is serve)");
+        has(&err, "Nothing was done");
+    }
     // Its requests are Manager's to answer.
     program.result("turn/start", json!({ "text": "please choose" }));
     let asked = tools.wait(dir);
@@ -1056,8 +1065,12 @@ fn a_programs_session_takes_answers_only_and_a_view_only_one_nothing() {
         has(&err, &format!("(pid {closed_pid}) is view only"));
         has(&err, "Nothing was done");
     }
-    let err = tools.refused("session_close", json!({ "session": view }));
-    has(&err, "is not a managed session");
+    for ending in ["session_close", "session_stop"] {
+        let err = tools.refused(ending, json!({ "session": view }));
+        has(&err, "is not a background session (its kind is serve)");
+        has(&err, "Nothing was done");
+    }
+    assert!(alive(program_pid) && alive(closed_pid));
 
     assert!(!mock.prompts().iter().any(|p| p.contains("stray")));
     assert_eq!(program.piped.finish(), 0, "{}", program.piped.stderr());
@@ -1067,15 +1080,15 @@ fn a_programs_session_takes_answers_only_and_a_view_only_one_nothing() {
     assert!(ateliers_in(&viewed).is_empty());
 }
 
-// --------------------------------------------------------------- managed
+// ------------------------------------------------------ in the background
 
-/// A managed session is started in a directory — here from a copy of a
+/// A background session is started in a directory — here from a copy of a
 /// saved conversation — works like any other, outlives the server that
 /// started it, and is closed only when it has nothing left to do.
 #[test]
-fn a_managed_session_is_started_used_and_closed_when_idle() {
+fn a_background_session_is_started_used_and_closed_when_idle() {
     let mock = model();
-    let home = project("managed");
+    let home = project("background");
     let _guard = Managed(&home);
     let dir = path(&home);
     let mut tools = Tools::start(&mock, &home, &[]);
@@ -1086,7 +1099,7 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
     has(&none, "No saved conversations in");
     assert!(coordinator_pid(&home).is_none());
     let started = tools.ok("session_start", json!({ "directory": dir }));
-    has(&started, "Started a managed session");
+    has(&started, "Started a background session");
     let first = record(&home, &home).expect("an owner")["pid"].clone();
     let first = first.as_u64().unwrap() as u32;
     tools.ok(
@@ -1120,8 +1133,8 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
         "session_start",
         json!({ "directory": dir, "fork": original }),
     );
-    has(&started, "Started a managed session");
-    has(&started, "kind: managed · access: full");
+    has(&started, "Started a background session");
+    has(&started, "kind: background · access: full");
     let owner = record(&home, &home).expect("an owner");
     assert_eq!(owner["kind"], "managed");
     let pid = owner["pid"].as_u64().unwrap() as u32;
@@ -1129,7 +1142,7 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
     // The directory is taken: its session is the one to use.
     let err = tools.refused("session_start", json!({ "directory": dir }));
     has(&err, "a session is already running in");
-    has(&err, &format!("(pid {pid}), a managed session"));
+    has(&err, &format!("(pid {pid}), a background session"));
     has(&err, "Nothing was started");
     assert_eq!(record(&home, &home).unwrap(), owner);
 
@@ -1201,7 +1214,7 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
     has(&closed, "Closed ");
     has(&closed, &format!("(pid {pid})"));
     has(&closed, "Its conversation is saved");
-    wait_until("the managed session to be gone", || !alive(pid));
+    wait_until("the session's process to be gone", || !alive(pid));
     wait_until("the directory to be released", || {
         record(&home, &home).is_none()
     });
@@ -1226,11 +1239,122 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
         !alive(resumed) && record(&home, &home).is_none()
     });
 
-    // Only a managed session is closed from here.
+    // Only a background session is closed from here.
     let mut repl = Piped::repl(&mock, &home, &home);
     let err = tools.refused("session_close", json!({ "session": dir }));
-    has(&err, "is not a managed session (its kind is repl)");
+    has(&err, "is not a background session (its kind is repl)");
+    has(&err, "Nothing was done");
     assert!(alive(repl.pid()));
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    tools.finish();
+    assert!(ateliers_in(&home).is_empty());
+}
+
+/// A background session that is at work is left alone by `session_close`
+/// and ended by `session_stop`, the tool that says it will: the turn, the
+/// command it runs and the session's process end, and the conversation is
+/// there to carry on from. Nothing else is stopped from here.
+#[test]
+fn a_background_session_at_work_is_ended_only_by_session_stop() {
+    let mock = model();
+    let home = project("stop");
+    let _guard = Managed(&home);
+    let dir = path(&home);
+    let mut tools = Tools::start(&mock, &home, &[]);
+    has(&tools.instructions, "session_stop");
+
+    // The two ways to end a session say which is which.
+    let stop = tools.spec("session_stop");
+    let said = stop["description"].as_str().unwrap();
+    has(said, "interrupts work in progress");
+    has(
+        said,
+        "session_close, which only ends a session with nothing left to do, is the default",
+    );
+    assert_eq!(stop["annotations"]["destructiveHint"], true);
+    assert_eq!(stop["inputSchema"]["required"], json!(["session"]));
+    let close = tools.spec("session_close");
+    has(close["description"].as_str().unwrap(), "nothing left to do");
+
+    tools.ok("session_start", json!({ "directory": dir }));
+    let owner = record(&home, &home).expect("an owner");
+    assert_eq!(owner["kind"], "managed");
+    let pid = owner["pid"].as_u64().unwrap() as u32;
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "say alpha" }),
+    );
+    assert!(tools.wait(dir).starts_with("Turn over:"));
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "please hold" }),
+    );
+    let shell = pid_in(&home.join("started"));
+    assert!(alive(shell));
+
+    // At work, it is not closed.
+    let err = tools.refused("session_close", json!({ "session": dir }));
+    has(&err, "was not closed");
+    has(&err, "Nothing was stopped");
+    assert!(alive(pid) && alive(shell));
+
+    let stopped = tools.ok("session_stop", json!({ "session": dir }));
+    has(&stopped, "Stopped ");
+    has(&stopped, &format!("(pid {pid}): its process has ended"));
+    has(&stopped, "Ended with it: turn 2, cut short");
+    has(&stopped, "Its conversation is saved");
+    assert!(!alive(pid));
+    wait_until("the command it was running to be gone", || !alive(shell));
+    wait_until("the directory to be released", || {
+        record(&home, &home).is_none()
+    });
+    // The command was killed, not let go, and no atelier is left in the
+    // directory but the server that was asked.
+    assert!(!home.join("go").exists());
+    assert_eq!(ateliers_in(&home), vec![tools.client.piped.pid()]);
+    let board = tools.ok("sessions_list", json!({}));
+    lacks(&board, &format!("pid {pid}"));
+    let err = tools.refused("session_stop", json!({ "session": dir }));
+    has(&err, "no session is running");
+    // The turn that was cut reached the model once, and no further.
+    assert_eq!(
+        mock.prompts().iter().filter(|p| p.contains("hold")).count(),
+        1
+    );
+
+    // The conversation carries on in a new session, from what was saved.
+    tools.ok("session_start", json!({ "directory": dir }));
+    let next = record(&home, &home).expect("an owner")["pid"].clone();
+    let next = next.as_u64().unwrap() as u32;
+    assert_ne!(next, pid);
+    let read = tools.ok("session_read", json!({ "session": dir, "history": 10 }));
+    has(&read, "user: say alpha");
+    has(&read, "assistant: re: alpha");
+    // Idle, it is stopped as well — and says there was nothing to cut.
+    let stopped = tools.ok("session_stop", json!({ "session": next }));
+    has(&stopped, "It was idle");
+    assert!(!alive(next));
+    wait_until("the directory to be released", || {
+        record(&home, &home).is_none()
+    });
+
+    // Only a background session is stopped from here: not one that runs in
+    // its own program's process, at work or not.
+    let mut repl = Piped::repl(&mock, &home, &home);
+    std::fs::remove_file(home.join("started")).unwrap();
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "again hold" }),
+    );
+    let shell = pid_in(&home.join("started"));
+    let err = tools.refused("session_stop", json!({ "session": dir }));
+    has(&err, "is not a background session (its kind is repl)");
+    has(&err, "Nothing was done");
+    assert!(alive(repl.pid()) && alive(shell));
+    std::fs::write(home.join("go"), "").unwrap();
+    let over = tools.wait(dir);
+    assert!(over.starts_with("Turn over:"), "{over}");
+    has(&over, "done: hold");
     assert_eq!(repl.finish(), 0, "{}", repl.stderr());
     tools.finish();
     assert!(ateliers_in(&home).is_empty());
