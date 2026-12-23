@@ -267,7 +267,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::policy;
+    use super::testing::{Project, policy};
     use super::*;
     use serde_json::json;
 
@@ -391,15 +391,12 @@ mod tests {
 
     #[test]
     fn a_call_pointed_at_a_file_has_no_screen() {
-        let dir = std::env::temp_dir().join(format!("atelier-screen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let project = Project::with("file", &[("notes.txt", "x")]);
+        let dir = &project.0;
         let p = policy(&[], &["grep(*.pem)"]);
         let at_file = json!({"path": "notes.txt"});
-        assert!(p.screen("grep", &at_file, &dir, Mode::AutoEdit).is_none());
-        assert!(p.screen("grep", &json!({}), &dir, Mode::AutoEdit).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(p.screen("grep", &at_file, dir, Mode::AutoEdit).is_none());
+        assert!(p.screen("grep", &json!({}), dir, Mode::AutoEdit).is_some());
     }
 
     /// `yolo` answers every ask with a yes: what `read` would only ask

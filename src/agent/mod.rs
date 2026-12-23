@@ -4513,6 +4513,16 @@ mod tests {
         (session, root)
     }
 
+    /// Removes a test's scratch directory when the test ends, however it
+    /// ends.
+    pub(super) struct Cleared(pub(super) PathBuf);
+
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     use serde_json::json;
 
     /// A local server whose `/start` answers with a redirect to `location`
@@ -4626,6 +4636,7 @@ mod tests {
         let (start, next) = (format!("{base}/start"), format!("{base}/next"));
         let landed = format!("HTTP 200 OK [redirected to {next}]\n\nlanded on /next");
         let (mut session, root) = scratch_session("hop");
+        let _cleared = Cleared(root.clone());
         session.set_mode(Mode::AutoEdit);
 
         // No rule: the call is asked about, and then its redirect — as the
@@ -4711,7 +4722,6 @@ mod tests {
         }
         assert_eq!(asked.lock().unwrap()[before..], ["/start", "/start"]);
         assert!(ui.prompts.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A redirect that keeps the fetch with the resource it was approved
@@ -4723,6 +4733,7 @@ mod tests {
         let start = format!("{base}/start");
         let landed = format!("HTTP 200 OK [redirected to {start}/]\n\nlanded on /start/");
         let (mut session, root) = scratch_session("same-resource");
+        let _cleared = Cleared(root.clone());
         session.set_mode(Mode::AutoEdit);
         let mut ui = Prompted::answering("y");
         assert_eq!(fetch(&mut session, &start, &mut ui), landed);
@@ -4764,7 +4775,6 @@ mod tests {
             json!({ "url": start.replace("http://", "https://"), "redirected_from": start })
         );
         assert_eq!(*asked.lock().unwrap(), ["/start"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The session's hooks, as a trusted project's `[[hooks]]` would be.
@@ -4793,6 +4803,7 @@ mod tests {
         let (start, next) = (format!("{base}/start"), format!("{base}/next"));
         let landed = format!("HTTP 200 OK [redirected to {next}]\n\nlanded on /next");
         let (mut session, root) = scratch_session("hop-hooks");
+        let _cleared = Cleared(root.clone());
         session.set_mode(Mode::AutoEdit);
         session.settings.permissions.allow = vec!["web_fetch(domain:127.0.0.1)".to_string()];
         let mut ui = Prompted::default();
@@ -4872,7 +4883,6 @@ mod tests {
             "{out}"
         );
         assert!(ui.prompts.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A model cannot have a call decided as a redirect by writing the
@@ -4882,6 +4892,7 @@ mod tests {
     fn a_call_cannot_pass_itself_off_as_a_redirect() {
         let (base, asked) = redirecting("/next");
         let (mut session, root) = scratch_session("forged-hop");
+        let _cleared = Cleared(root.clone());
         session.set_mode(Mode::Yolo);
         let forged = json!({
             "url": format!("{base}/next"),
@@ -4903,7 +4914,6 @@ mod tests {
         let answered = claude::ToolHost::permit(&mut session.runner(), theirs, &mut ui);
         assert_eq!(answered.unwrap_err(), crate::permissions::redirect::FORGED);
         assert!(asked.lock().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A search the session runs is not refused for what a deny rule names
@@ -4913,6 +4923,7 @@ mod tests {
     #[test]
     fn a_search_runs_without_what_the_rules_name() {
         let (mut session, root) = scratch_session("screened");
+        let _cleared = Cleared(root.clone());
         std::fs::create_dir_all(root.join("certs")).unwrap();
         std::fs::write(root.join("a.txt"), "needle\n").unwrap();
         std::fs::write(root.join("certs/key.pem"), "needle\n").unwrap();
@@ -4965,7 +4976,6 @@ mod tests {
         let listed = claude::ToolHost::permit(&mut session.runner(), theirs("glob"), &mut ui);
         assert_eq!(listed, Ok(()));
         assert_eq!(ui.asked, 0);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

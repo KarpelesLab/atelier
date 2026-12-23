@@ -645,6 +645,7 @@ mod tests {
     #[test]
     fn searches_of_a_batch_leave_out_what_the_rules_name() {
         let (mut session, root) = session("screened", builtin_registry());
+        let _cleared = crate::agent::tests::Cleared(root.clone());
         std::fs::create_dir_all(root.join("certs")).unwrap();
         std::fs::write(root.join("a.txt"), "needle\n").unwrap();
         std::fs::write(root.join("certs/key.pem"), "needle\n").unwrap();
@@ -686,7 +687,6 @@ mod tests {
             results[2]
         );
         assert!(results[3].contains("needle"), "{}", results[3]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A fetch that runs with others has its redirect decided on the
@@ -696,6 +696,7 @@ mod tests {
         let (base, asked) = crate::agent::tests::redirecting("/next");
         let (start, next) = (format!("{base}/start"), format!("{base}/next"));
         let (mut session, root) = session("hops", builtin_registry());
+        let _cleared = crate::agent::tests::Cleared(root.clone());
         let calls = [
             call(0, "web_fetch", json!({ "url": start })),
             call(1, "web_fetch", json!({ "url": start })),
@@ -728,7 +729,6 @@ mod tests {
         let mut asked = asked.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, ["/next", "/start", "/start"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
