@@ -18,6 +18,12 @@
 //! result that tells the child why and to report what it needed. The rules
 //! and the mode are the parent's as they were when the agent started.
 //!
+//! With the approval reviewer on, its model judges such a call first, from
+//! the agent's own thread. Its verdict is the session's to show — as the
+//! `approval` event a verdict on the session's own call is — and the
+//! session's thread is not here: the verdict is kept ([`Reviewed`]) until
+//! the session next looks, like the agent's report.
+//!
 //! # How it reports
 //!
 //! When the child ends — an answer, a wrap-up at its step cap, an error, or
@@ -48,6 +54,7 @@ use super::Outcome;
 use super::rules::Own;
 use crate::agent::approvals::Detached;
 use crate::agent::jobs::{Audience, Notice};
+use crate::permissions::reviewer::Record;
 use crate::permissions::{self, Mode, Policy, Shown};
 use crate::settings::Permissions;
 use crate::tools::ToolRegistry;
@@ -64,6 +71,10 @@ pub(in crate::agent) const DEFAULT_MAX: usize = 4;
 /// down (finish the step they are in, settle a worktree). One that is deep
 /// in a long tool call is left behind; the process is going away.
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+
+/// The most verdicts of the approval reviewer kept for a session that does
+/// not look (the audit log has every one): past it the oldest go.
+const MAX_KEPT_REVIEWS: usize = 256;
 
 /// The tool result of a call the rules would put to the user.
 const NOBODY_TO_ASK: &str = "\
@@ -118,6 +129,16 @@ struct State {
     /// Output tokens of the agents that ended, not yet added to the
     /// session's count.
     tokens_out: u64,
+    /// The approval reviewer's verdicts on the agents' calls that the
+    /// session has not shown yet, in the order they were given.
+    reviews: Vec<Reviewed>,
+}
+
+/// A verdict of the approval reviewer on a background agent's call.
+pub(in crate::agent) struct Reviewed {
+    /// Whose call it was: `explore agent-1`.
+    pub(in crate::agent) label: String,
+    pub(in crate::agent) record: Record,
 }
 
 impl Entry {
@@ -267,6 +288,14 @@ impl Roster {
             audience == Audience::User
         });
         notices
+    }
+
+    /// The approval reviewer's verdicts on the agents' calls since this was
+    /// last asked. An agent's are all here by the time it has ended: asked
+    /// after [`notices`](Self::notices), this misses none of an agent the
+    /// notices tell the end of.
+    pub(in crate::agent) fn take_reviews(&self) -> Vec<Reviewed> {
+        std::mem::take(&mut self.lock().reviews)
     }
 
     /// The output tokens of agents that ended since this was last asked.
@@ -444,6 +473,31 @@ impl Seat {
         }
     }
 
+    /// The approval reviewer judged one of the agent's calls: the verdict
+    /// is the agent's activity for now, and kept for the session to show.
+    pub(super) fn reviewed(&self, record: &Record) {
+        let mut state = self.roster.lock();
+        let Some(entry) = state.agents.get_mut(&self.number) else {
+            return;
+        };
+        entry.activity = record.line();
+        let label = format!("{} {}", entry.agent, id_of(self.number));
+        let record = record.clone();
+        state.reviews.push(Reviewed { label, record });
+        if state.reviews.len() > MAX_KEPT_REVIEWS {
+            state.reviews.remove(0);
+        }
+    }
+
+    /// What the agent's side of a decision has to show: the reviewer's
+    /// verdict, or a word about the reviewer.
+    pub(super) fn shown(&self, shown: Shown) {
+        match shown {
+            Shown::Verdict(record) => self.reviewed(record),
+            Shown::Notice(text) => self.activity(text.to_string()),
+        }
+    }
+
     /// The agent is done: keep its report for the session to pick up.
     pub(super) fn finish(&self, outcome: Outcome) {
         self.roster.end(self.number, outcome);
@@ -492,16 +546,15 @@ pub(super) struct Rules {
 
 impl Rules {
     /// Whether the agent may make this call. `Err` is the tool result for a
-    /// refused one. `activity` gets the reviewer's verdict, if it gave one,
-    /// as a line of the agent's progress.
+    /// refused one. `show` gets the reviewer's verdict, if it gave one.
     pub(super) fn decide(
         &self,
         tool: &str,
         arguments: &str,
-        activity: &mut dyn FnMut(String),
+        show: &mut dyn FnMut(Shown),
     ) -> Result<(), String> {
         let policy = Policy::load(&self.permissions);
-        self.decide_under(&policy, tool, arguments, activity)
+        self.decide_under(&policy, tool, arguments, show)
     }
 
     /// [`decide`](Self::decide) under a given policy.
@@ -510,7 +563,7 @@ impl Rules {
         policy: &Policy,
         tool: &str,
         arguments: &str,
-        activity: &mut dyn FnMut(String),
+        show: &mut dyn FnMut(Shown),
     ) -> Result<(), String> {
         if let Some(refusal) =
             (self.own.as_ref()).and_then(|own| own.refusal(tool, arguments, &self.root))
@@ -527,24 +580,12 @@ impl Rules {
             hook_allowed: false,
             hooks: None,
         };
-        let mut show = |shown: Shown| match shown {
-            Shown::Verdict(record) => activity(record.line()),
-            Shown::Notice(text) => activity(text.to_string()),
-        };
         let (root, mode) = (&self.root, self.mode);
         // Held for the review: this agent's calls are decided one at a time.
         let mut reviewer = self.reviewer.lock().unwrap_or_else(|e| e.into_inner());
         reviewer.host(|host| {
             let host = Some(host);
-            permissions::approve_unattended(
-                policy,
-                root,
-                mode,
-                &req,
-                NOBODY_TO_ASK,
-                host,
-                &mut show,
-            )
+            permissions::approve_unattended(policy, root, mode, &req, NOBODY_TO_ASK, host, show)
         })
     }
 }
@@ -725,6 +766,58 @@ mod tests {
         drop(seat);
         assert!(roster.notices(Audience::Model).is_empty());
         assert_eq!(roster.running(), 0);
+    }
+
+    /// What the reviewer said about an agent's calls waits in the roster,
+    /// in order and under the agent's name, for the session to take —
+    /// once — and is the agent's activity meanwhile.
+    #[test]
+    fn the_reviewers_verdicts_wait_for_the_session() {
+        use crate::permissions::reviewer::{Decision, Risk};
+        let roster = Roster::default();
+        let first = roster.start(4, "explore", "find it", |_| false).unwrap();
+        let second = roster.start(4, "general", "fix it", |_| false).unwrap();
+        let record = |tool: &str, decision| Record {
+            tool: tool.to_string(),
+            arguments: "{}".to_string(),
+            decision,
+            risk: Some(Risk::Low),
+            reason: "because".to_string(),
+            model: "p/m".to_string(),
+        };
+        assert!(roster.take_reviews().is_empty());
+        first.shown(Shown::Verdict(&record("bash", Decision::Allow)));
+        second.shown(Shown::Verdict(&record("node", Decision::Deny)));
+        // A word about the reviewer is activity and nothing more.
+        first.shown(Shown::Notice("the reviewer cannot be reached"));
+        let agents = roster.agents();
+        assert_eq!(agents[0].activity, "the reviewer cannot be reached");
+        assert_eq!(agents[1].activity, "⚖ reviewer denied node (low): because");
+
+        let reviews = roster.take_reviews();
+        let told: Vec<(&str, &str)> = (reviews.iter())
+            .map(|r| (r.label.as_str(), r.record.tool.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [("explore agent-1", "bash"), ("general agent-2", "node")]
+        );
+        assert_eq!(reviews[1].record, record("node", Decision::Deny));
+        assert!(roster.take_reviews().is_empty());
+
+        // An agent that ended still has its verdicts told; one that never
+        // ran has none to tell.
+        first.shown(Shown::Verdict(&record("bash", Decision::Ask)));
+        first.finish(outcome(Status::Done, "r"));
+        second.withdraw();
+        second.shown(Shown::Verdict(&record("bash", Decision::Allow)));
+        assert_eq!(roster.take_reviews().len(), 1);
+
+        // A session that never looks does not keep them all.
+        for _ in 0..MAX_KEPT_REVIEWS + 10 {
+            first.shown(Shown::Verdict(&record("bash", Decision::Allow)));
+        }
+        assert_eq!(roster.take_reviews().len(), MAX_KEPT_REVIEWS);
     }
 
     #[test]

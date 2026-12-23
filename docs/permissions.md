@@ -653,8 +653,6 @@ nor when the approval reviewer has already decided the call.
 - MCP tools have no risk-signal analysis.
 - In `plan` mode, `bash` commands covered by a pattern allow rule run
   unexamined: atelier does not check that they only read.
-- The approval reviewer's verdicts for a background subagent are shown as
-  its activity lines, not as `approval` events.
 - The [sandbox network list](sandbox.md#the-network) checks TLS server
   names and plain HTTP/1 hosts. Encrypted traffic after the handshake and
   traffic after an HTTP upgrade request are opaque. A public IP rule

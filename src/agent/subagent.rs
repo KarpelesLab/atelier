@@ -118,7 +118,7 @@ use crate::tools::change::FileChange;
 use crate::tools::task::TaskCall;
 use crate::trust::Trust;
 
-pub(super) use background::{AgentInfo, Background, NOTICE_OPEN, Roster};
+pub(super) use background::{AgentInfo, Background, NOTICE_OPEN, Reviewed, Roster};
 use background::{Rules, Seat};
 pub(super) use process::Handed;
 use process::{Process, Remote};
@@ -182,7 +182,7 @@ impl Link {
         let (index, events) = match &self.to {
             Parent::Waiting { index, events } => (*index, events),
             Parent::Detached { rules, seat } => {
-                return rules.decide(tool, arguments, &mut |line| seat.activity(line));
+                return rules.decide(tool, arguments, &mut |shown| seat.shown(shown));
             }
             Parent::Remote(remote) => return remote.approve(tool, arguments, &self.stop),
         };
@@ -1432,6 +1432,105 @@ mod tests {
             ui.0[at + 1],
             "      ! 2 allow rules of its file are not in effect: the file gained them after \
              this session started, and they wait for /trust"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A [`Ui`] that speaks events: it keeps what it is shown in order,
+    /// a reviewer's verdict as `approval: <its line>`.
+    #[derive(Default)]
+    struct Evented(Vec<String>);
+
+    impl Ui for Evented {
+        fn reasoning(&mut self, _: &str) {}
+        fn content(&mut self, _: &str) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &str, _: bool) {}
+        fn info(&mut self, text: &str) {
+            self.0.push(text.to_string());
+        }
+        fn ask_approval(&mut self, _: &str, _: &str) -> Approval {
+            Approval::Deny
+        }
+        fn approval_reviewed(&mut self, review: &reviewer::Record) {
+            self.0.push(format!("approval: {}", review.line()));
+        }
+        fn turn_end(&mut self) {
+            self.0.push("turn_end".to_string());
+        }
+        fn notice(&mut self, _: &str) {}
+    }
+
+    /// The approval reviewer's verdict on a background agent's call is
+    /// given on the agent's thread; the session shows it — as the event a
+    /// verdict on its own call is, after a line naming the agent — at its
+    /// next look: the idle poll, the next prompt, between the steps of a
+    /// turn, the end of a turn. Once, and ahead of the agent's end.
+    #[test]
+    fn a_background_agents_reviews_are_shown_as_approvals_when_the_session_looks() {
+        use reviewer::{Decision, Risk};
+        let root = scratch("reviewed");
+        let mut session = session(&root);
+        let roster = session.background.roster();
+        let seat = roster.start(4, "explore", "find it", |_| false).unwrap();
+        let verdict = |decision, reason: &str| reviewer::Record {
+            tool: "bash".to_string(),
+            arguments: r#"{"command":"make"}"#.to_string(),
+            decision,
+            risk: Some(Risk::Low),
+            reason: reason.to_string(),
+            model: "p/m".to_string(),
+        };
+        let asked = "⤷ the background agent explore agent-1 asked to run:";
+        let shown = |reason: &str| format!("approval: ⚖ reviewer allowed bash (low): {reason}");
+
+        // At the idle prompt.
+        let mut ui = Evented::default();
+        assert!(!session.poll_peers(&mut ui));
+        seat.reviewed(&verdict(Decision::Allow, "first"));
+        assert!(session.poll_peers(&mut ui));
+        assert_eq!(ui.0, [asked.to_string(), shown("first")]);
+        assert!(!session.poll_peers(&mut ui));
+
+        // Between the steps of a turn, and when it ends.
+        ui.0.clear();
+        let agents = session.roster();
+        {
+            let mut turn = crate::agent::jobs::JobsUi {
+                inner: &mut ui,
+                agents: &agents,
+                project: root.clone(),
+            };
+            seat.reviewed(&verdict(Decision::Allow, "second"));
+            assert!(turn.take_queued().is_empty());
+            seat.reviewed(&verdict(Decision::Allow, "third"));
+            turn.turn_end();
+            turn.turn_end();
+        }
+        let expected = [
+            asked,
+            &shown("second"),
+            asked,
+            &shown("third"),
+            "turn_end",
+            "turn_end",
+        ];
+        assert_eq!(ui.0, expected);
+
+        // With the next prompt — and when the agent has ended meanwhile,
+        // ahead of the line that says so.
+        ui.0.clear();
+        seat.reviewed(&verdict(Decision::Deny, "no"));
+        seat.finish(done("REPORT"));
+        let prompt = crate::agent::jobs::lead(&agents, &root, "go on", &mut ui);
+        assert!(prompt.starts_with("<subagent id=\"agent-1\""), "{prompt}");
+        assert_eq!(
+            ui.0,
+            [
+                asked,
+                "approval: ⚖ reviewer denied bash (low): no",
+                "⤶ explore agent-1: done (3 steps)"
+            ]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

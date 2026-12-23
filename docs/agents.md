@@ -335,7 +335,7 @@ so **nobody is asked on its behalf**. Its calls are decided by the
 |---|---|
 | run (an `allow` rule, a confined tool, `yolo`) | runs |
 | refuse (a `deny` rule, plan mode) | refused, as everywhere |
-| **ask** | **denied** — the agent is told it runs in the background with no user to ask, not to retry, and to say in its report what it needed. With the [approval reviewer](permissions.md#the-approval-reviewer) on, its model judges the call first, and only what it leaves open is denied this way; the verdict is a line of the agent's activity |
+| **ask** | **denied** — the agent is told it runs in the background with no user to ask, not to retry, and to say in its report what it needed. With the [approval reviewer](permissions.md#the-approval-reviewer) on, its model judges the call first, and only what it leaves open is denied this way |
 
 So a background agent is useful for what your rules already permit: read-only
 agents such as `explore`, edits inside the project in the default mode,
@@ -345,6 +345,28 @@ commands covered by `allow` rules (`bash(cargo test*)`), or anything in
 mode are the ones in force **when the agent starts**; `/mode` afterwards does
 not reach an agent already running (`/agents stop` does). `permission_request`
 hooks are not consulted either: they answer a prompt, and there is none.
+
+**The reviewer's verdicts** on a background agent's calls are reported like
+those on the main agent's: the `⚖ reviewer …` line in the terminal, an
+[`approval` event](headless.md#events-stream-json) (`event/approval` for a
+[protocol](protocol.md) client) where events are read — after a line saying
+whose call it was, since no prompt did:
+
+```
+⤷ the background agent general agent-1 asked to run:
+⚖ reviewer allowed bash (low): runs the project's own test suite
+```
+
+The agent does not wait for that. The verdict is given, and acted on, on
+the agent's own thread; you are shown it when the session next looks at its
+agents — between two steps of a running turn, when a turn ends, at the idle
+prompt, or with your next prompt. So it can trail the call it judged, but
+it comes before the line that says the agent ended; in `/agents` it is the
+agent's activity until its next call. The [audit
+log](permissions.md#the-audit-log) has every verdict the moment it is
+given. A headless run that ends with an agent still running stops that
+agent; a verdict given after the run's last turn ended is in the audit log
+only.
 
 ### Listing and stopping
 

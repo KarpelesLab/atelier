@@ -31,10 +31,17 @@
 //! Jobs belong to the process, not to a conversation: a job a subagent
 //! started is announced to the main conversation, which is the one still
 //! there when it ends.
+//!
+//! One more thing travels this way, to the user alone: what the approval
+//! reviewer decided about a background agent's calls ([`reviewed`]). The
+//! verdict was given on the agent's thread, where there is no [`Ui`]; it is
+//! shown on the same occasions as the ends are — and when a turn ends — as
+//! what a verdict on the session's own call is, an `approval` event where
+//! the interface speaks events.
 
 use std::path::{Path, PathBuf};
 
-use super::subagent::{self, Roster};
+use super::subagent::{self, Reviewed, Roster};
 use super::{Approval, Ui};
 use crate::tools::ask::{Answer, Question};
 use crate::tools::bash;
@@ -79,20 +86,38 @@ fn is_notice(text: &str) -> bool {
         || text.starts_with("<azusa-job>")
 }
 
+/// Show the user what the approval reviewer decided about background
+/// agents' calls since the last look: each verdict as one on the session's
+/// own call is shown (an `approval` event, a line), after a line saying
+/// whose call it was — there was no prompt to say so. Returns whether
+/// there was any.
+fn reviewed(agents: &Roster, ui: &mut dyn Ui) -> bool {
+    let reviews = agents.take_reviews();
+    for Reviewed { label, record } in &reviews {
+        ui.info(&format!("⤷ the background agent {label} asked to run:"));
+        ui.approval_reviewed(record);
+    }
+    !reviews.is_empty()
+}
+
 /// Show the user what ended since the last look, without telling the model
 /// yet. Returns whether there was anything.
 pub(super) fn announce(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> bool {
+    // The ends first, the verdicts after: every verdict on a call of an
+    // agent whose end is told here is then among them, and shown before it.
     let notices = notices(agents, project, Audience::User);
+    let reviewed = reviewed(agents, ui);
     for notice in &notices {
         ui.info(&notice.line);
     }
-    !notices.is_empty()
+    reviewed || !notices.is_empty()
 }
 
 /// The model's notices as queued messages, showing the user the ones they
 /// have not seen.
 fn blocks(agents: &Roster, project: &Path, ui: &mut dyn Ui) -> Vec<String> {
     let notices = notices(agents, project, Audience::Model);
+    reviewed(agents, ui);
     for notice in notices.iter().filter(|n| !n.announced) {
         ui.info(&notice.line);
     }
@@ -138,6 +163,9 @@ impl Ui for JobsUi<'_> {
         self.inner.file_change(tool, change);
     }
     fn turn_end(&mut self) {
+        // The verdicts given since the turn's last step, while there is
+        // still a turn to show them in.
+        reviewed(self.agents, &mut *self.inner);
         self.inner.turn_end();
     }
     fn info(&mut self, text: &str) {

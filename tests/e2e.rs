@@ -8051,7 +8051,9 @@ fn cwd_audit_decisions(cwd: &Path) -> Vec<String> {
 /// be refused, there being no user where it runs; the reviewer — reached
 /// from the agent's own thread — allows it, and the agent goes on. The
 /// reviewer is told what the user asked the parent for and the task the
-/// agent was given.
+/// agent was given. Its verdict is an `approval` event like any other,
+/// sent when the session next looks — after a line saying which agent's
+/// call it was, and before the agent's end is told.
 #[cfg(unix)]
 #[test]
 fn a_background_agents_call_is_put_to_the_reviewer() {
@@ -8118,6 +8120,42 @@ fn a_background_agents_call_is_put_to_the_reviewer() {
     let handed = facts["context"]["assistant_last_message"].as_str().unwrap();
     assert!(handed.contains("make the file made.txt"), "{handed}");
     assert_eq!(cwd_audit_decisions(&dir), ["allow"]);
+
+    // One verdict, one event — the same one a call of the session's own
+    // gets.
+    let approvals = of_type(&events, "approval");
+    assert_eq!(approvals.len(), 1, "{events:?}");
+    let event = approvals[0];
+    assert_eq!(event["by"], "reviewer");
+    assert_eq!(event["decision"], "allowed");
+    assert_eq!(event["risk"], "low");
+    assert_eq!(event["reason"], "writes the file the task names");
+    assert_eq!(event["tool"], "bash");
+    assert_eq!(event["arguments"]["command"], "echo made > made.txt");
+    let at = |found: &dyn Fn(&serde_json::Value) -> bool| {
+        let place = events.iter().position(found);
+        place.unwrap_or_else(|| panic!("{events:?}"))
+    };
+    let info =
+        |text: &'static str| move |e: &serde_json::Value| e["type"] == "info" && e["text"] == text;
+    let whose = at(&info(
+        "⤷ the background agent general agent-1 asked to run:",
+    ));
+    let verdict = at(&|e| e["type"] == "approval");
+    let ended = at(&|e| {
+        let text = e["text"].as_str().unwrap_or_default();
+        e["type"] == "info" && text.starts_with("⤶ general agent-1: done")
+    });
+    assert_eq!(verdict, whose + 1, "{events:?}");
+    assert!(verdict < ended, "{events:?}");
+    // The verdict is not also a line of text.
+    let lines = of_type(&events, "info");
+    assert!(
+        !lines
+            .iter()
+            .any(|e| e["text"].as_str().unwrap_or_default().contains("⚖")),
+        "{events:?}"
+    );
 }
 
 /// `atelier permissions reviewer-policy` prints the built-in policy, to
