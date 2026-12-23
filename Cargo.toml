@@ -22,7 +22,7 @@ compcol = { version = "0.8", default-features = false, features = ["std", "gzip"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tomlproc = { version = "0.1", features = ["serde"] }
-kataan = { version = "0.0.9", default-features = false, features = ["std", "host"] }
+kataan = { version = "0.0.11", default-features = false, features = ["std", "host"] }
 anyhow = "1"
 # Regular expressions: the `grep` tool and symbol search, the output filters
 # of `bash`, hook matchers, the secret check on memory notes, and the scans

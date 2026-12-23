@@ -56,10 +56,19 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 /// The most output, in bytes, a script's result carries; past it the result
 /// is the head and the tail, with all of it in a file (see [`spill`]).
 const MAX_OUTPUT_BYTES: usize = 10 * 1024;
-/// Worker-thread stack. The tree-walk interpreter recurses on the native stack;
-/// kataan tunes its eval-depth guard for a ~2 MB stack, so a generous stack here
-/// keeps a comfortable margin before the (catchable) `RangeError` fires.
+/// Worker-thread stack. A script's calls, and the built-ins that walk nested
+/// data, recurse on the native stack; kataan measures what is left of it and
+/// throws a (catchable) `RangeError` before it runs out, so this is what
+/// bounds how deep a script can recurse (see [`declare_worker_stack`]).
 const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Tell kataan how much stack the calling thread has: call it first thing on
+/// a worker spawned with [`WORKER_STACK_BYTES`]. A thread that declares
+/// nothing is taken to have the 2 MiB `std` gives by default, and a script on
+/// it is stopped at an eighth of the depth this stack allows.
+fn declare_worker_stack() {
+    kataan::stack::set_thread_stack_size(WORKER_STACK_BYTES);
+}
 
 /// After tripping the interrupt on a timeout, how long to wait for the worker to
 /// unwind cooperatively before abandoning it (a script with no loop back-edge to
@@ -409,6 +418,7 @@ impl Tool for NodeTool {
             .name("node-script".into())
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
+                declare_worker_stack();
                 let out = runtime::execute(code, scope, network, None, worker_interrupt);
                 // Ignore a send error: it only means we already timed out and
                 // the receiver is gone.
@@ -483,6 +493,33 @@ mod tests {
         NodeTool
             .call(&mut ctx, json!({ "code": code }))
             .expect("node tool should not fail at the harness level")
+    }
+
+    /// A script recurses as deep as the worker's stack allows, which kataan
+    /// only knows when told: on a thread it takes for a default one, an
+    /// unoptimized build stops near thirty calls. Past the limit the script
+    /// gets a `RangeError` it can catch, and the process is not the one to
+    /// overflow.
+    #[test]
+    fn recursion_goes_as_deep_as_the_worker_stack_and_no_deeper() {
+        let root = tmpdir();
+        let out = run(
+            &root,
+            r#"
+                function walk(n) { return n ? 1 + walk(n.next) : 0; }
+                var list = null;
+                for (var i = 0; i < 100; i++) list = { next: list };
+                console.log(walk(list));
+                var depth = 0;
+                function forever() { depth++; forever(); }
+                try { forever(); } catch (e) { console.log(e instanceof RangeError, depth > 100); }
+                forever();
+            "#,
+        );
+        assert_eq!(
+            out,
+            "100\ntrue true\nUncaught RangeError: Maximum call stack size exceeded"
+        );
     }
 
     /// Confirms the kataan embedding API this module is built on.

@@ -55,7 +55,9 @@ use kataan::interrupt::Interrupt;
 use kataan::{Ctx, Interp, NanBox};
 use serde_json::{Value, json};
 
-use super::{INTERRUPT_GRACE_MS, MAX_OUTPUT_BYTES, Params, WORKER_STACK_BYTES, runtime};
+use super::{
+    INTERRUPT_GRACE_MS, MAX_OUTPUT_BYTES, Params, WORKER_STACK_BYTES, declare_worker_stack, runtime,
+};
 use crate::tools::spill;
 
 /// The most tool calls one script may make. A loop over a few dozen items is
@@ -215,6 +217,7 @@ pub fn run(
         .name("node-script".into())
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
+            declare_worker_stack();
             let out = runtime::execute(code, scope, network, Some(port), worker_interrupt);
             // Nobody listening means the script was given up on.
             let _ = events.send(Event::Done(out));
@@ -387,6 +390,23 @@ mod tests {
         );
         assert_eq!(out, "1\n");
         assert_eq!(host.seen.len(), 3);
+    }
+
+    /// Code mode runs on a worker of its own, with the same stack to recurse
+    /// on as a plain script's.
+    #[test]
+    fn a_script_with_tools_recurses_as_deep_as_one_without() {
+        let mut host = Fake::default();
+        let out = script(
+            &mut host,
+            r#"
+                var depth = 0;
+                function forever() { depth++; forever(); }
+                try { forever(); } catch (e) { console.log(e instanceof RangeError, depth > 100); }
+            "#,
+            5_000,
+        );
+        assert_eq!(out, "true true\n");
     }
 
     #[test]

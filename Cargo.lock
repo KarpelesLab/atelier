@@ -678,9 +678,9 @@ dependencies = [
 
 [[package]]
 name = "kataan"
-version = "0.0.9"
+version = "0.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bbcaced72a4b515964e93425cdbcd0ccf5b118793ed7a5fab9f688acb4d3fe7"
+checksum = "1f86549bc746ac43546502b29f29ab7e56ec2ebe7ed97fc41fb8157211d942d5"
 dependencies = [
  "puremp",
  "timezone-data",
@@ -1036,9 +1036,9 @@ dependencies = [
 
 [[package]]
 name = "puremp"
-version = "0.2.4"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bf29cee9bbf0341c2ea7871d76b84a6e9216fdcf46a57fe60bd04396c55d7dc"
+checksum = "c664d12ad81df84bc688d2db838c696909f88c4503275043930d81fc37a13371"
 
 [[package]]
 name = "puressh"
