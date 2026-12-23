@@ -1080,12 +1080,24 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
     let dir = path(&home);
     let mut tools = Tools::start(&mock, &home, &[]);
 
+    // Nothing runs yet, not even a coordinator: starting brings one up,
+    // and a new conversation where the directory has none.
     let none = tools.ok("saved_conversations", json!({ "directory": dir }));
     has(&none, "No saved conversations in");
-    let out = atelier(&mock, &home, &home, &["-p", "say savedviolet"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    assert!(coordinator_pid(&home).is_none());
+    let started = tools.ok("session_start", json!({ "directory": dir }));
+    has(&started, "Started a managed session");
+    let first = record(&home, &home).expect("an owner")["pid"].clone();
+    let first = first.as_u64().unwrap() as u32;
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "say savedviolet" }),
+    );
+    assert!(tools.wait(dir).starts_with("Turn over:"));
+    tools.ok("session_close", json!({ "session": dir }));
+    wait_until("the first session to be gone", || {
+        !alive(first) && record(&home, &home).is_none()
+    });
     let saved = tools.ok("saved_conversations", json!({ "directory": dir }));
     has(&saved, "1 saved conversation in");
     has(&saved, "savedviolet");
@@ -1197,6 +1209,22 @@ fn a_managed_session_is_started_used_and_closed_when_idle() {
     lacks(&board, &format!("pid {pid}"));
     let err = tools.refused("session_close", json!({ "session": dir }));
     has(&err, "no session is running");
+
+    // The original is resumed by its id, and has not heard of the copy.
+    tools.ok(
+        "session_start",
+        json!({ "directory": dir, "resume": original }),
+    );
+    let resumed = record(&home, &home).expect("an owner")["pid"].clone();
+    let resumed = resumed.as_u64().unwrap() as u32;
+    let read = tools.ok("session_read", json!({ "session": dir, "history": 10 }));
+    has(&read, &format!("conversation: {original}"));
+    has(&read, "assistant: re: savedviolet");
+    lacks(&read, "branchviolet");
+    tools.ok("session_close", json!({ "session": dir }));
+    wait_until("the resumed session to be gone", || {
+        !alive(resumed) && record(&home, &home).is_none()
+    });
 
     // Only a managed session is closed from here.
     let mut repl = Piped::repl(&mock, &home, &home);
