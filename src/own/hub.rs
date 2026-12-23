@@ -358,10 +358,10 @@ struct State {
     /// that left without taking its word back is not among the remotes any
     /// more, and does not count.
     typing: BTreeSet<u64>,
-    /// What the session said between turns with nobody attached and no
-    /// terminal of its own to say it on (`event/idle`'s params), and when:
-    /// for the next remote that shows the session to somebody (see
-    /// [`Hub::missed`]). The last [`MISSED`] of it.
+    /// What the session said between turns with nobody looking — no
+    /// remote that shows it to somebody — and no terminal of its own to
+    /// say it on (`event/idle`'s params), and when: for the next remote
+    /// that does (see [`Hub::missed`]). The last [`MISSED`] of it.
     missed: VecDeque<(Instant, Value)>,
 }
 
@@ -1157,11 +1157,11 @@ impl Hub {
         lock(&self.state).targets(true).len()
     }
 
-    /// What was said while nobody was attached (see [`State::missed`]),
+    /// What was said while nobody was looking (see [`State::missed`]),
     /// for the remote that just attached: as `event/idle`, each with how
     /// long ago it was (`ago_ms`). Only for a remote that is somebody's
-    /// screen (`terminal`): a program passing a message on is not told
-    /// what was meant for whoever looks next.
+    /// screen (`terminal`): a program passing a message on was sent the
+    /// lines as they came, and does not take them from whoever looks next.
     pub(super) fn missed(&self, remote: u64) {
         let (remote, lines) = {
             let mut state = lock(&self.state);
@@ -1353,23 +1353,24 @@ impl Hub {
                     notification(&format!("event/{kind}"), params)
                 }
                 Some(Running::Busy) => notification(&format!("event/{kind}"), params),
-                // Nobody hears it. Where this is the session's only
-                // screen, a line for its user — a job that ended, a
-                // message from another instance — is kept for whoever
-                // looks next.
-                None if state.remotes.is_empty() => {
-                    if self.record.kind == super::Kind::Managed && matches!(kind, "info" | "notice")
+                None => {
+                    params["kind"] = Value::from(kind);
+                    // Nobody reads it. Where the remotes are the session's
+                    // only screens, a line for its user — a job that
+                    // ended, a message from another instance — is kept
+                    // for whoever looks next.
+                    if self.record.kind == super::Kind::Managed
+                        && matches!(kind, "info" | "notice")
+                        && state.targets(true).is_empty()
                     {
-                        params["kind"] = Value::from(kind);
                         if state.missed.len() >= MISSED {
                             state.missed.pop_front();
                         }
-                        state.missed.push_back((Instant::now(), params));
+                        state.missed.push_back((Instant::now(), params.clone()));
                     }
-                    return;
-                }
-                None => {
-                    params["kind"] = Value::from(kind);
+                    if state.remotes.is_empty() {
+                        return;
+                    }
                     notification("event/idle", params)
                 }
             };

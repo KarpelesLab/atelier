@@ -3062,7 +3062,7 @@ fn a_remote_terminal_edits_the_settings_on_a_screen_of_its_own() {
         }
     });
     let dir = project("settings");
-    let mut cmd = atelier(&mock.base_url(), &dir, &[]);
+    let mut cmd = atelier(&mock.base_url(), &dir, &["--foreground"]);
     cmd.env_remove("ATELIER_APPROVE");
     let mut owner = Term::spawn(cmd);
     wait_owner(&dir, owner.pid());
@@ -3365,7 +3365,7 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     let mut manager = Term::start(&mock, &dir, &["manager"]);
     manager.wait_for("Atelier Manager");
     manager.keys(b"n\r");
-    manager.wait_for("Managed session ready");
+    manager.wait_for("Background session ready");
     let owner = record(&dir).unwrap();
     assert_eq!(owner["kind"], "managed");
 
@@ -3387,8 +3387,10 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     wait_idle(&dir);
     assert_eq!(raw.result("owner/status", json!({}))["pid"], owner["pid"]);
 
-    // What it says with nobody attached, it has no screen to leave on:
-    // that is kept for the next terminal that attaches, with when it was.
+    // What it says with nobody looking — a program was told, and no
+    // terminal was attached; then nobody was attached at all — it has no
+    // screen to leave on: that is kept for the next terminal that
+    // attaches, with when it was.
     std::fs::remove_file(dir.join("started")).unwrap();
     std::fs::remove_file(dir.join("go")).unwrap();
     raw.result("turn/start", json!({ "text": "hold" }));
@@ -3406,13 +3408,62 @@ fn a_remote_of_a_session_with_no_terminal_gets_the_settings_as_text() {
     thread::sleep(Duration::from_millis(300));
     let mut remote = Term::start(&mock, &dir, &["--attach"]);
     remote.wait_for("s ago, with no terminal attached ──");
-    remote.wait_for("context limit:");
-    assert_eq!(drawn(&remote, "with no terminal attached"), 1);
+    remote.wait_times("context limit:", 2);
+    remote.keys(b"\x04");
+    assert_eq!(remote.exit(), 0);
+    // It was said once: the next terminal has the conversation to read.
+    let mut remote = Term::start(&mock, &dir, &["--attach"]);
+    remote.wait_for("remote control of the session");
+    remote.line("anything else?");
+    remote.wait_for("· turn 3");
+    wait_idle(&dir);
+    assert_eq!(drawn(&remote, "with no terminal attached"), 0);
+    assert_eq!(drawn(&remote, "context limit:"), 0);
     remote.keys(b"\x04");
     assert_eq!(remote.exit(), 0);
 
     manager.keys(b"q");
     assert_eq!(manager.exit(), 0);
+}
+
+/// Plain `atelier`: the terminal is a remote of a session in the
+/// background, and the settings screen is as much its own there — read
+/// from the session's process, and saved by it.
+#[test]
+fn a_remote_terminal_of_a_background_session_has_the_settings_screen() {
+    let mock = echo();
+    let dir = project("bg-settings");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    assert_ne!(host, term.pid());
+    term.line("/config");
+    term.wait_for("atelier · settings · active backend openai");
+    term.keys(b"jj\r");
+    term.keys(&[0x7f_u8; 12]);
+    term.keys(b"7000\rs");
+    let project_file = dir.join("atelier.toml");
+    wait_until("the project's settings to be saved", || {
+        std::fs::read_to_string(&project_file)
+            .is_ok_and(|saved| saved.contains("context_limit = 7000"))
+    });
+    // The session took it at once, as it does from a screen of its own.
+    wait_idle(&dir);
+    let mut raw = Remote::attach(&dir, false);
+    let settings = raw.result("settings/get", json!({}));
+    let limit = settings["settings"]
+        .as_array()
+        .and_then(|all| all.iter().find(|s| s["key"] == "defaults.context_limit"))
+        .map(|s| s["value"].clone());
+    assert_eq!(limit, Some(json!(7000)), "{settings}");
+    drop(raw);
+    // And the session goes on, for the terminal that looked.
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+    term.line("/stop");
+    assert_eq!(term.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
 }
 
 /// `--attach` where it cannot be had: an owner that takes no remote is

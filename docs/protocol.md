@@ -124,7 +124,7 @@ or, to join the session rather than take it:
 
   | Field | Meaning |
   |-------|---------|
-  | `owner.pid`, `kind`, `tty`, `since` | The process that has the session, what kind of run it is (`terminal`, `managed`, `repl`, `print`, `serve`, `acp`), the terminal it is on, and when it started (Unix seconds) |
+  | `owner.pid`, `kind`, `tty`, `since` | The process that has the session, what kind of run it is (`terminal`, `managed`, `repl`, `print`, `serve`, `acp` — `managed` is a [background session](sessions.md#a-session-in-the-background), which has no terminal: `tty` is `null`), the terminal it is on, and when it started (Unix seconds) |
   | `owner.answers` | It answered when asked what it is doing. `false`: the four fields below are `null` |
   | `owner.busy`, `jobs`, `agents` | A turn is in progress; background `bash` jobs running; background subagents running |
   | `owner.client` | For a `serve` owner, the client driving it (`name version`), which a take-over cuts off |
@@ -279,7 +279,7 @@ Params: `{"line": "/mode plan"}`.
 | `handled` | `true` | The command ran; nothing more to do |
 | `prompt` | `false` | The line is not a command. `text` is the line: send it with `turn/start` if that is what was meant |
 | `expanded` | `false` | A custom command expanded into a prompt. `text` is the expanded prompt; atelier does not start the turn itself — the client decides. `model` is the model the command file asks for (`model:` in its front matter), or `null`: `turn/start` takes no model, so a client that honours it switches with `/model` before the turn and back after |
-| `quit` | `false` | `/quit`: leaving is the client's call (`shutdown`) |
+| `quit` | `false` | `/quit`, `/exit` or `/stop`: leaving is the client's call (`shutdown`), and so is ending a [shared session](#leaving-and-the-owner-leaving) (`session/stop`) |
 | `config` | `false` | `/config`: the settings screen belongs to the terminal interface; a client presents its own, with [`settings/get`](#settingsget) and [`settings/set`](#settingsset) |
 
 Fails with `-32001` while a turn or another command runs. A command may
@@ -802,7 +802,7 @@ load — `/skills`.
 
 | Field | Meaning |
 |-------|---------|
-| `builtin[]` | The built-in commands, one entry per form (`/mcp`, `/mcp add …` are two): `name` without the slash, `usage` as typed, a one-line `description`. Some belong to the terminal (`/config`, `/quit`: see [`command/run`](#commandrun)) |
+| `builtin[]` | The built-in commands, one entry per form (`/mcp`, `/mcp add …` are two): `name` without the slash, `usage` as typed, a one-line `description`. Some belong to the terminal (`/config`, `/quit`, `/stop`: see [`command/run`](#commandrun)) |
 | `custom[]` | The [command files](commands.md) of the project and the user, less those a built-in command shadows: `name` without the slash, `argument_hint` and `model` from the front matter, `path` of the file |
 | `prompts[]` | The prompts of the connected MCP servers, run as `/<name>`: `server`, the server's name for it (`prompt`), and what to type after it (`argument_hint`). One a command file shadows is left out |
 | `skills[]` | The [skills](skills.md) found: `path` is the skill's directory, `global` whether it is the user's rather than the project's |
@@ -1111,6 +1111,11 @@ status `interrupted`), nothing more will be answered, and the process
 exits with status 0. What the session held is saved; whoever took it
 carries it on.
 
+`{"reason": "stopped", "by": "remote-2"}`, on a shared session: a remote
+[ended it](#leaving-and-the-owner-leaving) with `session/stop`. `by` names
+the remote that asked, as events name it. The session is saved and its
+process exits; nobody carries it on.
+
 ## Errors
 
 Failures are JSON-RPC error objects, `{"code", "message", "data"?}`. The
@@ -1129,7 +1134,7 @@ codes are stable:
 | `-32004` | background running | Unforced `shutdown` with background tasks running. `data: {"background": n}` |
 | `-32005` | already initialized | A second `initialize` |
 | `-32006` | no command | [`command/input`](#commandinput) with no command running on a terminal |
-| `-32011` | no remote | [A shared session](#a-session-shared-with-its-terminal): `initialize` on the socket of an owner that takes no remote or is being taken over |
+| `-32011` | no remote | [A shared session](#a-session-shared-with-its-terminal): `initialize` on the socket of an owner that takes no remote, or that is letting go: being taken over, or stopped |
 | `-32010` | session in use | Another atelier owns this directory's session: any method before a choice is made. `data: {"owner", "choices"}`; see [A session that is in use](#a-session-that-is-in-use) |
 | `-32020` | unauthorized | [`--listen`](#listening-on-a-socket) on TCP: the connection's first line was not the token. `"id": null`; the connection is closed |
 | `-32021` | too many sessions | [`--listen`](#listening-on-a-socket): `--max-sessions` connections are being served already. `"id": null`; the connection is closed |
@@ -1356,17 +1361,23 @@ WebSocket upgrade, or not version 13 — this port serves no pages), `400`.
 
 ## A session shared with its terminal
 
-Terminal, managed and line REPL sessions accept **remotes** in builds with
-the terminal interface. A remote sees what happens in the session and can
-send work or answer a pending question or approval. The owner keeps its
-local interface. A REPL still reads one line at a time, reserves following
-lines for subsequent prompts unless asked for input, and exits on EOF.
+Terminal, [background](sessions.md#a-session-in-the-background) and line
+REPL sessions accept **remotes** in builds with the terminal interface. (A
+background session is the kind `managed` on the wire.) A remote sees what
+happens in the session and can send work or answer a pending question or
+approval. The owner keeps its local interface, where it has one: a
+background session has none, and the remotes are its only front ends. A
+REPL still reads one line at a time, reserves following lines for
+subsequent prompts unless asked for input, and exits on EOF.
 When a remote sends work to a REPL, answer requests for that turn in
 Manager or another remote. Piped input stays queued for the next local
 prompt and is never handed to a command's terminal.
-This is how a second `atelier` in the same directory becomes a remote
-control of the first (see [One session, one
-owner](sessions.md#one-session-one-owner)), and a program can do the same.
+This is how a terminal is on a background session — plain `atelier` at a
+terminal starts one and attaches to it; with `--foreground` or
+`ATELIER_FOREGROUND=1` the session stays in the terminal's own process —
+and how a second `atelier` in the same directory becomes a remote control
+of the first (see [One session, one
+owner](sessions.md#one-session-one-owner)). A program can do the same.
 
 It is this protocol, on a socket the owner listens on, with the session
 being somebody else's. What follows is where that differs from `serve`;
@@ -1393,7 +1404,7 @@ Two methods are answered on any owner's socket, without `initialize`:
 
 | Method | Result |
 |--------|--------|
-| `owner/status` | `{"pid", "kind", "since", "tty", "version", "busy", "jobs", "agents", "client", "remote", "remotes"}`: who the owner is and what it has going, as [`-32010`'s `owner`](#a-session-that-is-in-use) reports it; `remote` says whether it takes remotes, `remotes` how many are attached |
+| `owner/status` | `{"pid", "kind", "since", "tty", "version", "busy", "jobs", "agents", "client", "remote", "remotes"}`: who the owner is and what it has going, as [`-32010`'s `owner`](#a-session-that-is-in-use) reports it; `remote` says whether it takes remotes (`false` also while it is letting go: being taken over, or stopped), `remotes` how many are attached |
 | `session/yield` | Params `{"by": "who asks"}`. The owner stops, saves and exits within two seconds (`{"grace_ms": 2000}`): the first step of a [take-over](sessions.md#one-session-one-owner). The session is free when the owner's claim on the directory has ended, which is when its process has |
 
 `initialize` makes the connection a remote if `owner/status` reports
@@ -1429,8 +1440,9 @@ running now. `session` is as of the last time the session was idle.
 - **What was said before**: [`session/history`](#sessionhistory). On a
   shared session it is answered at any time, also in the middle of a turn —
   from the conversation as it stood when the session was last idle, which
-  is everything before the running turn. For [managed sessions](manager.md)
-  using a CLI backend, `stored` stays false. Between turns the response can
+  is everything before the running turn. For [background
+  sessions](sessions.md#a-session-in-the-background) using a CLI backend,
+  `stored` stays false. Between turns the response can
   include `recent` with a `prompt` excerpt and up to 64 KiB of the latest
   `reply` from that process.
 - **The turn in progress** is sent again from its start, right behind the
@@ -1444,13 +1456,16 @@ running now. `session` is as of the last time the session was idle.
 - **What is waiting for an answer** — an `approval/request` or a
   `question/request` nobody has answered yet — is sent to a remote that
   attaches while it waits.
-- **What was said with nobody attached**, by a session that has no terminal
-  of its own (a [managed session](manager.md)): the lines it produced
+- **What was said with nobody looking**, by a session that has no terminal
+  of its own (a [background
+  session](sessions.md#a-session-in-the-background)): the lines it produced
   between turns — [`event/idle`](#eventidle) of kind `info` or `notice`: a
-  background job that ended, a message from another instance — are kept,
-  the last 100 of them, and sent to the first remote that attaches with
-  `"terminal": true`, each with `ago_ms`: how long ago that was. A session
-  with a terminal has said it there.
+  background job that ended, a message from another instance — while no
+  remote with `"terminal": true` was attached are kept, the last 100 of
+  them, and sent to the first such remote that attaches, each with
+  `ago_ms`: how long ago that was. (A remote without a terminal that was
+  attached then was sent them as they came, as ever.) A session with a
+  terminal has said it there.
 
 ### Turns
 
@@ -1461,12 +1476,12 @@ running now. `session` is as of the last time the session was idle.
 | `turn/steer`, `turn/interrupt` | As usual, on the running turn whoever started it. An optional `turn` number on `turn/steer` rejects delivery to a different turn. A steering message the turn did not take is not returned in `turn/ended`: it becomes the next prompt, as a line still queued at the owner's terminal does |
 | `turn/ended` | Sent to every remote. No `undelivered` |
 | `event/dropped` | What waited for the running turn was dropped, by Ctrl-C at the owner's terminal or a remote's [`turn/unsteer`](#a-terminals-keys-and-screens): `{"count": 2, "by": "terminal"}`, `by` as `from` above. Steered messages the turn had not taken (no `event/delivered` yet) are among it, whoever sent them |
-| `command/run` | The command runs **in the owner's process**, which is where the session's settings live: `/model`, `/mode`, `/mcp add`, `/compact`, `/new` change the one session for everybody. With `"start": true`, a line that is a prompt (or a command that stands for one) is sent at once, on the model the command asks for, and the result is `{"handled": true, "kind": "prompt" \| "expanded", "turn": 7}`; without it the line is handed back, as usual. `/config` and `/quit` come back as `config` and `quit`: a settings screen is each front end's own, drawn on [`settings/get`](#settingsget) and saved with [`settings/set`](#settingsset) (atelier's remote terminal does exactly that), and leaving is `shutdown` |
+| `command/run` | The command runs **in the owner's process**, which is where the session's settings live: `/model`, `/mode`, `/mcp add`, `/compact`, `/new` change the one session for everybody. With `"start": true`, a line that is a prompt (or a command that stands for one) is sent at once, on the model the command asks for, and the result is `{"handled": true, "kind": "prompt" \| "expanded", "turn": 7}`; without it the line is handed back, as usual. `/config`, and `/quit` or `/stop`, come back as `config` and `quit`: a settings screen is each front end's own, drawn on [`settings/get`](#settingsget) and saved with [`settings/set`](#settingsset) (atelier's remote terminal does exactly that), leaving is `shutdown`, and ending the session is [`session/stop`](#leaving-and-the-owner-leaving) |
 | `event/*` between turns | `event/idle`, which also carries the output of commands typed at the owner's terminal |
 | `event/input` | A slash command was entered at another front end: `{"text": "/mode plan", "from": "terminal"}`, ahead of its output. (Inside `event/idle`, with `kind: "input"`, when it was typed at the owner's terminal; a prompt is announced by its `turn/started` instead) |
 | `session/status` | Also `remotes`: how many are attached |
 | `session/updated` | A notification: what the session is has changed — its model, its mode, its tools — at the owner's terminal or from a remote (`/model`, `/mode`, a setting, an MCP server added). The params are `session/status`'s, less `busy`, `turn` and `queued` |
-| `shutdown` | **Detaches** this remote (`{}`, then the connection is closed). `force` means nothing: the session is not a remote's to end, and neither it nor its turn, its jobs or its agents are touched — as when the connection just closes |
+| `shutdown` | **Detaches** this remote (`{}`, then the connection is closed). `force` means nothing: leaving ends nothing, and neither the session nor its turn, its jobs or its agents are touched — as when the connection just closes. Ending the session is [`session/stop`](#leaving-and-the-owner-leaving) |
 
 A remote may start a turn while the owner's user is typing: the session
 serves lines in the order it gets them, and a prompt that arrives while a
@@ -1560,12 +1575,35 @@ command, exactly as for `serve`. Any number of front ends may type to it.
 ### Leaving, and the owner leaving
 
 A remote that disconnects — `shutdown`, a closed socket, a crash — changes
-nothing in the session. When the session ends for its remotes, they are
-told and the connection is closed:
+nothing in the session. A remote that means to end it says so:
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `session/stop` | none | `{"grace_ms": 2000}`: the session ends, for everybody — what quitting does where the session runs in a terminal's own process, and what `/stop` sends from atelier's remote terminal |
+
+- **It is answered at once, in the middle of a turn too**, and nothing is
+  asked first. Then every remote, the one that asked included, is sent
+  `session/closed` with the reason `stopped`, and its connection is closed.
+- **The session stops what it runs and saves itself as on a quit**: the
+  turn, the command it is running, its background jobs, its subagents and
+  its servers stop, and the process exits. One that has not let go within
+  `grace_ms` — a model that has not answered, a command that will not end
+  — ends where it is all the same, with what it started; the saved session
+  is then the one of its last finished turn.
+- **Only an attached remote can ask.** `-32002` on a connection that has
+  not been answered an `initialize` — that one may take the session over
+  (`session/yield`), or leave it — and `-32601` for a remote that may only
+  answer requests, as for an owner from before the method existed. While
+  the session lets go, `owner/status` reports `remote: false`, and an
+  `initialize` fails with `-32011` (`the session is stopping`).
+
+When the session ends for its remotes, they are told and the connection is
+closed:
 
 | [`session/closed`](#sessionclosed) | |
 |---|---|
 | `{"reason": "ended"}` | The owner quit |
+| `{"reason": "stopped", "by": "remote-2"}` | A remote ended the session with `session/stop`; `by` is that remote, as events name it. It is saved, and nobody has it: `atelier --continue` carries it on in a new one |
 | `{"reason": "taken_over", "by": "pid 4188 on /dev/pts/5"}` | Another atelier took the session over; attach to that one, if it takes remotes |
 
 An owner that is killed says nothing: the connection just closes.
