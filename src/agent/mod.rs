@@ -70,6 +70,7 @@ mod subagent;
 mod turn_model;
 mod worker_review;
 
+pub(crate) use conversations::takes_up;
 pub use subagent::process::{HELPER as SUBAGENT_HELPER, main as subagent_main};
 pub(crate) use subagent::{clip, summarize};
 

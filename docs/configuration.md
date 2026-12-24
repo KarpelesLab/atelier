@@ -248,8 +248,10 @@ transport at startup, same as `[[mcp]]`:
 
 Managed via `/mcp add <name> <http(s)://url> [Header: Value ...]` and `/mcp
 remove <name>` — the same subcommands as stdio servers; atelier tells the two
-apart by whether the target looks like a URL. See [MCP](mcp.md) for the
-transport details and its known gaps.
+apart by whether the target looks like a URL. See [MCP](mcp.md) for [the
+transport in detail](mcp.md#the-streamable-http-transport-in-detail), which
+ends with what is still not supported, and for [what atelier does while a
+server is connected](mcp.md#while-a-server-is-connected).
 
 A server that requires OAuth is signed in to with `/mcp login <name>`; its
 tokens go to `mcp-auth.json` in the user config directory

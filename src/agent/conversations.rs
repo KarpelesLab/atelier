@@ -30,6 +30,17 @@ impl ToolRunner<'_> {
     }
 }
 
+/// Whether a session that saves its conversations as `own` (`openai`,
+/// `chatgpt`, `local`, `claude`, `codex`: see `Session::saved_backend`) can
+/// take up one that the backend `made` saved. A CLI's conversation is kept
+/// by that CLI, so only the same one has it; the others keep atelier's own
+/// transcript, which a session on an endpoint or on ChatGPT reads whichever
+/// of the two wrote it.
+pub(crate) fn takes_up(own: &str, made: &str) -> bool {
+    let cli = matches!(own, "claude" | "codex");
+    own == made || (!cli && matches!(made, "openai" | "chatgpt"))
+}
+
 impl Session {
     pub(super) fn saved_backend(&self) -> &'static str {
         if self.local.is_some() {
@@ -212,8 +223,7 @@ impl Session {
         self.can_switch()?;
         let backend = book.info.backend.as_str();
         ensure!(
-            self.saved_backend() == backend
-                || (!self.is_cli() && matches!(backend, "openai" | "chatgpt")),
+            takes_up(self.saved_backend(), backend),
             "session {} uses {backend}. Open it with atelier --resume {}",
             book.info.id,
             book.info.id
@@ -443,6 +453,24 @@ mod tests {
     use crate::agent::tests::{Quiet, scratch_session};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn a_conversation_is_taken_up_by_the_backend_that_keeps_it() {
+        // A CLI keeps its conversation itself: only the same CLI has it.
+        for cli in ["claude", "codex"] {
+            assert!(takes_up(cli, cli));
+            for other in ["openai", "chatgpt", "local", "claude", "codex"] {
+                assert_eq!(takes_up(cli, other), cli == other, "{cli} / {other}");
+                assert_eq!(takes_up(other, cli), cli == other, "{other} / {cli}");
+            }
+        }
+        // atelier's own transcript is read whichever endpoint wrote it,
+        // but the local model's only by a session on the local model.
+        for own in ["openai", "chatgpt", "local"] {
+            assert!(takes_up(own, "openai") && takes_up(own, "chatgpt"), "{own}");
+            assert_eq!(takes_up(own, "local"), own == "local", "{own}");
+        }
+    }
 
     #[test]
     fn shell_observation_covers_only_the_call_and_respects_rewind_scope() {

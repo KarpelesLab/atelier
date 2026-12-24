@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent::takes_up;
 use crate::session::archive::Archive;
 
 /// The file of the project's state directory that holds the clients' ids.
@@ -123,12 +124,23 @@ pub(super) fn info(dir: &Path, id: &str) -> Option<(String, String)> {
 
 /// The saved conversations of `dirs` as the protocol's `SessionInfo`, the
 /// one changed last first.
-pub(super) fn list(dirs: &[PathBuf]) -> Vec<Value> {
+///
+/// Only those a session can take up are among them: `backend` says what a
+/// session opened in a directory would save its conversations as, and one
+/// another backend made — which `session/load` would refuse — is left out
+/// (see [`takes_up`]). Where `backend` has no answer, everything is listed.
+pub(super) fn list(
+    dirs: &[PathBuf],
+    backend: &dyn Fn(&Path) -> Option<&'static str>,
+) -> Vec<Value> {
     let mut found: Vec<(u64, Value)> = Vec::new();
     for dir in dirs {
-        let Some(infos) = Archive::at(dir).ok().and_then(|a| a.list().ok()) else {
+        let Some(mut infos) = Archive::at(dir).ok().and_then(|a| a.list().ok()) else {
             continue;
         };
+        if let Some(own) = backend(dir) {
+            infos.retain(|info| takes_up(own, &info.backend));
+        }
         // The last session to have held a conversation names it.
         let names = names(dir);
         let named: HashMap<&str, &str> = names

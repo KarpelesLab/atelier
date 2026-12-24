@@ -207,6 +207,19 @@ before it has named any, the directory the agent was started in: atelier
 keeps conversations per project and has no list of all projects. A cursor
 this agent did not give is refused (`-32602`).
 
+What is listed is what `session/load` would open. A conversation belongs
+to the backend that made it: Claude's and Codex's are kept by those CLIs,
+so only a session on the same one can take them up, and one made on the
+local model is taken up by a session on the local model. (A session on an
+endpoint and one signed in with ChatGPT read each other's.) A conversation
+that a session in its directory could not take up is **left out** of the
+list — the protocol has no way to mark an entry as one that will not load.
+Which backend that session would run is worked out as it is when one is
+opened — the command line, the environment, the settings of the project
+if it is trusted, the user's, else the CLI that is installed — from files
+alone, with no session open. `atelier sessions` lists every conversation
+of a directory, whatever made it.
+
 A session's title is also told as it becomes known — after its first
 prompt, after `/rename` — in a `session_info_update`.
 
@@ -227,8 +240,9 @@ Not sent: the model's reasoning (never kept), images (only their number is
 kept), plans. With the Claude or the Codex backend atelier keeps no
 transcript at all — the CLI does — so the conversation is taken up and
 nothing is replayed; a note says so. A conversation made with another
-backend than the agent runs is refused (`-32603`): the backend is the one
-`atelier acp` was started with.
+backend than the session runs is refused (`-32603`), and is not in
+`session/list` to begin with: the backend is the one a session in that
+directory starts with.
 
 **`session/resume`** does the same and sends nothing.
 

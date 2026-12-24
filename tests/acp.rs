@@ -2288,6 +2288,49 @@ fn an_answer_the_provider_filtered_or_the_model_declined_ends_as_refusal() {
     }
 }
 
+/// `session/list` holds what `session/load` would open. A conversation
+/// made with another backend than a session in that directory would run —
+/// here: saved by a session on an endpoint, asked about by an agent whose
+/// settings name the Claude backend — is refused by `session/load`, and so
+/// is not listed. Which backend that is, is told from the settings: no
+/// session is open, and claude is not started.
+#[test]
+fn a_conversation_another_backend_made_is_not_listed() {
+    let mock = Mock::scripted(|_, _| answer("noted"));
+    let dir = unique_dir("backends");
+    let mut first = Client::open(&mock, &dir, &[], json!({}));
+    let prompt = first.prompt("remember this");
+    assert_eq!(first.stopped(&prompt), "end_turn");
+    let listed = first.sessions(&dir);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["_meta"]["atelier"]["backend"], "openai");
+    let id = first.session.clone();
+    first.leave();
+
+    // The same directory, for an agent that runs the Claude backend there.
+    let config = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&config).unwrap();
+    let settings = config.join("atelier.toml");
+    std::fs::write(&settings, "[defaults]\nbackend = \"claude\"\n").unwrap();
+    let mut other = Client::spawn(&mock, &dir, &[]);
+    other.ok("initialize", json!({"protocolVersion": 1}));
+    assert_eq!(other.sessions(&dir), Vec::<Value>::new());
+    let refused = other.err("session/load", saved(&id, &dir), -32603);
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.contains("uses openai"), "{refused}");
+    other.leave();
+
+    // And for one on an endpoint again: it is there, and it opens.
+    std::fs::remove_file(&settings).unwrap();
+    let mut again = Client::spawn(&mock, &dir, &[]);
+    again.ok("initialize", json!({"protocolVersion": 1}));
+    let listed = again.sessions(&dir);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["sessionId"], id);
+    again.ok("session/resume", saved(&id, &dir));
+    assert_eq!(mock.requests(), 1);
+}
+
 /// One session per directory holds for a saved session as for a new one:
 /// in a directory another atelier owns, `session/load` and
 /// `session/resume` fail as `session/new` does there, naming the owner —

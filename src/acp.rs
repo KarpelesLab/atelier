@@ -138,8 +138,14 @@ pub struct Options {
 ///
 /// `program` and `args` start this agent again, for a session in another
 /// directory (see [`relay`]).
+///
+/// `backend` is the backend the command line asks for, if it does: the one
+/// `open` gives every session. It is asked for here as well because which
+/// saved conversations can be loaded is said before any session is open
+/// (see [`backend_in`]).
 pub fn run(
     open: impl FnMut() -> anyhow::Result<Session>,
+    backend: Option<&'static str>,
     opts: Options,
     program: PathBuf,
     args: Vec<String>,
@@ -150,6 +156,7 @@ pub fn run(
         next_call: AtomicU64::new(1),
         serving: Mutex::new(String::new()),
         relay: Arc::new(relay::Relay::new(program, args)),
+        backend,
     });
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let reader = Arc::clone(&shared);
@@ -294,6 +301,9 @@ struct Shared {
     serving: Mutex<String>,
     /// The sessions in other directories, each an atelier of its own.
     relay: Arc<relay::Relay>,
+    /// The backend the agent was started for (`--claude`, `--codex`,
+    /// `--local`), if it was told one: what [`backend_in`] starts from.
+    backend: Option<&'static str>,
 }
 
 impl Shared {
@@ -532,9 +542,9 @@ impl Shared {
             }
             None => self.known_dirs(),
         };
-        let (wire, id) = (Arc::clone(&self.wire), id.clone());
+        let (wire, id, flag) = (Arc::clone(&self.wire), id.clone(), self.backend);
         std::thread::spawn(move || {
-            let sessions = saved::list(&dirs);
+            let sessions = saved::list(&dirs, &|dir| backend_in(dir, flag));
             if from > sessions.len() {
                 return wire.fail(&id, unknown());
             }
@@ -761,6 +771,32 @@ fn not_found(asked: &str, message: String) -> Failure {
         message,
         data: Some(json!({ "sessionId": asked })),
     }
+}
+
+/// What a session opened in `dir` would save its conversations as —
+/// `claude`, `codex`, `local`, or `openai` (which stands for a ChatGPT
+/// sign-in too: the two read each other's) — found the way opening one
+/// finds its backend: the command line's (`flag`), else the environment's,
+/// the project's settings if the project is trusted, the user's, and
+/// failing those the CLI that is installed. `None` when that cannot be
+/// told (settings that name no backend there is).
+///
+/// This is how `session/list` knows, with no session open, which saved
+/// conversations `session/load` would take: it reads files and asks
+/// nobody. A session that changed its backend as it ran (`/local`) is not
+/// what this describes.
+fn backend_in(dir: &Path, flag: Option<&'static str>) -> Option<&'static str> {
+    let settings = crate::settings::Settings::load(dir).unwrap_or_default();
+    let trust = crate::trust::Trust::load(dir, &settings, crate::trust::Store::from_env());
+    let user = crate::plugins::runtime_user();
+    let project = trust.active().then_some(&settings);
+    let (cfg, _) = crate::config::Config::startup(flag, project, &user, false).ok()?;
+    Some(match &cfg.backend {
+        crate::config::Backend::Claude { .. } => "claude",
+        crate::config::Backend::Codex { .. } => "codex",
+        crate::config::Backend::OpenAi if cfg.start_local => "local",
+        crate::config::Backend::OpenAi => "openai",
+    })
 }
 
 /// The mode a client names in the parameter `name`.
