@@ -32,6 +32,14 @@ server is, so it can end at any time and be replaced:
 - **atelier was updated**: the coordinator ends by itself when its
   executable is replaced on disk (a self-update, a rebuild), and when a
   newer atelier connects to it. The next one runs the new version.
+- **Its directory was removed** (a login manager can take your runtime
+  directory away when your last login ends, with sessions still running in
+  the background): it ends. The sessions go on, out of reach. Once the
+  directory can be made again — at your next login — each claims its
+  session again at the coordinator it starts there, and puts its own socket
+  back, within a couple of seconds. [It ended when I logged
+  out](troubleshooting.md#it-ended-when-i-logged-out) has which systems do
+  this.
 - **Nobody is left**: it ends a minute after the last instance exits and
   the last session is given up — once it has stopped the model server,
   which it does a minute after the last atelier using it is gone. A session

@@ -139,21 +139,20 @@ questions it raises.
 atelier does not end a background session when its terminal goes away. The
 session's process is the leader of a session of its own (`setsid`), with no
 controlling terminal: closing the terminal, a dropped SSH connection, the
-shell exiting, a hangup sent to everything in the terminal's session — none
-of that reaches it, and it goes on.
+shell exiting, a hangup sent to everything the terminal ran — none of that
+reaches it, and it goes on.
 
-What ends it is a system that ends a user's processes at logout. With
-systemd's login manager (and elogind) that is `KillUserProcesses=yes` in
-`logind.conf`. When the login the session was started from ends — that SSH
-connection, that console login, that desktop session — every process
-started from it is sent `SIGTERM` and `SIGHUP`, then `SIGKILL`. The rule
-goes by the login's control group, which a process does not leave by
-putting itself in the background, in another process group or in another
+What ends it is a system that ends a user's processes at logout: the login
+manager (systemd's, or elogind) with `KillUserProcesses=yes`. When the
+login the session was started from ends — that SSH connection, that console
+login, that desktop session — every process started from it is terminated.
+The rule goes by the login's control group, which a process does not leave
+by putting itself in the background, in another process group or in another
 session: `nohup`, `disown`, `setsid`, `tmux` and `screen` do not get around
-it, and neither does atelier. The session's process is killed like the
-rest, in the middle of whatever it was doing: nothing is said, what it was
-running is killed with it, and the saved conversation is the one of its
-last finished turn.
+it, and neither does atelier. The session's process is ended like the rest,
+in the middle of whatever it was doing: nothing is said, what it was
+running is ended with it, and the saved conversation is the one of its last
+finished turn.
 
 **How to tell**
 
@@ -167,23 +166,25 @@ last finished turn.
   `b true` means it is. It is set in `/etc/systemd/logind.conf` and the
   files of `logind.conf.d/` (`/etc/elogind/logind.conf` with elogind),
   where `KillExcludeUsers=` and `KillOnlyUsers=` spare or single out users;
-  `logind.conf(5)` describes all three. systemd's own default is on; many
-  distributions ship it off.
-- Whether a session that is running would be ended: `cat /proc/PID/cgroup`,
-  with the pid `atelier manager list` shows. A path ending in
-  `session-12.scope` is a login's, and ends with that login when the rule
-  is on. One under `user@1000.service` is your user manager's, and stays
-  for as long as the manager does.
+  `logind.conf(5)` describes all three. The login managers' own default is
+  on; many distributions build them with it off.
+- Which login manager it is: the first line of `loginctl --version`
+  (`systemd 255 …`, `elogind 255 …`). What to do differs.
+- Whether a session that is running belongs to a login: `cat
+  /proc/PID/cgroup`, with the pid `atelier manager list` shows. With
+  systemd, a path ending in `session-12.scope` is a login's, and one under
+  `user@1000.service` is your user manager's, which no logout ends for as
+  long as the manager runs. With elogind the path is the login's number
+  (`0::/12`), and there is no other place to be.
 - That it happened: after logging in again, `atelier manager list` no
   longer has the session though nobody stopped it, and `atelier` in the
   directory starts a new one without a word about the last — a session that
   [ended by itself](sessions.md#when-it-ends-by-itself) is announced, one
-  that was killed is not. The system's journal for the moment of the logout
-  has the login being stopped (`Stopped Session 12 of User you`).
+  that was ended from outside is not.
 
 **What to do**, any one of:
 
-- **Start the session outside the login**, in two steps:
+- **With systemd, start the session outside the login**, in two steps:
 
   ```sh
   loginctl enable-linger                # once
@@ -193,21 +194,37 @@ last finished turn.
   `systemd-run --user --scope` starts atelier, and so the background
   process it starts the session in, under your user manager
   (`user@UID.service`) instead of under the login. `enable-linger` keeps
-  that manager — and `/run/user/UID`, where atelier's sockets are —
-  running after your last logout; without it the manager ends with your
-  last login and takes the session with it. Lingering also starts your user
-  manager at boot; `loginctl show-user "$USER" --property=Linger` says
-  whether it is on, and `loginctl disable-linger` turns it off. Only the
-  start that creates the session matters: `atelier` in the directory comes
-  back to it from any login as usual, and `/restart` leaves it where it
-  is. A session [Manager](manager.md) started is where Manager was
-  started: start Manager the same way.
+  that manager — and `/run/user/UID`, where atelier's sockets are — after
+  your last logout; without it the manager ends with your last login and
+  takes the session with it. Lingering also starts your user manager at
+  boot. Only the start that creates the session matters: `atelier` in the
+  directory comes back to it from any login as usual, and `/restart` leaves
+  it where it is. A session [Manager](manager.md) started is where Manager
+  was started: start Manager the same way.
+- **With elogind, `loginctl enable-linger`**, once, and nothing else:
+  elogind does not end the processes of a user who lingers, and has no
+  `systemd-run`.
 - **Have the rule changed**, by whoever administers the machine:
   `KillUserProcesses=no`, or your name in `KillExcludeUsers=`, in
-  `logind.conf`. It takes effect when the login manager is restarted.
+  `logind.conf`, read when the login manager starts.
 - **Nothing**, if all you need is the conversation: `atelier --continue`
   picks it up from its last finished turn.
 
-With the rule off, none of this is needed: the session goes on after you
-log out, and `atelier` in its directory comes back to it at your next
-login. No session comes back after a reboot.
+`loginctl show-user "$USER" --property=Linger` says whether you linger, and
+`loginctl disable-linger` turns it off.
+
+**With the rule off**, none of this is needed: the session goes on after
+you log out, and `atelier` in its directory comes back to it at your next
+login. One thing still depends on the login manager. The session's socket
+and the [coordinator](coordinator.md)'s are in your runtime directory
+(`$XDG_RUNTIME_DIR`: `/run/user/UID`). systemd keeps that directory for as
+long as a process of one of your logins is left, the session's included.
+elogind removes it some seconds after your last login has ended, whatever
+is still running, unless you linger. The session then goes on, with what
+it runs, and nothing can reach it — which changes little while you are
+logged out. At your next login the directory is made again, and within a
+couple of seconds the session has put its socket back and claimed its
+directory again: `atelier` there comes back to it, in its conversation.
+`loginctl enable-linger` keeps the directory, and none of this happens.
+
+No session comes back after a reboot.

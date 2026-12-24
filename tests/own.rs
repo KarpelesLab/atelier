@@ -269,6 +269,7 @@ impl Drop for Project {
         }
         // (A file a test put where a directory was wanted.)
         let _ = std::fs::remove_file(self.0.with_extension("file"));
+        let _ = std::fs::remove_file(self.0.with_extension("run"));
     }
 }
 
@@ -5703,6 +5704,59 @@ fn a_session_stopped_in_a_turn_that_will_not_end_makes_way_for_the_next() {
     assert!(ateliers_in(&dir).is_empty());
 }
 
+/// A session goes on when the directory its sockets are in is taken away
+/// under it — what a login manager does to a user's runtime directory once
+/// their last login has ended — and nobody can reach it for as long as
+/// there is no such directory. Once there is one again, as at the next
+/// login, it puts its socket back where it said it is and claims its
+/// session at the coordinator that starts there: the next `atelier` in the
+/// directory comes back to it, in its conversation.
+#[test]
+fn a_session_whose_sockets_were_removed_is_reached_again_once_they_can_be_there() {
+    let mock = echo();
+    let dir = project("bg-rundir");
+    let mut term = Term::start(&mock, &dir, &[]);
+    term.wait_for("remote control of the session of pid");
+    let host = background(&dir);
+    term.line("say one");
+    term.wait_for("re: one");
+    wait_idle(&dir);
+    term.line("/quit");
+    assert_eq!(term.exit(), 0);
+    let owner = record(&dir).unwrap();
+    let socket = PathBuf::from(owner["socket"].as_str().unwrap());
+    assert!(socket.starts_with(coord_dir(&dir)), "{owner}");
+
+    // The last logout: the directory goes with all that is in it, and
+    // there is none to be had (a file is in its place).
+    std::fs::remove_dir_all(coord_dir(&dir)).unwrap();
+    std::fs::write(coord_dir(&dir), "").unwrap();
+    // Longer than the session takes to look for its socket, twice.
+    thread::sleep(Duration::from_secs(5));
+    assert!(alive(host));
+    assert!(record(&dir).is_none());
+
+    // The next login: there is a directory to be had again.
+    std::fs::remove_file(coord_dir(&dir)).unwrap();
+    wait_until("the session to be where it said it is", || {
+        socket.exists()
+            && record(&dir)
+                .is_some_and(|now| now["pid"] == host && now["socket"] == owner["socket"])
+    });
+    let mut back = Term::start(&mock, &dir, &[]);
+    back.wait_for("re: one");
+    back.wait_for("── now ──");
+    back.line("say two");
+    back.wait_for("re: two");
+    assert_eq!(background(&dir), host);
+    wait_idle(&dir);
+    back.line("/stop");
+    assert_eq!(back.exit(), 0);
+    wait_until("the session's process to be gone", || !alive(host));
+    // What it put back went with it.
+    assert!(!socket.exists());
+}
+
 /// A terminal that really goes away: the atelier at it is the leader of a
 /// session whose controlling terminal the pseudo-terminal is — as it is
 /// under no shell at all, or `exec`'d from one — and it is hung up. It
@@ -5710,8 +5764,8 @@ fn a_session_stopped_in_a_turn_that_will_not_end_makes_way_for_the_next() {
 /// background does not: it was started as the leader of a session of its
 /// own, with no controlling terminal — nothing a terminal's end signals
 /// reaches it, and neither it nor what it runs finds that terminal behind
-/// `/dev/tty`. Hanging up everything that is left of the terminal's
-/// session changes nothing either.
+/// `/dev/tty`. The hangup here goes to the terminal's whole process group,
+/// which is all there is in its session.
 #[test]
 fn a_background_session_survives_its_terminal_hanging_up() {
     if Command::new("setsid").arg("--version").output().is_err() {
@@ -5746,22 +5800,11 @@ fn a_background_session_survives_its_terminal_hanging_up() {
     term.wait_for("re: one");
     wait_idle(&dir);
 
-    let session = term.pid();
     Command::new("kill")
-        .args(["-HUP", &term.pid().to_string()])
+        .args(["-HUP", "--", &format!("-{}", term.pid())])
         .status()
         .unwrap();
     assert_eq!(term.exit(), -1);
-    // And whatever is still in the terminal's session and its group.
-    for target in [format!("-{session}"), session.to_string()] {
-        let _ = Command::new("kill")
-            .args(["-HUP", "--", &target])
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = Command::new("pkill")
-        .args(["-HUP", "-s", &session.to_string()])
-        .status();
     wait_until("the terminal to be off the session", || {
         Remote::connect(&dir).result("owner/status", json!({}))["remotes"] == 0
     });

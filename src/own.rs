@@ -956,10 +956,33 @@ mod imp {
                 }
                 Err(_) => {
                     claimed = false;
-                    std::thread::sleep(delay);
+                    wait_to_retry(delay, crate::coord::runtime_dir().as_deref());
                     delay = (delay * 2).min(RETRY_MAX);
                 }
             }
+        }
+    }
+
+    /// How often an owner with nowhere to find a coordinator looks whether
+    /// there is somewhere again.
+    const PLACE_POLL: Duration = Duration::from_millis(200);
+
+    /// Wait `delay` before looking for a coordinator again — or less, when
+    /// the directory the coordinator's own (`dir`) goes in was not there
+    /// and now is. A login manager may remove a user's runtime directory
+    /// when their last login ends and make it again at their next: a
+    /// session that went on in between is to be found there again before
+    /// its user starts anything, not some seconds after. (Its socket comes
+    /// back the same way: see `Hub::keep_socket`.)
+    fn wait_to_retry(delay: Duration, dir: Option<&Path>) {
+        let place = dir.and_then(Path::parent);
+        let there = || place.is_none_or(Path::is_dir);
+        if there() {
+            return std::thread::sleep(delay);
+        }
+        let until = Instant::now() + delay;
+        while Instant::now() < until && !there() {
+            std::thread::sleep(PLACE_POLL.min(delay));
         }
     }
 
@@ -1196,6 +1219,52 @@ mod imp {
     pub fn note_client(name: &str) {
         if let Some(hub) = owner() {
             hub.note_client(name);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A directory removed when the test ends, passed or not.
+        struct Gone(PathBuf);
+
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn an_owner_looks_for_a_coordinator_as_soon_as_there_is_somewhere_to_find_one() {
+            let home = Gone(
+                std::env::temp_dir().join(format!("atelier-own-place-{}", std::process::id())),
+            );
+            let _ = std::fs::remove_dir_all(&home.0);
+            let dir = home.0.join("atelier");
+            let brief = Duration::from_millis(300);
+
+            // Nowhere, for the whole of the wait.
+            let since = Instant::now();
+            wait_to_retry(brief, Some(&dir));
+            assert!(since.elapsed() >= brief);
+
+            // Somewhere, a moment into a long wait: the wait ends there.
+            let making = home.0.clone();
+            let maker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::create_dir_all(making).unwrap();
+            });
+            let since = Instant::now();
+            wait_to_retry(Duration::from_secs(60), Some(&dir));
+            assert!(since.elapsed() < Duration::from_secs(30));
+            maker.join().unwrap();
+
+            // Somewhere all along, as when a coordinator is replaced: the
+            // whole of the wait, as before.
+            let since = Instant::now();
+            wait_to_retry(brief, Some(&dir));
+            assert!(since.elapsed() >= brief);
         }
     }
 }

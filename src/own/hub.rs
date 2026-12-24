@@ -92,6 +92,9 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// How long a remote that does not read may hold up what it is sent before
 /// it is let go.
 const WRITE: Duration = Duration::from_secs(5);
+/// How often an owner looks whether its socket is still where it bound it
+/// ([`Hub::keep_socket`]).
+const SOCKET_CHECK: Duration = Duration::from_secs(2);
 /// The most of a turn's events kept for a remote that attaches during it.
 const REPLAY_BYTES: usize = 2 << 20;
 
@@ -419,6 +422,9 @@ struct Keys {
 pub(super) struct Hub {
     record: Record,
     socket: Option<PathBuf>,
+    /// The socket was taken away on purpose ([`Hub::close`]): it is not
+    /// put back.
+    closed: AtomicBool,
     state: Mutex<State>,
     /// Held while the session is started again ([`Hub::restarted`]): the
     /// exit that does not wait for the session waits for that.
@@ -653,19 +659,65 @@ impl Hub {
         let hub = Arc::new(Hub {
             record,
             socket: path,
+            closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             relaunch: Mutex::new(()),
         });
         if let Some(listener) = listener {
-            let accepting = Arc::clone(&hub);
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let hub = Arc::clone(&accepting);
-                    std::thread::spawn(move || hub.connection(stream));
-                }
-            });
+            hub.listen(listener);
+            hub.keep_socket();
         }
         hub
+    }
+
+    /// Serve what connects to `listener`.
+    fn listen(self: &Arc<Self>, listener: UnixListener) {
+        let accepting = Arc::clone(self);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hub = Arc::clone(&accepting);
+                std::thread::spawn(move || hub.connection(stream));
+            }
+        });
+    }
+
+    /// Put the socket back where the session says it is when it is gone
+    /// from there while the session goes on. A login manager removes a
+    /// user's runtime directory once their last login has ended, with
+    /// everything in it, and makes an empty one at their next login: the
+    /// session ran on in between, and nobody could reach it — nor after,
+    /// had it kept listening on a socket that has no name any more. (The
+    /// claim finds its own way back: see `keep` in [`super`].)
+    ///
+    /// The listener of the socket that is gone is left where it is: nobody
+    /// can connect to it, and the remotes it brought stay attached.
+    fn keep_socket(self: &Arc<Self>) {
+        let Some(path) = self.socket.clone() else {
+            return;
+        };
+        let hub = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(SOCKET_CHECK);
+                let Some(hub) = hub.upgrade() else { return };
+                if hub.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    continue;
+                }
+                // Not yet, while there is no directory to put it in.
+                let Ok((listener, _)) = crate::listen::bind_unix(&path) else {
+                    continue;
+                };
+                // Closed in the meantime: it is not to be there.
+                if hub.closed.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                hub.listen(listener);
+            }
+        });
     }
 
     /// One connection, to its end.
@@ -1527,6 +1579,7 @@ impl Hub {
     /// goes now, the claim when the process does.
     pub(super) fn close(&self) {
         self.close_remotes("ended", None);
+        self.closed.store(true, Ordering::Release);
         if let Some(path) = &self.socket {
             let _ = std::fs::remove_file(path);
         }
