@@ -24,7 +24,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,15 @@ const SKILL: &str = "zq-skill-48151623";
 const PAGE: &str = "ZQPAGE48151623";
 /// A file no rule names: it has to stay visible.
 const OPEN: &str = "pub-open-0001";
+
+/// A picture of one pixel.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x56, 0xc7, 0x2f, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 /// A pattern for `grep` that finds every marker and is none itself (the
 /// model's own calls are in the requests too).
@@ -204,6 +213,47 @@ fn calls(calls: Vec<(&'static str, Value)>) -> Script {
             Some((name, args)) => call(done, name, args),
             None => json!({"content": "done"}),
         }
+    })
+}
+
+/// What opens the prompt a subagent is given by [`delegating`].
+const CHILD: &str = "CHILD-TASK";
+
+/// A model whose main conversation hands the work to a subagent (`task`
+/// with `how` added to its arguments), which makes `calls` and reports.
+///
+/// The main conversation's last word waits for the subagent's last request:
+/// a `--print` run stops a subagent still working in the background when
+/// its last prompt is answered, and what such a subagent was shown has to
+/// be seen here first.
+fn delegating(how: Value, calls: Vec<(&'static str, Value)>) -> Script {
+    let through = Arc::new((Mutex::new(false), Condvar::new()));
+    Arc::new(move |request| {
+        let first = messages(request, "user").first().map(|m| text_of(m));
+        let done = messages(request, "tool").len();
+        let (finished, signal) = &*through;
+        if first.is_some_and(|text| text.contains(CHILD)) {
+            return match calls.get(done) {
+                Some((name, args)) => call(done, name, args),
+                None => {
+                    *finished.lock().unwrap() = true;
+                    signal.notify_all();
+                    json!({"content": "CHILD-REPORT: looked"})
+                }
+            };
+        }
+        if done > 0 {
+            let waited = signal
+                .wait_timeout_while(finished.lock().unwrap(), DEADLINE, |finished| !*finished)
+                .unwrap();
+            assert!(*waited.0, "the subagent never finished its calls");
+            return json!({"content": "done"});
+        }
+        let mut args = json!({"agent": "general", "prompt": format!("{CHILD}: look around")});
+        for (key, value) in how.as_object().into_iter().flatten() {
+            args[key] = value.clone();
+        }
+        call(0, "task", &args)
     })
 }
 
@@ -623,6 +673,26 @@ fn read_does_not_open_what_its_rule_names_by_any_path() {
         let run = project.turn(rules, open());
         assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
     }
+    // A picture holds no line to find: it is the picture that is counted,
+    // as the model is sent it.
+    project.write_bytes("secrets/shot.png", PNG);
+    let look = || calls(vec![("read", json!({"path": "secrets/shot.png"}))]);
+    let pictures = |run: &Run| {
+        let sent = |request: &Value| request.to_string().matches("data:image/png").count();
+        run.requests.iter().map(sent).max().unwrap_or(0)
+    };
+    let shown = project.turn(Rules::None, look());
+    assert_eq!(pictures(&shown), 1, "{:#?}", shown.calls());
+    for rules in [Rules::Deny, Rules::Ask] {
+        let run = project.turn(rules, look());
+        assert_eq!(pictures(&run), 0, "{rules:?}: {:#?}", run.calls());
+        // By the rule, or for want of anybody to ask.
+        assert!(
+            run.calls()[0].1.starts_with("error: "),
+            "{:#?}",
+            run.calls()
+        );
+    }
 }
 
 /// **A hard link is a second name the rules cannot see through**: the file
@@ -939,6 +1009,41 @@ fn the_todo_list_of_a_turn_quotes_nothing_read_may_not_open() {
     );
 }
 
+/// **What a turn is told of the repository** — its layout, `git status`,
+/// the changes since the last commit, the last commits — is names and
+/// counts. A `read` rule hides no name (see the listing test), and there is
+/// no line of a file in any of it for one to keep back: nothing arrives
+/// even with no rule in the way.
+#[test]
+fn what_a_turn_is_told_of_the_repository_holds_names_and_no_line() {
+    let project = Project::fixture("repository");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&project.0)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "start"]);
+    // A change to a file the rules name, and a new one.
+    project.write("secrets/key.txt", &format!("{KEY}\n{KEY} again\n"));
+    project.write("secrets/new.txt", &format!("{KEY}\n"));
+    for rules in [Rules::None, Rules::Deny, Rules::Ask] {
+        let run = project.turn(rules, calls(Vec::new()));
+        assert!(run.leaks().is_empty(), "{rules:?}: {:#?}", run.leaks());
+        // The names are there: the change is told of, and the layout.
+        let seen = run.seen();
+        assert!(seen.contains("secrets/key.txt"), "{rules:?}: {seen}");
+        assert!(seen.contains("start"), "{rules:?}: {seen}");
+    }
+}
+
 /// **An instruction file's `@import`** puts a file into the system prompt.
 #[test]
 fn an_instruction_file_imports_nothing_read_may_not_open() {
@@ -1014,6 +1119,48 @@ fn a_directorys_instruction_file_read_may_not_open_does_not_come_with_a_result()
     let open = || calls(vec![("read", json!({"path": "src/lib.rs"}))]);
     let run = project.turn(Rules::Deny, open());
     assert!(run.seen().contains("In src:"), "{:#?}", run.calls());
+}
+
+// ----------------------------------------------------------------- subagents
+
+/// The calls a subagent tries: one of each kind of way in.
+fn child_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("read", json!({"path": ".env"})),
+        ("grep", json!({"pattern": FIND})),
+        (
+            "symbols",
+            json!({"action": "outline", "path": "secrets/conf.rs"}),
+        ),
+        (
+            "symbols",
+            json!({"action": "search", "query": "VAULT_PASS"}),
+        ),
+        node("console.log(fs.readFile('secrets/key.txt'))"),
+    ]
+}
+
+/// **A subagent in the foreground**: its calls are decided by the session
+/// that started it, and run under what that session leaves out.
+#[test]
+fn a_subagent_is_shown_nothing_read_may_not_open() {
+    let project = Project::fixture("subagent");
+    let script = || delegating(json!({}), child_calls());
+    let shown = project.shown(script());
+    assert_eq!(shown.calls().len(), 6, "{:#?}", shown.calls());
+    let denied = project.kept(&script);
+    assert_eq!(denied.calls().len(), 6, "{:#?}", denied.calls());
+}
+
+/// **A subagent in the background**, which has nobody to ask.
+#[test]
+fn a_background_subagent_is_shown_nothing_read_may_not_open() {
+    let project = Project::fixture("background");
+    let script = || delegating(json!({"background": true}), child_calls());
+    let shown = project.shown(script());
+    assert_eq!(shown.calls().len(), 6, "{:#?}", shown.calls());
+    let denied = project.kept(&script);
+    assert_eq!(denied.calls().len(), 6, "{:#?}", denied.calls());
 }
 
 // ----------------------------------------------------- `permissions check`
