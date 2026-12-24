@@ -109,6 +109,48 @@ try {
 }
 ```
 
+### Files the permission rules keep back
+
+A script reads whatever path it works out, so its `fs` is held to the
+[rules of `read`](permissions.md#what-a-read-rule-covers): a file a `deny`
+rule of `read` names is not opened for the script, by any path to it.
+
+| Method | For a file such a rule names |
+|--------|------------------------------|
+| `fs.readFile`, `fs.readFileBytes` | throws |
+| `fs.copyFile` | throws when the file is the source |
+| `fs.rename` | throws when it moves the file, or a directory that holds one (the error names the first such file) — under another name it would be nobody's rule's |
+| `fs.readdir`, `fs.glob`, `fs.exists`, `fs.stat` | as ever: they show a name, a size and a time, not what the file holds |
+| `fs.writeFile`, `fs.appendFile`, `fs.rm`, and the rest | as ever: they do not show the file. Rules of `write` are for these |
+
+```js
+try {
+  fs.readFile(".env");
+} catch (e) {
+  console.log(e.message);
+  // path ".env" is left out by the permission rule `read(.env*)` (project,
+  // /work/proj/atelier.toml). The user has ruled it out: do not go after it
+  // another way.
+}
+```
+
+The same holds for `fs.promises`, the `…Sync` names and the callback form,
+for a script in either mode (`tools: true` or not), and for a script a
+[subagent](agents.md) runs. The check follows symlinks, so a link to the
+file, or a path through a linked directory, is refused like the file.
+
+An `ask` rule of `read` keeps its files from a script the same way, with an
+error that says so: a script asks nobody as it runs. Name the file in
+`allow_read` and the call asks first; your yes opens that path for that
+call. In `yolo` mode, where an ask rule is a yes, the script reads it.
+
+A call that names in `allow_read` or `allow_write` a path a `deny` rule of
+`read` names is refused before the script runs.
+
+What a script can do besides `fs` is judged where it is done:
+`tools.call("read", …)` and every other tool call go through the rules of
+the tool called, an MCP tool's included.
+
 ### `fs.promises`
 
 The same methods, each returning a promise of what the synchronous one
@@ -160,6 +202,8 @@ project root, and covers itself and everything under it.
 - Project and grant checks are lexical, so a link inside a granted directory
   reaches where it points. The sandbox's additional read-only check resolves
   symlinks before writing, and refuses a write through a dangling link.
+  [What `read`'s rules keep back](#files-the-permission-rules-keep-back) is
+  checked with symlinks resolved, whatever was granted.
 
 ## `console`
 

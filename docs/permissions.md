@@ -306,7 +306,7 @@ A rule that does not parse is ignored and reported (once per session, in
 | Tool | Subject | Pattern |
 |------|---------|---------|
 | `bash` | the command line | see below |
-| `read`, `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit` | the path, absolute and lexically normalized (`a/../../x` is judged as where it lands; symlinks are not followed — the same reading as `tools::confine`) | a glob: `*` within a path component, `**` across them. `~/…` is your home, `/…` absolute, a pattern containing `/` is relative to the project root, one without (`.env*`, `*.pem`) names a file in any directory. A pattern naming a directory covers everything under it |
+| `read`, `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit` | the path, absolute and lexically normalized (`a/../../x` is judged as where it lands — the same reading as `tools::confine`). A `deny` or an `ask` rule is also held against the file a symlink in the path leads to; an `allow` rule is not ([which file a rule names](#which-file-a-rule-names)) | a glob: `*` within a path component, `**` across them. `~/…` is your home, `/…` absolute, a pattern containing `/` is relative to the project root, one without (`.env*`, `*.pem`) names a file in any directory. A pattern naming a directory covers everything under it |
 | `grep`, `glob`, `ls`, `tree` | the path the call starts from — its `path`, or the project root when it has none — read as a file tool's path is | the same globs; see [directory tools](#directory-tools) |
 | `web_fetch` | the URL — and, one by one, every URL the fetch is [redirected](#redirects) to | `domain:example.com` (that host and its subdomains), or a `*` wildcard over the whole URL |
 | anything else (MCP tools, `node`, …) | the arguments as compact JSON, keys sorted | `*` matches any run of characters |
@@ -319,9 +319,12 @@ all must match to allow.
 `grep`, `glob`, `ls` and `tree` are judged on the path they start from: the
 `path` argument, or the project root when there is none, made absolute and
 normalized exactly as a file tool's path is. `a/../../x` is judged as where
-it lands, a path outside the project is matched by `~/…` and `/…` patterns,
-and symlinks are not followed: a rule on `real/**` does not see a `link`
-that points there, for these tools as for `read`.
+it lands, and a path outside the project is matched by `~/…` and `/…`
+patterns. A `deny` or an `ask` rule also holds where a symlink leads, for
+these tools as for `read`: with `link` pointing at `real`, a rule on
+`real/**` catches a call that starts at `link` or under it. An `allow` rule
+covers only the path as the call spells it ([which file a rule
+names](#which-file-a-rule-names)).
 
 `grep`, `glob` and `tree` also read what is below a directory, and `ls` its
 entries, so a rule can name the path a call starts from or paths the call
@@ -375,9 +378,11 @@ rather than ask about each, and says how to get at one:
 reach them. A rule for all of `read` (no pattern) names no path and does not
 reach `grep` either; nor does an *allow* rule of `read` let `grep` run where
 it would ask. In `yolo` mode, where an ask rule is answered yes, the files
-`read` would ask about are searched. (Until this was so, `grep` was judged
-by `grep(…)` rules alone and printed matching lines of files `read` was
-denied.)
+`read` would ask about are searched.
+
+`grep` is one of several tools that show what a file holds. [What a `read`
+rule covers](#what-a-read-rule-covers) lists them all, and what such a rule
+does not reach.
 
 A [subagent](#subagents)'s searches leave paths out the same way. The
 session that started it decides its calls and tells it, with each yes, what
@@ -420,6 +425,157 @@ knowing it.
 These tools used to be matched on their JSON arguments. A pattern holding a
 `"` — as those did, and no path does — still is:
 `deny = ["grep(*\"path\":\"vendor*)"]` goes on refusing what it refused.
+
+### What a `read` rule covers
+
+`deny = ["read(.env*)", "read(secrets/**)"]` says that the model is not to
+see those files. The `read` tool is one of many ways a file's text can reach
+the model, so a `deny` or an `ask` rule of `read` with a path pattern holds
+for everything in atelier that opens a file to show what it holds. It does
+not hold for a program that reads the file by itself — a command, most of
+all. Both lists follow. `atelier permissions check` answers for any one
+call.
+
+**What is kept from the file, under a `deny` rule that names it:**
+
+| What would show it | What happens |
+|---|---|
+| `read`: text, a PDF, a picture, a notebook | Refused, naming the rule. |
+| `grep` | Pointed at the file, or at a directory the rule names: refused. Started from above: the search runs without the file and its result says how many paths the rule left out ([directory tools](#directory-tools)). |
+| `symbols` | Pointed at the file (`outline`, or a position in it): refused. A `search`, and a `definition`, `references` or `hover` asked from another file, leave out every place in the file, and the text of a `hover` that is declared there; the result says so. This is so with a language server and without one. |
+| `semantic_search` | Pointed at the file: refused. Started from above: the file is not read, nothing of it is sent to the embedding model, and no chunk of it is quoted; the result says how many paths were left out. |
+| `ocr`, `depth`, `transcribe`, `isolate_voice`, `image_edit` (every image, and the mask), `video_generate` (the first and last frame) | Refused: they send the file to a model and return what it made of it. |
+| `skill` | A file of a skill is not returned, and a skill whose `SKILL.md` the rule names is neither loaded nor listed. |
+| a [`node`](scripting.md#files-the-permission-rules-keep-back) script | `fs.readFile`, `fs.readFileBytes`, `fs.copyFile` from the file, and `fs.rename` of it or of a directory that holds it, throw an error naming the rule. A call that names the file in `allow_read` or `allow_write` is refused. With `tools: true`, each `tools.call` is decided as a call of that tool. |
+| `edit`, `multiedit`, `apply_patch`, `notebook_edit` | They change only a file `read` has shown in the session. For this one they answer that it has not been read, and quote nothing of it. |
+| `/image`, and a picture a program attaches by its path | Refused, naming the rule. |
+| the open `TODO`/`FIXME`/`XXX` lines a turn starts with | The file is not scanned; the list says how many paths the rule left out. |
+| instruction files | Not loaded: as an `@import`, as an entry of `[instructions] files`, or as a directory's own instruction file, which otherwise comes with the first result from under that directory. A note where the file would have stood names the rule. What `atelier review` hands its reviewer of them follows the same rules. |
+| the diagnostics a turn starts with | A diagnostic located in the file is left out and not counted; the section says how many paths the rule left out. |
+| the crate name and edition a turn is told | Not quoted when the rule names the `Cargo.toml` at the project root. |
+| the list of skills a turn is told | A skill whose `SKILL.md` the rule names is not on it. |
+| a [subagent](#subagents) | All of the above, for one the turn waits for, one in the background and one in a process of its own: the session that started it decides its calls and tells it what to leave out. |
+| claude's own tools, [when they ask](#the-claude-backend) | `Read`, `NotebookRead`, `Edit`, `MultiEdit` and `NotebookEdit` of the file are refused, and so is a `Grep` that would come to it — from any directory above it, since claude leaves nothing out of a search. |
+| a file change [Codex asks about](#the-codex-backend) | Declined, when it changes the file or moves another onto it. |
+
+A result that leaves files out says so in the words a search uses:
+
+```text
+[2 paths left out by the permission rule `read(secrets/**)` (project, /work/proj/atelier.toml). The user has ruled them out: do not go after them another way.]
+```
+
+**An `ask` rule** of `read` asks before a call that is pointed at a file it
+names — `read`, `grep`, `symbols`, `semantic_search`, a media tool, a script
+that names the file in `allow_read` — and your yes covers that file for that
+call. Everything else such a call comes to, and everything that names no
+file to ask about (a search from above, a script's own `fs.readFile`,
+`skill`), leaves the file out and says how to get at it:
+
+```text
+[1 path left out: the permission rule `read(*.key)` (project, /work/proj/atelier.toml) asks before they are read, and a search asks nobody. Read one with `read` and the user is asked.]
+```
+
+In `yolo` mode an ask rule is a yes, and the tools the model calls leave
+nothing out for it. What a turn is told without any call — the `TODO` lines,
+the instruction files, the diagnostics, the manifest, the list of skills —
+has nobody to ask and no mode: there an ask rule keeps its files out like a
+deny rule. `/image` is your own doing: an ask rule does not stop it.
+
+A turn's context is held to the rules as they are in the files — the
+project's `atelier.toml` and yours — when it is gathered. A project's
+`deny` and `ask` rules count there whether or not you have
+[trusted](trust.md) it, as they do for a call.
+
+#### Which file a rule names
+
+A `deny` or an `ask` rule names a file, not one spelling of its path:
+
+- `..`, `.` and an absolute path are read as where they land.
+- **A symlink is followed.** With `shortcut` pointing at `.env` and `vault`
+  at `secrets`, `read` of `shortcut` or of `vault/key.txt` is refused by the
+  rules above, and a search started at `vault` leaves out what
+  `read(secrets/**)` names. A rule written with the path of a link holds for
+  the path the link leads to as well.
+- **An `allow` rule is not widened** by a symlink: it covers the path as the
+  call spells it, so a link cannot bring a file under a rule that was
+  written for another place.
+- **Case** counts as the file system counts it: on macOS and Windows, where
+  `.ENV` opens `.env`, a `deny` or an `ask` rule matches without regard to
+  case. Elsewhere `.ENV` is another file, and a rule for `.env*` does not
+  name it.
+- **A hard link cannot be seen through.** A second name made with `ln` (not
+  `ln -s`) is another path to the same bytes, and nothing tells it from the
+  first: `read` of it is not refused by a rule that names the first. Name
+  both, or keep the file somewhere no second name exists.
+- A pattern without `/` (`.env*`) names files of that name in every
+  directory, one with `/` is relative to the project root, and `dir/**` is
+  what is in `dir`.
+- A rule for all of `read` — `deny = ["read"]`, no pattern — switches the
+  `read` tool off and names no file: it reaches none of the other tools.
+  `read(**)` names every file.
+
+#### What a `read` rule does not cover
+
+- **Names.** `glob`, `ls`, `tree`, a script's `fs.readdir`, `fs.glob`,
+  `fs.exists` and `fs.stat` (which also gives a size and a time), and the
+  layout, `git status` and change summary a turn starts with, show that a
+  file exists and what it is called. `deny` rules of `glob`, `ls` and `tree`
+  keep paths out of those three tools; nothing hides a name from the rest.
+- **`write`.** It replaces a file without showing what was there, and a
+  `read` rule does not stop it. Use a `write(…)` rule.
+- **A command.** `bash` is not held by `read` rules, and cannot be: `cat
+  .env` is one of a thousand commands that read a file — `head`, `grep`, an
+  interpreter, a test that prints its configuration, a build script — and no
+  pattern over a command's text tells them all. A `bash(…)` deny rule
+  refuses the spellings it lists and no others. The same goes for every
+  other command atelier runs for the project: a [hook](hooks.md), a
+  [diagnostics](configuration.md#diagnostics) checker, a `` !`command` `` line of a
+  [command file](commands.md), a `bash` in a subagent. What keeps a file
+  from a command is where the command runs:
+  - **In the [sandbox](sandbox.md#what-the-guest-sees)** a command has the
+    project, and nothing else of your files: not your home, not `~/.ssh`,
+    not the environment. So a file *outside* the project is out of every
+    sandboxed command's reach, and a command that asks to run on the host
+    (`"sandbox": false`) is put to you. A file *inside* the project is
+    mounted with the rest of it: the sandbox does not keep `.env` or
+    `secrets/` from a command.
+  - **On the host**, without the sandbox, a command reads whatever you can
+    read. Only you stand in the way: leave `bash` asking (no `allow` rule
+    for a whole program that can read files) and read what you approve, or
+    deny it (`deny = ["bash"]`).
+
+  So a secret the model must never see belongs outside the project, with
+  the sandbox on. `atelier permissions check -- <command>` says this where
+  it applies: for a command that may run while a `read` deny rule is in
+  force, it adds a line naming the rules and whether the command would run
+  on the host or in the sandbox.
+- **What a checker prints when it fails without locations.** A diagnostic
+  is left out by the path it starts with; output with no path to go by — a
+  broken manifest, a linter with its own format — is shown as it is.
+- **A language server.** `symbols` leaves the file out of what it shows; the
+  server, a program on your machine, still reads the project to index it.
+- **MCP servers.** A server is a program of its own, and its tools are
+  judged by their own names: a file server's `read_file` is not `read`.
+  Deny the tool (`mcp__files__read_file`), or do not connect such a server.
+- **The CLI backends' own doing.** With the [Claude
+  backend](#the-claude-backend), claude loads `CLAUDE.md` and what it
+  imports by itself, expands an `@path` typed in a prompt, and — with
+  `ATELIER_CLAUDE_BUILTINS=keep` — runs its own `Read` inside the working
+  directory without asking anybody. With the [Codex
+  backend](#the-codex-backend), Codex reads files with commands of its own
+  and asks about few of them. No atelier rule is consulted for any of that.
+- **A worker's guest.** In [`delegate` mode](workers.md), a worker starts
+  from the committed files of the repository — all of them, the ones a
+  `read` rule names included; files that are not committed, such as an
+  untracked `.env`, stay on the host — and the CLI in the guest uses its
+  tools unrestricted. What comes back to the session (the worker's report,
+  `vm_git diff` and `log`, the output of `vm_test`) is not looked through
+  for those files. Do not commit what a worker must not see, or deny
+  `vm_task` and `vm_test`.
+- **What was already said.** A rule keeps a file from being shown from now
+  on. What the model was shown before the rule existed is still in the
+  conversation, in the saved session, and in whatever [memory](memory.md)
+  notes it wrote from it.
 
 ### Redirects
 
@@ -717,6 +873,37 @@ rule:     none — `grep` runs without asking by default
   leaves out the paths `read(.env*)` (project, /work/proj/atelier.toml) names
 ```
 
+The tools that pick the files they show are answered the same way, and one
+pointed at a file a `read` rule names is refused as `read` would be ([what a
+`read` rule covers](#what-a-read-rule-covers)):
+
+```console
+$ atelier permissions check --tool symbols --args '{"action": "search", "query": "token"}'
+decision: allow
+rule:     none — `symbols` runs without asking by default
+  leaves out the paths `read(.env*)` (project, /work/proj/atelier.toml) names
+  leaves out the paths `read(secrets/**)` (project, /work/proj/atelier.toml) names
+
+$ atelier permissions check --tool ocr --args '{"path": "secrets/scan.png"}'
+decision: deny
+rule:     read(secrets/**) (project, /work/proj/atelier.toml)
+```
+
+For a command that may run while a `read` deny rule is in force, it says
+that the rule does not hold the command, and where the command would run:
+
+```console
+$ atelier permissions check -- cat .env
+decision: ask
+rule:     none — `bash` asks by default
+  no allow rule covers `cat`
+  a `read` deny rule does not hold `bash`: this command runs on the host, outside the sandbox, where it can read the files `read(.env*)`, `read(secrets/**)` name like any file of yours, and no `bash` rule tells every command that would. In the sandbox a command has the project and nothing else of your files (docs/permissions.md, "What a `read` rule covers")
+```
+
+With the [sandbox](sandbox.md) on, the line reads `in the sandbox this
+command has the project, with the files … name in it, and nothing else of
+your files`.
+
 A [redirect](#redirects) is checked as the call it amounts to, with
 `redirected_from`:
 
@@ -943,6 +1130,14 @@ native tools, and only the native calls that Codex sends for approval can
 be checked against atelier's rules. See the [mode mapping](codex.md#tools-and-permissions)
 before relying on a rule for a particular command or file.
 
+A file change Codex asks about is judged as an `edit` of each path it
+touches, the other end of a move included. What Codex prints of a file it
+changed is its own affair, so the change is also held to `read`'s rules: one
+that touches a file a `read` deny rule names is declined, and an ask rule
+asks. Codex's reads are commands it runs itself: the ones it asks about are
+judged as `bash`, which a `read` rule [does not
+hold](#what-a-read-rule-does-not-cover).
+
 ## The Claude backend
 
 Atelier's own tools reach claude as `mcp__atelier__<tool>` and run through
@@ -959,10 +1154,10 @@ claude's tool to the one the rules know:
 | claude's tool | judged as | modifies |
 |---------------|-----------|----------|
 | `Bash` | `bash` (the `command`) | yes |
-| `Edit`, `Write`, `MultiEdit`, `NotebookEdit` | `edit`, `write`, `multiedit`, `notebook_edit` (the `file_path` / `notebook_path`) | yes |
+| `Edit`, `Write`, `MultiEdit`, `NotebookEdit` | `edit`, `write`, `multiedit`, `notebook_edit` (the `file_path` / `notebook_path`). `Edit`, `MultiEdit` and `NotebookEdit` are held to `read`'s rules for that path too: claude's edit quotes the file around the change | yes |
 | `Read`, `NotebookRead` | `read` (the path) | no |
 | `WebFetch`, `WebSearch` | `web_fetch` (the `url`), `web_search` | no |
-| `Glob`, `Grep`, `LS` | `glob`, `grep`, `ls` (the `path`, or the working directory — see [directory tools](#directory-tools)) | no |
+| `Glob`, `Grep`, `LS` | `glob`, `grep`, `ls` (the `path`, or the working directory — see [directory tools](#directory-tools)). `Grep` is held to `read`'s rules for the path and for everything below it | no |
 | `TodoWrite`, `BashOutput`, `KillShell` | `todo`, `bash_output`, `bash_kill` (arguments as JSON) | no |
 | an MCP tool | its own name, `mcp__<server>__<tool>` | yes |
 | anything else (`Agent`, `Skill`, …) | its name in lower case (`agent`), arguments as JSON | yes |
@@ -977,13 +1172,25 @@ for atelier's own tools (claude's own permission settings are not changed).
 The [approval reviewer](#the-approval-reviewer) applies to these requests
 as to atelier's own tools, provided it has a model on a configured provider.
 
+Under `deny = ["read(secrets/**)"]`, then, claude's `Read`, `NotebookRead`,
+`Edit`, `MultiEdit` and `NotebookEdit` of `secrets/key.txt` are refused by
+that rule, by any spelling of the path, and so is a `Grep` started at
+`secrets`, in it, or anywhere above it — claude leaves nothing out of a
+search, so the call is refused whole. A rule for a bare name
+(`read(.env*)`) names files in every directory, and refuses claude's `Grep`
+wherever it starts. `Glob` and `LS` show names and are judged by their own
+rules; `Write` shows nothing of what it replaces and is judged by `write`'s.
+
 **The limit:** atelier only sees the calls claude *asks* about. A call that
 claude's own configuration already allows — its `permissions.allow`
 settings, a `Read` inside the working directory — runs without a request,
 and no atelier rule or mode is consulted. With claude's built-ins kept, do
 not rely on atelier's deny rules or `plan` mode for tools claude is
-configured to run unasked; the default (built-ins replaced by atelier's
-tools) has no such gap for the tools it replaces.
+configured to run unasked: in particular, a `read` deny rule does not keep
+claude's own `Read` from a file inside the project. The default (built-ins
+replaced by atelier's tools) has no such gap for the tools it replaces.
+Either way claude loads `CLAUDE.md`, and the files it imports, by itself
+([what a `read` rule does not cover](#what-a-read-rule-does-not-cover)).
 
 <a id="risk-signals-bash-only"></a>
 
@@ -1113,6 +1320,10 @@ nor when the approval reviewer has already decided the call.
 
 ## Scope not yet covered
 
+- A `read` rule keeps a file from atelier's tools and from what a turn is
+  told, not from a command, an MCP server, a CLI backend's own reading or a
+  worker's guest: see [what a `read` rule does not
+  cover](#what-a-read-rule-does-not-cover).
 - On the Claude backend, rules and modes reach claude's built-in tools only
   through its permission requests: what claude's own settings allow runs
   unseen (see above).

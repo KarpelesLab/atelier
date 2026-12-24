@@ -154,6 +154,11 @@ By file type:
 **Outside the project**, `read` asks for approval first (a pasted screenshot
 path, a temp file another tool wrote); inside it, it never does.
 
+A file a `deny` rule of `read` names is refused, and one an `ask` rule names
+asks, whatever its type and by any path to it — `..`, an absolute path, a
+symlink. The same rules hold for every other tool that shows what a file
+holds: see [what a `read` rule covers](permissions.md#what-a-read-rule-covers).
+
 Errors if the path is a directory or doesn't exist. **Every successful text
 or notebook read records the file's full content in `FileState`**, which
 `edit`/`notebook_edit` later check for staleness. Like the other file tools,
@@ -500,7 +505,8 @@ denies — a `deny` rule of `grep`, or a `deny` or `ask` rule of `read`, whose
 pattern names paths below the one the search starts from — are not opened or
 entered, and the result ends with a line per rule saying how many paths it
 left out (`[2 paths left out by the permission rule `read(.env*)` …]`). A
-search started *at* a path such a rule names is refused, or asks.
+search started *at* a path such a rule names is refused, or asks — also
+when it gets there through a symlink.
 
 ## `glob`
 
@@ -544,8 +550,10 @@ the script can also call the other tools (`tools.call("read", {path})`) and
 work on their results, so that only what it prints reaches the model — "code
 mode", for many calls whose intermediate results the model need not read.
 Each such call goes through the hooks, permission rules and approval of the
-tool it names. See [Scripting](scripting.md) for the full reference — it's
-substantial enough to warrant its own page.
+tool it names. A script's own `fs` does not read a file `read` [may not
+open](scripting.md#files-the-permission-rules-keep-back). See
+[Scripting](scripting.md) for the full reference — it's substantial enough
+to warrant its own page.
 
 ## `tree`
 
@@ -604,6 +612,20 @@ src/lsp/frame.rs:49:19  struct  Decoder  — pub(crate) struct Decoder {
 src/lsp/frame.rs:55:19  method  impl Decoder.push  — pub(crate) fn push(&mut self, bytes: &[u8]) {
 …
 ```
+
+`symbols` quotes source lines, so [`read`'s rules](permissions.md#what-a-read-rule-covers)
+hold for it. Pointed at a file a `deny` rule of `read` names, the call is
+refused (an `ask` rule asks). From anywhere else, the places it would show
+in such a file are left out — of a `search`, of `references`, of a
+`definition` — and a `hover` whose text is declared in one is withheld; the
+result ends with the line a search ends with:
+
+```
+[1 path left out by the permission rule `read(secrets/**)` (project, /work/proj/atelier.toml). The user has ruled them out: do not go after them another way.]
+```
+
+The language server still reads the whole project to index it: what is left
+out is left out of what the model is shown.
 
 ### Two tiers
 
@@ -980,6 +1002,11 @@ the tool be auto-approved even though a user-global skill is outside the
 project, where `read` would ask. An unknown name is an error that lists the
 available ones.
 
+The tool asks nobody, and is no way around a rule that keeps a file from
+being read: a file of a skill that a `deny` or an `ask` rule of `read` names
+is not returned (the error names the rule), and a skill whose `SKILL.md` is
+so named is neither loaded nor listed.
+
 ## `task`
 
 Run a [subagent](agents.md) on a task and return its final report. The
@@ -1118,6 +1145,11 @@ that model would be downloaded. Paths are confined to the project. A
 picture a tool made comes back as an image as well as a path, so a model
 that sees images sees it (up to the 3.75 MB `read` shows).
 
+The tools that take a file — `image_edit` (each image and the mask), `ocr`,
+`depth` — send it to a model and return what the model made of it, so they
+are held to [`read`'s rules](permissions.md#what-a-read-rule-covers) for
+that file: a `deny` rule refuses the call, an `ask` rule asks.
+
 ### `image_generate`
 
 | Param             | Type    | Required | Meaning |
@@ -1176,6 +1208,12 @@ startup (`src/oxinfer/`). Each runs on the model the call names in
 `model`, else `[oxinfer]`'s for its kind, else one the server has; each
 runs without asking unless that model would be downloaded, and then the
 prompt names it and its size. Paths are confined to the project.
+
+`transcribe`, `isolate_voice` and `video_generate` (its `first_frame` and
+`last_frame`) send the file they are given to a model, and `semantic_search`
+sends what it reads to the embedding model and quotes it: all four are held
+to [`read`'s rules](permissions.md#what-a-read-rule-covers). A call pointed
+at a file a `deny` rule of `read` names is refused, and an `ask` rule asks.
 
 ### `speech`
 
@@ -1261,3 +1299,8 @@ net.rs:1-2 (0.53)
 Chunks are at most 40 lines; their vectors are cached per model in the
 project's state directory, so only what changed is embedded again. See
 [oxinfer](oxinfer.md#audio-video-and-embeddings).
+
+A search from a directory leaves out the files below it that a `deny` or an
+`ask` rule of `read` names: they are not read, nothing of them is sent to
+the embedding model, and the result ends with a line per rule saying how
+many paths it left out, as [`grep`](#grep)'s does.
