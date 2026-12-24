@@ -977,7 +977,7 @@ fn news_starts_no_more_turns_than_the_operator_s_cap() {
     let mut manager = Term::start(&mock, &home, &home, &["manager"]);
     manager.wait_for("Manager agent");
     manager.keys(UP);
-    manager.wait_for("directs your sessions");
+    manager.wait_for(ON_AGENT);
     manager.keys(b"\r");
     manager.wait_for("remote control of the session");
 
@@ -1218,6 +1218,12 @@ fn it_is_the_manager_agent_again_after_a_restart() {
 // -------------------------------------------------------- the dashboard
 
 const UP: &[u8] = b"\x1b[A";
+/// The details of the Manager agent's row, selected, while the agent runs
+/// and Enter opens its conversation. (Its row is on the dashboard from the
+/// first frame, drawn before the sessions are read — "not running", and
+/// details that speak of directing sessions too: a test that presses Enter
+/// next waits for these.)
+const ON_AGENT: &str = "directs your sessions · o to give it an order   ·   Enter to open";
 
 /// The dashboard shows the Manager agent apart from the sessions, running
 /// or not. `o` gives it an order on a prompt line and starts it; it works
@@ -1266,7 +1272,7 @@ fn an_order_from_the_dashboard_starts_it_and_it_outlives_the_dashboard() {
     let mut manager = Term::start(&mock, &home, &home, &["manager"]);
     manager.wait_for("heard: ");
     manager.keys(UP);
-    manager.wait_for("directs your sessions");
+    manager.wait_for(ON_AGENT);
     manager.keys(b"\r");
     manager.wait_for("remote control of the session");
     manager.wait_for("still there");
@@ -1468,12 +1474,12 @@ fn the_dashboard_says_when_a_session_will_end_by_itself() {
     wait_until("the session's time to be shown", || shown(&manager) > 0);
     let before = shown(&manager);
     manager.keys(UP);
-    manager.wait_for("directs your sessions");
+    manager.wait_for(ON_AGENT);
     wait_until("the Manager agent's time to be shown", || {
         shown(&manager) > before
     });
     manager.keys(b"q");
-    assert_eq!(manager.exit(), 0);
+    assert_eq!(manager.exit(), 0, "{}", manager.text());
     assert_eq!(counting(&mock), 2);
 
     close_background(&home, &home);
@@ -1505,7 +1511,7 @@ fn its_question_waits_on_the_dashboard_and_is_answered_there() {
     manager.keys(b"o");
     manager.wait_for("The Manager agent asks something first");
     manager.keys(b"w");
-    manager.wait_for("directs your sessions");
+    manager.wait_for(ON_AGENT);
     manager.keys(b"\r");
     manager.wait_for("? Which project first?");
     manager.line("2");
