@@ -2080,12 +2080,27 @@ impl Session {
     /// program driving the session has the bytes, not necessarily a file:
     /// see [`crate::serve`]). All of them or none: one that can't be read
     /// leaves nothing staged from this call. Returns the number now staged.
+    ///
+    /// The model is sent the file, so a path a deny rule of `read` names is
+    /// refused: the rule says the model must not see it, whoever attaches
+    /// it. (An ask rule asks the user, and it is the user who attaches.)
     pub fn stage_images(&mut self, sources: &[String]) -> Result<usize> {
+        let rules = self.trust.permissions(&self.settings.permissions);
+        let kept =
+            crate::permissions::Policy::load(&rules).kept_from_readers(&self.root, false, &[]);
         let mut urls = Vec::with_capacity(sources.len());
         for source in sources {
             if source.starts_with("data:") {
                 urls.push(source.clone());
                 continue;
+            }
+            if let Some(rule) =
+                (kept.as_ref()).and_then(|kept| kept.keeper(&self.root.join(source)))
+            {
+                anyhow::bail!(
+                    "image {source:?} is not attached: the permission rule {rule} keeps the \
+                     file from the model"
+                );
             }
             let bytes =
                 std::fs::read(source).with_context(|| format!("reading image {source:?}"))?;
@@ -5314,6 +5329,51 @@ mod tests {
         // Once: nothing changed since.
         let after = session.gather_turn_context().unwrap_or_default();
         assert!(!after.contains("Plan mode is off"), "{after}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An attached picture is sent to the model: one a deny rule of `read`
+    /// names is not attached, by any path to it, and nothing of the call
+    /// is. An ask rule asks the user, who is the one attaching.
+    #[test]
+    fn a_picture_a_read_deny_rule_names_is_not_attached() {
+        let (mut session, root) = scratch_session("image-rules");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/shot.png"), b"png").unwrap();
+        std::fs::write(root.join("open.png"), b"png").unwrap();
+        std::fs::write(root.join("asked.png"), b"png").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("secrets/shot.png"), root.join("door.png")).unwrap();
+        session.settings.permissions.deny = vec!["read(secrets/**)".to_string()];
+        session.settings.permissions.ask = vec!["read(asked.png)".to_string()];
+        let at = |path: &str| root.join(path).display().to_string();
+
+        let mut named = vec!["secrets/shot.png".to_string(), at("secrets/shot.png")];
+        named.push(at("open.png/../secrets/./shot.png"));
+        #[cfg(unix)]
+        named.push(at("door.png"));
+        for path in named {
+            // With one that could be attached: all of them or none.
+            let err = session
+                .stage_images(&[at("open.png"), path.clone()])
+                .unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.contains("is not attached: the permission rule `read(secrets/**)` (project, ")
+                    && err.ends_with("keeps the file from the model"),
+                "{path}: {err}"
+            );
+            assert!(session.pending_images.is_empty(), "{path}");
+        }
+        assert_eq!(
+            session
+                .stage_images(&[at("open.png"), at("asked.png")])
+                .unwrap(),
+            2
+        );
+        // Bytes a program hands over are not a file of the project.
+        let data = "data:image/png;base64,AAAA".to_string();
+        assert_eq!(session.stage_images(&[data]).unwrap(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 

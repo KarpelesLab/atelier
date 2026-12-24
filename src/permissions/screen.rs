@@ -206,6 +206,13 @@ impl Screen {
         hit.is_some()
     }
 
+    /// The rule that keeps back the file at `path`, as a note names it:
+    /// `` `read(.env*)` (project, /work/proj/atelier.toml) ``. For a
+    /// refusal in the caller's own words; nothing is counted.
+    pub fn keeper(&self, path: &Path) -> Option<&str> {
+        self.keeps(path).map(|rule| rule.rule.as_str())
+    }
+
     /// Why the file at `path` is kept back, for whoever asked for that one
     /// file: the words of [`note`](Self::note), about it alone. `who` is
     /// what asked — "a script" — which an ask rule cannot ask for. Nothing
