@@ -181,7 +181,7 @@ The API project's test passes again; the other two are waiting on nothing.
 
 | Exit status | |
 |---|---|
-| 0 | It is idle. Its last reply is on standard output — nothing, when it has said nothing yet or its last turn failed, which standard error then says |
+| 0 | It is idle. Its last reply is on standard output, when it has one; standard error says so when it has said nothing yet, and says how its last turn failed when it did |
 | 3 | It is not running |
 | 4 | A turn is in progress. Standard error has its number and the start of the order; standard output has what the turn has said so far |
 | 5 | It waits for your answer: a question of its own, or a tool call one of [your rules](#what-it-may-do) says to ask about. Standard error has what it asks. Answer in the dashboard — Enter on its row |
@@ -209,7 +209,7 @@ kept: it is told of a session it sends work to after that.
 | Exit status | |
 |---|---|
 | 0 | The Manager agent is not running any more: it was closed or stopped and its process has ended, or it was not running |
-| 1 | It is still running, or is not known to have ended: it was not idle and `--force` was not given, it refused, or its process had not ended ten seconds after it said it would |
+| 1 | It is still running, or is not known to have ended: it was not idle and `--force` was not given, it refused, or its process was still there ten seconds after it should have ended |
 | 2 | A usage error |
 
 ### What it is
