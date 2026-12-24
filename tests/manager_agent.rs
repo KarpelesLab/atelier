@@ -602,7 +602,7 @@ fn the_approvals_switch_is_obeyed_by_the_agent_that_is_running() {
     assert_eq!(code, 0, "{out}\n{err}");
     assert_eq!(models(&mock).last().unwrap(), "other");
 
-    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    assert_eq!(repl.finish(), 0, "{}\n{}", repl.stdout(), repl.stderr());
     end(&home);
 }
 
@@ -1140,11 +1140,11 @@ fn news_starts_no_more_turns_than_the_operator_s_cap() {
     manager.keys(b"\x04");
     manager.wait_for("Back in Manager");
     manager.keys(b"q");
-    assert_eq!(manager.exit(), 0);
+    assert_eq!(manager.exit(), 0, "{}", manager.text());
     assert_eq!(woken(&mock).len(), 2, "{:?}", woken(&mock));
 
-    assert_eq!(first.finish(), 0, "{}", first.stderr());
-    assert_eq!(second.finish(), 0, "{}", second.stderr());
+    assert_eq!(first.finish(), 0, "{}\n{}", first.stdout(), first.stderr());
+    assert_eq!(second.finish(), 0, "{}\n{}", second.stdout(), second.stderr());
     end(&home);
     assert!(ateliers_in(&work).is_empty());
 }
@@ -1503,7 +1503,7 @@ fn the_order_line_goes_through_the_orders_given_before() {
     manager.keys(b"\x1b");
     wait_until("the order line to close", || help(&manager) > before);
     manager.keys(b"q");
-    assert_eq!(manager.exit(), 0);
+    assert_eq!(manager.exit(), 0, "{}", manager.text());
 
     // Kept with the Manager agent, and nowhere else.
     let orders = [
@@ -1525,7 +1525,7 @@ fn the_order_line_goes_through_the_orders_given_before() {
     manager.line("!");
     given(&manager, 5, "first order again!");
     manager.keys(b"q");
-    assert_eq!(manager.exit(), 0);
+    assert_eq!(manager.exit(), 0, "{}", manager.text());
     assert!(!mock.prompts().iter().any(|p| p.contains("never sent")));
     assert_eq!(
         entered(&home, &agent_dir(&home).join("orders"))
@@ -2156,7 +2156,7 @@ fn live_order_on_a_signed_in_cli() {
     let (code, report, said) = agent_command(&mock, &home, &[]);
     eprintln!("  {}", said.trim());
     eprintln!("  its report: {}", report.trim());
-    assert_eq!(code, 0, "{said}");
+    assert_eq!(code, 0, "{report}\n{said}");
     assert!(!report.trim().is_empty(), "the Manager agent said nothing");
 
     // What happened: the session asked, somebody said yes, and it is gone.
@@ -2177,7 +2177,7 @@ fn live_order_on_a_signed_in_cli() {
 
     // What it spent, from atelier's own log of the run.
     let (code, stats, err) = ordered(atelier(&mock, &home, &home, &["stats", "--json"]));
-    assert_eq!(code, 0, "{err}");
+    assert_eq!(code, 0, "{stats}\n{err}");
     let stats: Value = serde_json::from_str(&stats).unwrap_or(Value::Null);
     let spent = |row: &Value| {
         let cost = match row["reported_cost_usd"].as_f64() {
@@ -2199,8 +2199,8 @@ fn live_order_on_a_signed_in_cli() {
     }
 
     // The agent is closed as a shell closes it.
-    let (code, _, said) = agent_command(&mock, &home, &["stop"]);
-    assert_eq!(code, 0, "{said}");
+    let (code, out, said) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!(code, 0, "{out}\n{said}");
     assert!(ateliers_in(&agent_dir(&home)).is_empty());
     assert!(ateliers_in(&home).is_empty());
 }
