@@ -449,6 +449,36 @@ fn end_ateliers_in(dir: &Path) {
         thread::sleep(Duration::from_millis(10));
     }
     remove_left_by(&left);
+    // What a killed atelier had started in a process group of its own — a
+    // command of the `bash` tool waiting for a file, a stand-in CLI — and
+    // which would wait for good in a test that failed before the file.
+    for pid in left_in(dir) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Every process still running in `dir` or below it, whatever it is.
+fn left_in(dir: &Path) -> Vec<u32> {
+    let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        let here = cwd.is_some_and(|cwd| cwd.starts_with(dir) || cwd.starts_with(&real));
+        if here && pid != std::process::id() {
+            found.push(pid);
+        }
+    }
+    found
 }
 
 /// Remove what the ateliers `pids`, killed, had no chance to remove from
@@ -6241,7 +6271,11 @@ echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$
 say "on it" a
 echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\"$uuid\"}"
 for n in 1 2; do
-    while [ ! -e "$here/report-$n" ]; do sleep 0.02; done
+    # (Not for good: not once its atelier is gone, in a test that failed.)
+    while [ ! -e "$here/report-$n" ]; do
+        kill -0 $PPID 2>/dev/null || exit 0
+        sleep 0.02
+    done
     say "report $n: the build is done" "r$n"
 done
 read -r next || exit 0

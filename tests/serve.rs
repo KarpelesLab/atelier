@@ -842,7 +842,11 @@ echo '{"type":"system","subtype":"init","session_id":"fixture","model":"fixture"
 echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$uuid\"}"
 say "on it" a
 echo "{\"type\":\"command_lifecycle\",\"state\":\"completed\",\"command_uuid\":\"$uuid\"}"
-while [ ! -e "$here/report" ]; do sleep 0.02; done
+# (Not for good: not once its atelier is gone, in a test that failed.)
+while [ ! -e "$here/report" ]; do
+    kill -0 $PPID 2>/dev/null || exit 0
+    sleep 0.02
+done
 say "the build is done" r
 read -r next || exit 0
 "#;
