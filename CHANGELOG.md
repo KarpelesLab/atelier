@@ -7,6 +7,188 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/KarpelesLab/atelier/compare/v0.1.4...v0.1.5) - 2026-12-24
+
+### Other
+
+- Print the refusal of the stand-in Codex with printf, so that a shell whose echo reads escapes does not cut it in three
+- Start no turn of its own in a background session that has agreed to close, and wait in the order-history test for the agent's row to say it is running
+- Give each thing atelier manager agent stop waits for its own time, from when it was first in the way
+- Format the Manager agent's tests
+- Print both of a command's output streams where the Manager agent's new tests check how it ended
+- Have atelier manager agent stop wait for a client that is leaving and for an agent that is slow to answer or to end, and say why it did not close
+- Wait in the Manager agent's tests for its row to say it is running before opening its conversation from the dashboard
+- Say more exactly what atelier manager agent prints when the last turn failed, and when its stop gives up waiting
+- Format the Manager agent's new code and tests, and keep a constant of its stop command out of the build without the terminal interface
+- Say in the Manager docs what ends a background session, what /restart does to one, and what an older session answers to a stop
+- Add a live check of the Manager agent on a signed-in Claude Code or Codex, and say how to run it
+- Give the dashboard's order line a history of its own, and show on the dashboard when a session will end by itself
+- Open a Codex thread with a role without Codex's question to the user, its own agents and its list of skills
+- Test [manager] wake_max from the operator's file to the turns the Manager agent starts
+- Obey [manager] approvals and wake_max at once, in the Manager agent and the MCP server that are running
+- Add atelier manager agent, which says from a shell what the Manager agent is doing and what it last said, and closes or stops it
+- Say in the keys guide what the input line now does on each terminal, and which terminals it was tried on
+- Test the input line in GNU screen, and on terminals that report keys apart, mark no paste, answer nothing or have a row or two
+- Ask the terminal to tell Shift-Enter from Enter as soon as it says it can, not at the next key
+- Clear the input area without making GNU screen keep a copy of the window at every key
+- Redraw the input area after a resize from what the terminal says, not from a guess at what kind it is, with the status strip under the input line
+- Say only what is known of a CLI backend's own reading, and how a command leaves the sandbox
+- Document what a `read` rule covers, which file it names, and what it cannot keep a file from
+- Refuse to attach a picture a `read` deny rule names
+- List the `[plan] reads` entries in force in `/permissions`
+- Say in `permissions check` that a `read` deny rule does not keep a command from the file
+- Refuse a Claude or Codex backend's own edit of a file `read` may not open
+- Test through the binary what a subagent, a picture and the repository's own summary show of a file `read` may not open
+- Keep the `skill` tool and the skills list from showing a file `read` may not open
+- Keep what the read-rule tests create in the tests' one directory
+- Leave a diagnostic located in a file `read` may not open out of a turn's context
+- Keep the crate name and edition of a `Cargo.toml` `read` may not open out of a turn's context
+- Load no instruction file `read` may not open: not as an import, by the settings, or with a tool result
+- Keep the open-TODOs list of a turn from quoting a file `read` may not open
+- Leave a file `read` may not open out of `semantic_search`, and send none of it to the embedding model
+- Refuse a media tool a file `read` may not open
+- Keep a `node` script from reading a file `read` may not open
+- Keep `symbols` from quoting a file `read` may not open
+- Hold a deny or an ask rule against the file a symlink leads to, not only the path a call spells
+- Test through the binary what a listing, an edit and a hard link show of a file `read` may not open
+- Mark an answer as cut, and drop its unfinished tool calls, whatever the endpoint calls its output limit
+- Offer the model as an ACP configuration option, among the models known without asking anybody
+- List over ACP only the saved conversations a session there can load, and point the configuration page at what the MCP page now says
+- Say in the serve, --print and ACP pages what stop_reason holds and where it comes from
+- Carry why a model stopped from the provider to the end of the turn, and say it in ACP, serve and --print results
+- Renew an MCP server's token once when its stream and a call are refused together, and say what keeps HTTP connections from being reused
+- Take in the tools, resources and prompts an MCP server says changed, between turns, and deal with a stdio server's pings, notifications and exit as they happen
+- Wait for the branch to move, and not for a file, where three session tests look at a checkout after a merge
+- Give a turn the message a remote was told is queued for it, at the step that ends next
+- Bring the test helpers that landed since into the tests' one directory
+- Give the saved-output tests a project directory with a short name
+- Keep a sandboxed command's status file out of its project
+- Keep the live Claude test's state and relay socket in the test's directory
+- Fall back to the state directory before the temp dir for a session's short-lived files
+- Remove the token files of serve listeners that are gone when a listener starts
+- Shorten the directories the coordinator's unit tests bind sockets in
+- Fail the CI test step when a run leaves anything in the temp dir, and test the removal itself
+- Document where a session's short-lived files are, and what removes them
+- Enable regular expressions in node tool scripts
+- Keep a session's short-lived files out of the temp dir, and sweep what a killed session left
+- Bind the socket of the serve test in the test's own directory instead of /tmp
+- Keep everything the tests create in one directory of the temp dir, removed when the test process exits
+- Say at each answer of the two late-verdict mocks what it waits for
+- Say what a background agent still does when a headless run stops it
+- Order the shutdown-verdict session by its mock instead of by the clock
+- Order the late-verdict run by its mock and a hook instead of by the clock
+- Compare a subagent's search results whatever order the filesystem lists them in
+- End what a failed session test left running in its directory, and have the stand-in CLIs of two tests stop once their atelier is gone
+- Have a background session reached again after a logout that removed the directory of its socket, and say which login managers do what at a logout
+- Have the session and serve tests remove what a killed atelier with a Claude or Codex backend left in the temp directory
+- Start a background session's process in a session of its own, with no controlling terminal, and say in full what a logout does to it and how to have one spared
+- Finish at every front end what a backend says by itself between two turns, so the next report does not go on from its last line
+- Leave nothing of a draft under the shell prompt when a session in its own terminal is made to exit where it is, and test a paste into the answer to a question asked between turns
+- Name the ask rule in an approval request for a search that runs with paths left out, in serve and ACP
+- Tell every terminal of a session when the atelier on disk is no longer the one it runs, and add /restart to start a background session again on it in the same conversation, with its terminals coming back by themselves
+- Give a terminal that attaches what the session said with nobody looking before anything it says next
+- Let a background session end by itself once it has been left alone for as long as [session] idle_exit says, and say when it will
+- Remove every temp directory the session, serve and local-model tests make when the test ends, failed or not, and keep the serve socket test inside TMPDIR
+- Test /stop told to a terminal, Manager and a program at once, /workers at a terminal of a background session, and the --local download asked at the launching terminal
+- Say in initialize which of the newer methods a session answers, and answer workers/list, workers/view and turn/unsteer in serve
+- Show every terminal what the session holds after /resume, /fork, /rewind or /new
+- Serve the remotes of a session while its own terminal shows /config or /workers
+- Never run text a remote steered into a turn as a command, so /quit or /stop sent that way ends nothing
+- Count a trusted project's [plan] reads for a background subagent too
+- Run a subagent's search without the paths a deny rule names instead of refusing it
+- Report an agent whose effort names no variant in atelier doctor, and leave it out of the task tool's list
+- Launch Claude and Codex for a session with a role to speak from the role, without tools of their own
+- Have the new subagent, verdict and idle-turn tests remove their temporary directories
+- Start a turn when a background job ends while a Claude or Codex session is idle
+- Show a background agent's late reviewer verdicts before a headless run or a served session ends
+- Hold path rules for a worktree subagent where it works and in the project
+- End a subagent that crashes as a failed one, with its subagent_stop and a result for its parent
+- Keep session/delete from removing a conversation that any session of the connection holds
+- Document saved sessions, closing, the mode option and the new stop reasons of atelier acp
+- List, load, resume, close and delete saved conversations from an editor over ACP
+- Document what the Streamable HTTP transport now does and what it still does not
+- Test a streamed MCP answer end to end and remove the test projects afterwards
+- Listen to an MCP HTTP server's stream, resume broken streams and end its session
+- Answer an MCP server's ping over stdio and stop taking its requests for the answer
+- Let the user vouch for commands that only read, for plan mode to run
+- Remove the scratch directory of a redirect or search test when it fails too
+- Test web_fetch redirects end to end through the binary
+- Follow a redirect to the same resource under the approval the fetch has
+- Run pre_tool hooks for each web_fetch redirect instead of stopping at it
+- Ask about a web_fetch redirect inside the call that met it
+- Run a search a deny rule reaches into without the paths it names
+- Describe the input line as it now is in the terminal interface's own documentation
+- Name what the test terminal keeps of its main screen behind the alternate one
+- Take a paste into the answer to a question asked between turns, and complete no command name into an answer
+- Document the input line's keys, its history and where it is kept, pasting and completion
+- Test the dashboard's prompt line and the Manager agent's own history, and remove a failed test's directories too
+- Take what is pasted into the dashboard's prompt line, and edit it with the keys of a session's prompt
+- Test the input line's history, pastes, completion and keys on pseudo-terminals at both front ends
+- Add a pseudo-terminal with a screen to the test support, for tests of what the interface draws
+- Give the input line history, completion, drafts of several lines and bracketed paste at both terminal front ends
+- Add a per-project history of what was entered and the completion of command names and paths
+- Let the input line's editor hold a draft of several lines, long pastes folded, and a kill buffer
+- Call only the background session of its directory the Manager agent
+- Say what the sessions the Manager agent starts inherit, and use a model of the docs' own in the example
+- Give an order that is on its way before the dashboard closes
+- Test that the Manager agent resumes its conversation and runs on [manager] model
+- Document the Manager agent: its orders, its row on the dashboard, its settings
+- Test the Manager agent end to end, and that reading a request attaches to nothing
+- Have an order wait out a Manager agent that is between two turns
+- List manager order and manager mcp in atelier --help
+- Show the Manager agent on the dashboard, and give it an order with o
+- Add the Manager agent, a background session that directs the others, and atelier manager order
+- Let a session be opened with a role of its own: its prompt, its tools, news while idle
+- List what a session asks in its owner's status, so reading it attaches to nothing
+- Move nixvm to 0.0.17 and see a guest waiting for input on the thread that reads for it
+- Update the lockfile to the latest compatible versions
+- Move rsurl to 0.1.23, which takes compcol 0.8 and purecrypto 0.10.9
+- Say that a timed-out script's worker is stopped, not left spinning
+- Move kataan to 0.0.11 and tell it how much stack a script's thread has
+- Move oxideav-pdf to 0.3 and tell PDF lines apart by the size text is drawn at
+- Move purecrypto to 0.10 so the lockfile holds one copy of it
+- Remove the bootstrap work-split document and describe what regex, ignore and globset are for
+- Say the ChatGPT sign-in link at every terminal of the session
+- Document session/stop and keep what a background session said while no terminal was looking
+- Point the protocol's typing note at the section on when a loop runs
+- Show the next terminal what a session with no terminal said while nobody was attached
+- Tell every terminal when what waited for a turn is dropped
+- Give a remote terminal the settings and review screens and the owner's keys
+- Let a remote read the workers screen, drop the queue, stop loops and say it is typing
+- Document session_stop, the kinds of session and background sessions in the Manager tools
+- Test stopping a background session at work, and end what a failed test leaves running
+- Stop a background session at work with session_stop, and call background sessions that
+- State only what the board holds and what a build without the terminal interface lacks
+- Wait for a test session to take remotes before acting on it
+- Test a managed session from a cold start and resumed by its id
+- Count one session, one turn and one saved conversation in the singular
+- Document the Manager tools and the [manager] approvals key
+- Tell an agent only about the Manager tools it has and the approvals it may answer
+- Test the Manager tools over MCP against running sessions
+- Say what steering, interrupting and "always" do in the Manager tools' own words
+- Serve Atelier Manager's controls to an agent with atelier manager mcp
+- Read a [manager] table from the user's own atelier.toml only
+- Say in the permissions guide which redirect addresses end a fetch with an error
+- Follow a redirect only where every approval its fetch may be under allows it
+- Say in the permissions guide that an agent's own rules join the session's
+- Check every web_fetch redirect against the permission rules before following it
+- Show risk signals for MCP tool calls at the approval prompt
+- Refuse writing bash commands in plan mode even when an allow rule covers them
+- Match grep, glob, ls and tree rules on the path a call starts from
+- Give every subagent a hook let start its subagent_stop
+- Hold an isolated agent's own deny rules in its worktree as in the project
+- Report the approval reviewer's verdicts on a background subagent's calls as approval events
+- Fire subagent_start and subagent_stop hooks around every subagent
+- Let an agent file hold permission rules of its agent's own
+- Let an agent file set the reasoning effort of its agent
+- List /stop among the commands in the quickstart
+- Say when a session could not be stopped, and test that one outlives a terminal that hangs up
+- Document sessions in the background, /stop and --foreground
+- Stop what a session started when /stop ends it, and wait for a stopping session instead of joining it
+- Test a background session's start: what it says, a coordinator that cannot be had, a terminal gone early
+- Run a terminal's session in a background process it attaches to, and end it with /stop
+- Accept --foreground and hand a session's flags on to the process that runs it
+
 ## [0.1.4](https://github.com/KarpelesLab/atelier/compare/v0.1.3...v0.1.4) - 2026-12-13
 
 ### Other
