@@ -185,9 +185,15 @@ impl Screen {
     /// came to: one a tool was given, or found named somewhere. It is held
     /// against the rules as it is spelled and as where it leads — a
     /// symlink on the way is followed, as [`Policy::decide`] follows it.
+    ///
+    /// Such a path may be spelled with a `.` or a `..` in it (a checker
+    /// prints `./src/a.c`, a file imports `../keys/a`): it is also held
+    /// against the rules as those read without the file system.
     fn keeps(&self, path: &Path) -> Option<&Hidden> {
         let named = |path: &Path| self.rules.iter().find(|rule| rule.names(path));
-        named(path).or_else(|| named(&led_to(path)?))
+        named(path)
+            .or_else(|| named(&crate::tools::normalize(path)))
+            .or_else(|| named(&led_to(path)?))
     }
 
     /// [`hides`](Self::hides), for a file no walk came to (see

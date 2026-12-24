@@ -25,12 +25,21 @@
 //!   dropped for the session; one that times out is reported once and tried
 //!   again after the next change — a cold build cache is the usual cause —
 //!   then dropped if it times out a second time running.
+//! - **Files the permission rules keep back.** A diagnostic quotes what it
+//!   is about — a name, a literal, sometimes the line — and it comes with
+//!   no call of the model's for the rules to decide. One located in a file
+//!   `read` may not open (a deny or an ask rule of `read` names it: see
+//!   [`screen::ambient`]) is left out, and the section says how many paths
+//!   which rule left out. The checker itself is a command, and reads what
+//!   it reads: output with no location to go by (see [`parse`]) is shown
+//!   as it is.
 //! - **Trust.** A checker is a command the project chose — or, detected,
 //!   the project's own build (`cargo check` runs build scripts) — so none
 //!   runs, and nothing is probed, until the project is trusted (see
 //!   [`crate::trust`]).
 
 use super::{ContextItem, ContextProvider};
+use crate::permissions::screen::{self, Screen};
 use crate::sandbox::project;
 use crate::settings::DiagnosticCheck;
 use crate::trust::Trust;
@@ -40,7 +49,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -338,8 +347,10 @@ impl CheckerState {
             }
             RunOutcome::Finished { output, success } => {
                 self.timeouts = 0;
-                let current = parse(&output, success);
-                self.section = render(name, &current, self.previous.as_deref(), budget);
+                let kept = screen::ambient(root);
+                let current = parse(&output, success, kept.as_ref().map(|kept| (root, kept)));
+                self.section = render(name, &current, self.previous.as_deref(), budget)
+                    .map(|section| crate::tools::with_left_out(section, kept.as_ref()));
                 self.previous = Some(current);
                 self.section.clone()
             }
@@ -608,10 +619,24 @@ struct Diagnostic {
 /// A run that failed without printing any such line still has something to
 /// say (a broken manifest, a linter with its own format), so its output is
 /// kept as it is, up to [`MAX_UNPARSED`] lines, each counted as an error.
-fn parse(output: &str, success: bool) -> Vec<Diagnostic> {
-    let located: Vec<Diagnostic> = output.lines().filter_map(locate).collect();
+///
+/// `kept` is the project root and what the permission rules keep from being
+/// read there: a diagnostic located in such a file is dropped (see the
+/// module docs), the file counted once for the note.
+fn parse(output: &str, success: bool, kept: Option<(&Path, &Screen)>) -> Vec<Diagnostic> {
+    let located: Vec<(String, Diagnostic)> = output.lines().filter_map(locate).collect();
     if !located.is_empty() || success {
-        return located;
+        let mut hidden: HashMap<PathBuf, bool> = HashMap::new();
+        let shown = |(path, diagnostic): (String, Diagnostic)| {
+            let Some((root, screen)) = kept else {
+                return Some(diagnostic);
+            };
+            // One file however the checker spells it (`./a.c`, `a.c`).
+            let file = crate::tools::normalize(&root.join(path));
+            let hides = || screen.hides_file(&file);
+            (!*hidden.entry(file.clone()).or_insert_with(hides)).then_some(diagnostic)
+        };
+        return located.into_iter().filter_map(shown).collect();
     }
     output
         .lines()
@@ -630,8 +655,8 @@ fn parse(output: &str, success: bool) -> Vec<Diagnostic> {
 /// `<path>(<line>[,<col>]): <message>` (tsc). The message decides the kind:
 /// one starting with "warning" is a warning; "note", "help" and "info" are
 /// commentary on another diagnostic and are skipped; anything else is an
-/// error, since most checkers don't label theirs.
-fn locate(line: &str) -> Option<Diagnostic> {
+/// error, since most checkers don't label theirs. The path comes with it.
+fn locate(line: &str) -> Option<(String, Diagnostic)> {
     static SHAPE: OnceLock<Regex> = OnceLock::new();
     let shape = SHAPE.get_or_init(|| {
         Regex::new(r"^(.+?)(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\)): (.*)$").expect("valid regex")
@@ -642,11 +667,12 @@ fn locate(line: &str) -> Option<Diagnostic> {
     if ["note", "help", "info"].iter().any(|k| kind.starts_with(k)) {
         return None;
     }
-    Some(Diagnostic {
+    let diagnostic = Diagnostic {
         line: clip(line.trim_end()),
         key: format!("{path}: {message}"),
         warning: kind.starts_with("warning"),
-    })
+    };
+    Some((path.to_string(), diagnostic))
 }
 
 fn clip(line: &str) -> String {
@@ -745,7 +771,7 @@ mod tests {
     }
 
     fn diags(output: &str) -> Vec<Diagnostic> {
-        parse(output, false)
+        parse(output, false, None)
     }
 
     #[test]
@@ -867,17 +893,17 @@ Found 2 errors.
             assert!(locate(line).is_none(), "{line}");
         }
         // A clean run's chatter isn't diagnostics either.
-        assert!(parse("    Checking x v0.0.0\n    Finished dev\n", true).is_empty());
+        assert!(parse("    Checking x v0.0.0\n    Finished dev\n", true, None).is_empty());
     }
 
     #[test]
     fn failed_run_without_locations_keeps_its_output() {
         let output = "error: failed to parse manifest at `/p/Cargo.toml`\n\nCaused by:\n  bad\n";
-        let found = parse(output, false);
+        let found = parse(output, false, None);
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|d| !d.warning));
         // The same text from a run that succeeded is just noise.
-        assert!(parse(output, true).is_empty());
+        assert!(parse(output, true, None).is_empty());
     }
 
     #[test]
@@ -1082,6 +1108,48 @@ Found 2 errors.
         );
         std::fs::write(dir.join("diag.txt"), "\n").unwrap();
         assert!(clean.gather(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A diagnostic quotes the file it is in: none is shown of a file
+    /// `read` may not open.
+    #[cfg(unixlike)]
+    #[test]
+    fn a_diagnostic_in_a_file_read_may_not_open_is_left_out() {
+        let dir = temp_dir("kept");
+        std::fs::write(
+            dir.join("atelier.toml"),
+            "[permissions]\ndeny = [\"read(secrets/**)\"]\nask = [\"read(*.key.c)\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("diag.txt"),
+            "a.c:1:1: error: one\n\
+             secrets/b.c:2:1: error: unused `KEPT-BACK`\n\
+             ./secrets/b.c:3:1: warning: `KEPT-BACK` again\n\
+             secrets/deep/c.c(4,1): error: KEPT-BACK\n\
+             id.key.c:5:1: error: KEPT-BACK\n",
+        )
+        .unwrap();
+        let provider = configured("sh -c 'cat diag.txt; exit 1'", &["*.txt"]);
+        let body = provider.gather(&dir).unwrap().body;
+        let from = format!("(project, {})", dir.join("atelier.toml").display());
+        // Counted as the paths they are in, and left out of the totals.
+        assert_eq!(
+            body,
+            format!(
+                "lint: 1 error(s), 0 warning(s)\na.c:1:1: error: one\n\
+                 [2 paths left out by the permission rule `read(secrets/**)` {from}. The user \
+                 has ruled them out: do not go after them another way.]\n\
+                 [1 path left out: the permission rule `read(*.key.c)` {from} asks before they \
+                 are read, and a search asks nobody. Read one with `read` and the user is asked.]"
+            )
+        );
+        // With every diagnostic in such a file, the project reads as clean:
+        // the raw output is not fallen back on.
+        std::fs::write(dir.join("diag.txt"), "secrets/b.c:2:1: error: KEPT-BACK\n").unwrap();
+        let body = provider.gather(&dir).unwrap().body;
+        assert!(!body.contains("KEPT-BACK"), "{body}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
