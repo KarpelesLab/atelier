@@ -1932,7 +1932,9 @@ fn the_manager_tools_reach_codex_through_the_relay() {
 /// A `codex app-server` from before `agents.enabled`: it reads the key as
 /// the name of an agent role and refuses the thread's configuration, in
 /// the words of Codex 0.179.0 for a key of `agents` it does not know. Asked
-/// again, it opens the thread and answers one turn.
+/// again, it opens the thread and answers one turn. (The refusal has `\n`
+/// in it and goes out with `printf`: the `echo` of some shells, dash among
+/// them, would make line ends of those and cut the message in three.)
 const CODEX_OLDER: &str = r#"#!/bin/sh
 set -eu
 here=$(dirname "$0")
@@ -1943,7 +1945,7 @@ read -r line
 echo '{"id":2,"result":{"config":{"mcp_servers":{}}}}'
 IFS= read -r open
 printf '%s\n' "$open" > "$here/cli-refused"
-echo '{"id":3,"error":{"code":-32600,"message":"failed to load configuration: invalid type: boolean `false`, expected struct AgentRoleToml\nin `agents`\n"}}'
+printf '%s\n' '{"id":3,"error":{"code":-32600,"message":"failed to load configuration: invalid type: boolean `false`, expected struct AgentRoleToml\nin `agents`\n"}}'
 IFS= read -r open
 printf '%s\n' "$open" > "$here/cli-args"
 echo '{"id":4,"result":{"thread":{"id":"abc"},"model":"mock","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"}}'
