@@ -447,7 +447,7 @@ call.
 | `ocr`, `depth`, `transcribe`, `isolate_voice`, `image_edit` (every image, and the mask), `video_generate` (the first and last frame) | Refused: they send the file to a model and return what it made of it. |
 | `skill` | A file of a skill is not returned, and a skill whose `SKILL.md` the rule names is neither loaded nor listed. |
 | a [`node`](scripting.md#files-the-permission-rules-keep-back) script | `fs.readFile`, `fs.readFileBytes`, `fs.copyFile` from the file, and `fs.rename` of it or of a directory that holds it, throw an error naming the rule. A call that names the file in `allow_read` or `allow_write` is refused. With `tools: true`, each `tools.call` is decided as a call of that tool. |
-| `edit`, `multiedit`, `apply_patch`, `notebook_edit` | They change only a file `read` has shown in the session. For this one they answer that it has not been read, and quote nothing of it. |
+| `edit`, `multiedit`, `apply_patch`, `notebook_edit` | They change only a file the session has read with `read`, or written whole itself. For this one they answer that it has not been read, and quote nothing of it. |
 | `/image`, and a picture a program attaches by its path | Refused, naming the rule. |
 | the open `TODO`/`FIXME`/`XXX` lines a turn starts with | The file is not scanned; the list says how many paths the rule left out. |
 | instruction files | Not loaded: as an `@import`, as an entry of `[instructions] files`, or as a directory's own instruction file, which otherwise comes with the first result from under that directory. A note where the file would have stood names the rule. What `atelier review` hands its reviewer of them follows the same rules. |
@@ -536,7 +536,8 @@ A `deny` or an `ask` rule names a file, not one spelling of its path:
     project, and nothing else of your files: not your home, not `~/.ssh`,
     not the environment. So a file *outside* the project is out of every
     sandboxed command's reach, and a command that asks to run on the host
-    (`"sandbox": false`) is put to you. A file *inside* the project is
+    (`"sandbox": false`) is put to you unless an allow rule of yours covers
+    it. A file *inside* the project is
     mounted with the rest of it: the sandbox does not keep `.env` or
     `secrets/` from a command.
   - **On the host**, without the sandbox, a command reads whatever you can
@@ -559,19 +560,20 @@ A `deny` or an `ask` rule names a file, not one spelling of its path:
   Deny the tool (`mcp__files__read_file`), or do not connect such a server.
 - **The CLI backends' own doing.** With the [Claude
   backend](#the-claude-backend), claude loads `CLAUDE.md` and what it
-  imports by itself, expands an `@path` typed in a prompt, and — with
-  `ATELIER_CLAUDE_BUILTINS=keep` — runs its own `Read` inside the working
-  directory without asking anybody. With the [Codex
-  backend](#the-codex-backend), Codex reads files with commands of its own
-  and asks about few of them. No atelier rule is consulted for any of that.
+  imports by itself, and — with `ATELIER_CLAUDE_BUILTINS=keep` — runs its
+  own `Read` inside the working directory without asking anybody. With the
+  [Codex backend](#the-codex-backend), Codex reads files with tools of its
+  own, and only what it sends for approval is checked — as a command, which
+  a `read` rule does not hold. No atelier rule is consulted for the rest.
 - **A worker's guest.** In [`delegate` mode](workers.md), a worker starts
   from the committed files of the repository — all of them, the ones a
   `read` rule names included; files that are not committed, such as an
   untracked `.env`, stay on the host — and the CLI in the guest uses its
   tools unrestricted. What comes back to the session (the worker's report,
   `vm_git diff` and `log`, the output of `vm_test`) is not looked through
-  for those files. Do not commit what a worker must not see, or deny
-  `vm_task` and `vm_test`.
+  for those files. Do not commit what a worker must not see; the worker
+  tools are judged by rules of their own names (`vm_task`, `vm_test`,
+  `vm_git`).
 - **What was already said.** A rule keeps a file from being shown from now
   on. What the model was shown before the rule existed is still in the
   conversation, in the saved session, and in whatever [memory](memory.md)
