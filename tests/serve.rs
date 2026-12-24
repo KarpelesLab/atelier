@@ -68,6 +68,20 @@ impl Mock {
     }
 
     fn start(responder: Responder) -> Mock {
+        Mock::serve(responder, false)
+    }
+
+    /// A mock that answers every request on a thread of its own, so that
+    /// one answer can wait for another request to arrive: what orders an
+    /// exchange between a session and an agent it does not wait for.
+    #[cfg(unix)]
+    fn concurrent(responder: Responder) -> Mock {
+        Mock::serve(responder, true)
+    }
+
+    /// The server: `responder` answers one request after the other, or —
+    /// `concurrent` — each as it comes.
+    fn serve(responder: Responder, concurrent: bool) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().expect("local addr").port();
         // Non-blocking accept so the loop can see the stop flag.
@@ -76,17 +90,30 @@ impl Mock {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let (stop_thread, bodies_thread) = (Arc::clone(&stop), Arc::clone(&bodies));
         let handle = thread::spawn(move || {
-            let counter = AtomicUsize::new(0);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let mut answering = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = handle_conn(stream, &counter, &responder, &bodies_thread);
+                        let (counter, responder) = (Arc::clone(&counter), Arc::clone(&responder));
+                        let bodies = Arc::clone(&bodies_thread);
+                        let answer = move || {
+                            let _ = handle_conn(stream, &counter, &responder, &bodies);
+                        };
+                        if concurrent {
+                            answering.push(thread::spawn(answer));
+                        } else {
+                            answer();
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
+            }
+            for answer in answering {
+                let _ = answer.join();
             }
         });
         Mock {
@@ -206,6 +233,32 @@ fn tool_call(id: &str, tool: &str, arguments: Value) -> Vec<u8> {
         "function": {"name": tool, "arguments": arguments.to_string()},
     }]}}]});
     sse(&[format!("data: {chunk}\n\n")])
+}
+
+/// In an answer of [`Mock::concurrent`]: wait for `done` before giving it.
+/// For [`DEADLINE`] at most — the answer is then given all the same, and
+/// the test fails by what it finds.
+#[cfg(unix)]
+fn hold_until(done: impl Fn() -> bool) {
+    let since = std::time::Instant::now();
+    while !done() && since.elapsed() < DEADLINE {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An answer that does not end by itself, for an agent that is to be at
+/// work until it is stopped: a piece of text every few milliseconds for as
+/// long as it is listened to. An agent told to stop sees that at the
+/// stream's next piece, as Ctrl-C is seen, and hangs up; past [`DEADLINE`]
+/// the stream just ends.
+#[cfg(unix)]
+fn drip(stream: &mut TcpStream) {
+    let since = std::time::Instant::now();
+    let mut sent = stream.write_all(SSE_HEAD.as_bytes());
+    while sent.is_ok() && since.elapsed() < DEADLINE {
+        sent = stream.write_all(text_frame(".").as_bytes());
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // -------------------------------------------------------------- the client
@@ -2643,42 +2696,47 @@ fn the_user_backend_changes_only_for_new_sessions() {
 /// verdict — given on the agent's thread, shown when the session looks —
 /// goes out as `event/idle` ahead of the answer to `shutdown`, and so does
 /// the agent's end.
+///
+/// The order is the mock's, not the clock's. The parent gets its last
+/// answer once the agent's call is with the reviewer, and the reviewer
+/// answers once the client has sent `shutdown`. From there the agent is in
+/// a request that does not end by itself: whether its call has run by the
+/// time the session gets to stopping it or not, it is at work then.
 #[cfg(unix)]
 #[test]
 fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
-    let over = Arc::new(AtomicBool::new(false));
-    let parent_done = Arc::clone(&over);
-    let mock = Mock::scripted(move |_, body| {
-        if body.contains("You are atelier's approval reviewer") {
-            // Not before the turn is over and `shutdown` is on its way.
-            let since = std::time::Instant::now();
-            while !over.load(Ordering::SeqCst) && since.elapsed() < DEADLINE {
-                thread::sleep(Duration::from_millis(10));
-            }
-            thread::sleep(Duration::from_millis(600));
-            return answer(
+    let asked = AtomicBool::new(false);
+    let leaving = Arc::new(AtomicBool::new(false));
+    let sent = Arc::clone(&leaving);
+    let mock = Mock::concurrent(Arc::new(move |_, body, stream| {
+        let reply = if body.contains("You are atelier's approval reviewer") {
+            asked.store(true, Ordering::SeqCst);
+            hold_until(|| leaving.load(Ordering::SeqCst));
+            answer(
                 &json!({"decision": "allow", "risk": "low", "reason": "writes one file"})
                     .to_string(),
-            );
-        }
-        let request: Value = serde_json::from_str(body).expect("a JSON body");
-        let messages = request["messages"].as_array().expect("messages");
-        let system = messages[0]["content"].as_str().unwrap_or_default();
-        let prompted = messages.last().is_some_and(|m| m["role"] == "user");
-        match (system.contains("general-purpose agent"), prompted) {
-            (true, true) => tool_call("call_1", "bash", json!({"command": "echo one > a.txt"})),
-            (true, false) => answer("child done"),
-            (false, true) => tool_call(
-                "call_task",
-                "task",
-                json!({"agent": "general", "prompt": "make a.txt", "background": true}),
-            ),
-            (false, false) => {
-                parent_done.store(true, Ordering::SeqCst);
-                answer("parent done")
+            )
+        } else {
+            let request: Value = serde_json::from_str(body).expect("a JSON body");
+            let messages = request["messages"].as_array().expect("messages");
+            let system = messages[0]["content"].as_str().unwrap_or_default();
+            let prompted = messages.last().is_some_and(|m| m["role"] == "user");
+            match (system.contains("general-purpose agent"), prompted) {
+                (true, true) => tool_call("call_1", "bash", json!({"command": "echo one > a.txt"})),
+                (true, false) => return drip(stream),
+                (false, true) => tool_call(
+                    "call_task",
+                    "task",
+                    json!({"agent": "general", "prompt": "make a.txt", "background": true}),
+                ),
+                (false, false) => {
+                    hold_until(|| asked.load(Ordering::SeqCst));
+                    answer("parent done")
+                }
             }
-        }
-    });
+        };
+        let _ = stream.write_all(&reply);
+    }));
     // Declared before the client that works in it, so that it goes last.
     let dir = unique_dir("shutdown-verdict");
     let user = dir.join(".no-user-config/atelier");
@@ -2693,6 +2751,7 @@ fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
     let turn = client.start_turn("have it made");
     assert_eq!(client.turn_ended(&turn)["status"], "completed");
     let id = client.request("shutdown", json!({}));
+    sent.store(true, Ordering::SeqCst);
     let response = client.response(&id);
     assert_eq!(response["result"], json!({}), "{response}");
 
