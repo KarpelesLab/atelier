@@ -196,10 +196,30 @@ starts its time again from zero.
 **`atelier manager agent stop`** closes the Manager agent if it is idle,
 as **x** on its row does: no turn in progress, nothing asked of you, no
 terminal on its conversation. Otherwise it is left exactly as it is, and
-the command says why. **`--force`** ends it now, whatever it is doing, as
-`/stop` in its conversation does: its turn is cut short, what it asked you
-is dropped unanswered, and every terminal on its conversation is told. A
-session that cannot let go within two seconds ends where it is.
+the command says why: the turn that is in progress, what it waits for you
+to answer, or the client that is attached to it. **`--force`** ends it now,
+whatever it is doing, as `/stop` in its conversation does: its turn is cut
+short, what it asked you is dropped unanswered, and every terminal on its
+conversation is told. A session that cannot let go within two seconds ends
+where it is.
+
+What passes by itself is waited for, and the command says on standard error
+what it is waiting for:
+
+- **A client that is attached to the idle agent** has five seconds to
+  leave. The `atelier manager order` or `atelier manager agent` that ended
+  a moment ago can still be one: the agent counts a client until it has
+  seen it go, which on a machine with much to do is a moment after the
+  command returned. A stop that follows such a command at once is not
+  refused on its account. A terminal that stays on the agent's conversation
+  keeps it: after the five seconds the command says that a client is still
+  attached, and leaves the agent as it is.
+- **An agent that does not answer** — its process is held up, or it is
+  starting — is asked again for up to thirty seconds. A request it did not
+  answer in time it may have taken all the same: it then closes when it
+  gets to it, and the command says it was closed.
+- **An agent that agreed to close** has thirty seconds for its process to
+  end.
 
 Either way its conversation is saved, the sessions it directs go on, and
 the next order starts it again with the conversation it had — not with the
@@ -209,7 +229,7 @@ kept: it is told of a session it sends work to after that.
 | Exit status | |
 |---|---|
 | 0 | The Manager agent is not running any more: it was closed or stopped and its process has ended, or it was not running |
-| 1 | It is still running, or is not known to have ended: it was not idle and `--force` was not given, it refused, or its process was still there ten seconds after it should have ended |
+| 1 | It is still running, or is not known to have ended: it was not idle and `--force` was not given, a client stayed attached to it, it refused, it did not answer for thirty seconds, or its process was still there thirty seconds after it should have ended |
 | 2 | A usage error |
 
 ### What it is

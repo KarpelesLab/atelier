@@ -744,7 +744,8 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
         has(&err, "the Manager agent is not running");
     }
     let (code, out, err) = agent_command(&mock, &home, &["stop"]);
-    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out, "");
     has(&err, "the Manager agent is not running");
     assert!(agent(&home).is_none());
     assert_eq!(mock.requests(), 0);
@@ -772,8 +773,8 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
         { "tool": "session_send", "arguments": { "session": dir, "text": "please hold" } },
         { "tool": "session_wait", "arguments": { "sessions": [dir] } },
     ]));
-    let (code, _, err) = order(&mock, &home, &["--no-wait", &plan]);
-    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = order(&mock, &home, &["--no-wait", &plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
     wait_until("the command to start", || home.join("started").exists());
     let (code, out, err) = agent_command(&mock, &home, &["status"]);
     assert_eq!(code, 4, "{out}\n{err}");
@@ -783,10 +784,11 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
     );
     has(&err, "STEPS: ");
     let (code, out, err) = agent_command(&mock, &home, &["stop"]);
-    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert_eq!(out, "");
     has(
         &err,
-        &format!("the Manager agent (pid {pid}) was not closed"),
+        &format!("the Manager agent (pid {pid}) was not closed: its turn 2 is in progress."),
     );
     has(&err, "It was left as it is");
     has(&err, "`atelier manager agent stop --force`");
@@ -795,7 +797,8 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
 
     // Forced, it ends where it is; the session it directed goes on.
     let (code, out, err) = agent_command(&mock, &home, &["stop", "--force"]);
-    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out, "");
     has(
         &err,
         &format!("stopped the Manager agent (pid {pid}): its turn 2 was cut short"),
@@ -821,16 +824,20 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
     let asking = agent_pid(&home);
     assert_ne!(asking, pid);
     let (code, out, err) = agent_command(&mock, &home, &[]);
-    assert_eq!((code, out.as_str()), (5, ""), "{err}");
+    assert_eq!(code, 5, "{out}\n{err}");
+    assert_eq!(out, "");
     has(&err, "the Manager agent is waiting for your answer");
     has(&err, "It asks: Which project first?");
     has(&err, "  1. api\n  2. site");
-    let (code, _, err) = agent_command(&mock, &home, &["stop"]);
-    assert_eq!(code, 1, "{err}");
-    has(&err, "was not closed");
+    let (code, out, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    has(
+        &err,
+        "was not closed: it waits for your answer to its question.",
+    );
     assert!(alive(asking));
-    let (code, _, err) = agent_command(&mock, &home, &["stop", "--force"]);
-    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = agent_command(&mock, &home, &["stop", "--force"]);
+    assert_eq!(code, 0, "{out}\n{err}");
     has(&err, "the question it was waiting on was dropped");
     assert!(!alive(asking) && agent(&home).is_none());
 
@@ -841,7 +848,8 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
     has(&out, "heard: and now?");
     let idle = agent_pid(&home);
     let (code, out, err) = agent_command(&mock, &home, &["stop"]);
-    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out, "");
     has(&err, &format!("closed the Manager agent (pid {idle})"));
     has(&err, "the next order starts it again");
     assert!(!alive(idle) && agent(&home).is_none());
@@ -851,16 +859,108 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
 
     // What it does not know is a usage error, and does nothing.
     for args in [&["status", "--force"][..], &["end"], &["stop", "now"]] {
-        let (code, _, err) = agent_command(&mock, &home, args);
-        assert_eq!(code, 2, "{args:?}: {err}");
+        let (code, out, err) = agent_command(&mock, &home, args);
+        assert_eq!(code, 2, "{args:?}: {out}\n{err}");
         has(&err, "usage: atelier manager agent [status]");
     }
-    let (code, out, _) = agent_command(&mock, &home, &["--help"]);
-    assert_eq!(code, 0);
+    let (code, out, err) = agent_command(&mock, &home, &["--help"]);
+    assert_eq!(code, 0, "{out}\n{err}");
     has(&out, "atelier manager agent stop [--force]");
     assert!(agent(&home).is_none());
 
-    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    assert_eq!(repl.finish(), 0, "{}\n{}", repl.stdout(), repl.stderr());
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}
+
+/// `atelier manager agent stop` waits out what passes by itself, and says
+/// what it waits for. A client that is leaving — the `order` that ended a
+/// moment ago is one to the agent until the agent has seen it go — is
+/// waited for, and the agent closes once it has left; one that stays keeps
+/// the agent, and the command says so. An agent that is slow to answer is
+/// not said to have been left running: it closes when it gets to it.
+#[test]
+fn its_stop_waits_for_a_client_that_is_leaving_and_for_an_agent_slow_to_answer() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mock = model();
+    let home = project("leaving");
+    // A front end on the agent's conversation, which only looks.
+    let attach = || {
+        let owner = agent(&home).expect("the Manager agent to be running");
+        let mut stream = UnixStream::connect(owner["socket"].as_str().unwrap()).unwrap();
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "client": { "name": "test", "version": "1" } },
+        });
+        writeln!(stream, "{hello}").unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut answer)
+            .unwrap();
+        has(&answer, "\"result\"");
+        stream
+    };
+    let stop = || Piped::spawn(atelier(&mock, &home, &home, &["manager", "agent", "stop"]));
+
+    // A client that leaves while the command waits: the agent is closed.
+    let (code, out, err) = order(&mock, &home, &["anything", "new?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pid = agent_pid(&home);
+    let client = attach();
+    let mut stopping = stop();
+    stopping.wait_for("has not closed yet: a client is attached to it, and may be leaving");
+    assert!(alive(pid));
+    drop(client);
+    let code = stopping.finish();
+    let (out, err) = (stopping.stdout(), stopping.stderr());
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&err, "Waiting up to 5 s for that.");
+    has(&err, &format!("closed the Manager agent (pid {pid})"));
+    assert!(!alive(pid) && agent(&home).is_none());
+
+    // One that stays: the agent is left as it is, and the command says why.
+    let (code, out, err) = order(&mock, &home, &["and", "now?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pid = agent_pid(&home);
+    let client = attach();
+    let (code, out, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert_eq!(out, "");
+    has(
+        &err,
+        &format!(
+            "the Manager agent (pid {pid}) was not closed: a client is still attached to it (a \
+             terminal on its conversation, or a program)."
+        ),
+    );
+    has(&err, "It was left as it is");
+    assert!(alive(pid));
+    assert_eq!(agent_pid(&home), pid);
+    drop(client);
+
+    // An agent that does not answer for a while — its process held up, as
+    // on a machine with too much to do: the command waits, and the agent
+    // closes when it runs again.
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+        assert!(sent.is_ok_and(|status| status.success()), "kill {name} {pid}");
+    };
+    signal("-STOP");
+    let mut stopping = stop();
+    stopping.wait_for("has not closed yet: it does not answer, or is already on its way out");
+    assert!(alive(pid));
+    signal("-CONT");
+    let code = stopping.finish();
+    let (out, err) = (stopping.stdout(), stopping.stderr());
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&err, "Waiting up to 30 s for that.");
+    has(&err, &format!("closed the Manager agent (pid {pid})"));
+    lacks(&err, "was not closed");
+    assert!(!alive(pid) && agent(&home).is_none());
+
     assert!(ateliers_in(&agent_dir(&home)).is_empty());
     assert!(ateliers_in(&home).is_empty());
 }

@@ -645,9 +645,18 @@ pub(crate) const EXIT_WORKING: u8 = 4;
 /// answer.
 pub(crate) const EXIT_ASKING: u8 = 5;
 
-/// How long a Manager agent that said it will end has to show it.
+/// How long a Manager agent that said it will end has to show it, and one
+/// that does not answer has to: as long as a background session that is
+/// stopping is waited for anywhere else (`own`). A machine at work is slow
+/// to let a process go.
 #[cfg(tui)]
-const GONE: Duration = Duration::from_secs(10);
+const GONE: Duration = Duration::from_secs(30);
+/// How long a client attached to an idle Manager agent has to leave before
+/// its being there keeps the agent from closing: the `order` or the look
+/// that ended a moment ago is still one to its owner until the owner has
+/// seen it go.
+#[cfg(tui)]
+const LEAVING: Duration = Duration::from_secs(5);
 
 const AGENT_USAGE: &str = "\
 usage: atelier manager agent [status]
@@ -660,8 +669,9 @@ nothing.
 
 stop closes the Manager agent if it is idle: no turn in progress, nothing
 asked of you, no terminal on its conversation. Otherwise it is left as it is.
-The sessions it directs go on either way, and the next order starts it again
-with the conversation it had.
+A client that is only leaving is waited for (5 s), and so is an agent that
+is slow to answer or to end (30 s). The sessions it directs go on either
+way, and the next order starts it again with the conversation it had.
 
   --force   end it now, whatever it is doing: its turn is cut short and what
             it asked you is dropped, as /stop in its conversation does
@@ -779,9 +789,48 @@ fn brief(text: &str, max: usize) -> String {
     }
 }
 
+/// What keeps the Manager agent from closing, as it says itself.
+#[cfg(tui)]
+enum InTheWay {
+    /// It is not idle, and will not be by itself: what it is at.
+    Work(String),
+    /// That many clients are attached to it, and nothing else is in the
+    /// way: one that is leaving is gone in a moment.
+    Clients(u64),
+    /// It does not answer, or takes no client: it is slow, starting, or on
+    /// its way out.
+    Unheard,
+    /// Nothing it tells of.
+    Nothing,
+}
+
+/// Ask the Manager agent `record` describes what it is doing, for why it
+/// would not close.
+#[cfg(tui)]
+fn in_the_way(record: &own::Record) -> InTheWay {
+    let Some(status) = own::inspect(record).filter(|s| s["remote"] == true) else {
+        return InTheWay::Unheard;
+    };
+    // (What it asks, it asks in the middle of a turn: that says more.)
+    if let Some(kind) = status["pending"]["kind"].as_str() {
+        return InTheWay::Work(format!("it waits for your answer to its {kind}"));
+    }
+    match (status["turn"].as_u64(), status["remotes"].as_u64()) {
+        (Some(turn), _) => InTheWay::Work(format!("its turn {turn} is in progress")),
+        (None, _) if status["busy"] == true => {
+            InTheWay::Work("a turn of its is in progress".to_string())
+        }
+        (None, Some(n)) if n > 0 => InTheWay::Clients(n),
+        (None, _) => InTheWay::Nothing,
+    }
+}
+
 /// `atelier manager agent stop`: close the Manager agent if it is idle —
 /// or, with `force`, end it whatever it is doing — and see it gone. The
 /// exit status says whether it is.
+///
+/// Closing waits out what passes by itself: a client that is leaving
+/// ([`LEAVING`]), and an agent that is slow to answer or to end ([`GONE`]).
 #[cfg(tui)]
 fn end(force: bool) -> Result<u8> {
     use crate::headless::EXIT_ERROR;
@@ -803,14 +852,74 @@ fn end(force: bool) -> Result<u8> {
     let again = "Its conversation is saved, and the next order starts it again with it. The \
                  sessions it directed go on.";
     if !force {
-        if let Err(e) = link::close(&live.record) {
-            eprintln!(
-                "atelier: the Manager agent (pid {pid}) was not closed: {e:#}. It closes only \
-                 when it is idle: no turn in progress, nothing asked of you, no terminal on \
-                 its conversation. It was left as it is. `atelier manager agent stop --force` \
-                 ends it now, whatever it is doing."
-            );
-            return Ok(EXIT_ERROR);
+        // Asked again while what is in the way may pass by itself: a
+        // client that is leaving, an answer that is slow to come. (A
+        // request that was not answered may have been taken all the same:
+        // the agent then ends, or says it takes no client any more.)
+        let asked = Instant::now();
+        let mut waiting = "";
+        let kept = loop {
+            let Err(e) = link::close(&live.record) else {
+                break None;
+            };
+            if !link::alive(&live.record) {
+                break None;
+            }
+            let (why, patience, wait) = match in_the_way(&live.record) {
+                InTheWay::Work(what) => break Some(Some(what)),
+                InTheWay::Clients(n) => (
+                    Some(format!(
+                        "{} still attached to it (a terminal on its conversation, or a \
+                         program)",
+                        match n {
+                            1 => "a client is".to_string(),
+                            n => format!("{n} clients are"),
+                        }
+                    )),
+                    LEAVING,
+                    "a client is attached to it, and may be leaving",
+                ),
+                InTheWay::Unheard => (
+                    None,
+                    GONE,
+                    "it does not answer, or is already on its way out",
+                ),
+                // Whatever it was has passed, or is nothing it tells of.
+                InTheWay::Nothing => (Some(format!("{e:#}")), LEAVING, ""),
+            };
+            if asked.elapsed() >= patience {
+                break Some(why);
+            }
+            if wait != waiting && !wait.is_empty() {
+                eprintln!(
+                    "atelier: the Manager agent (pid {pid}) has not closed yet: {wait}. \
+                     Waiting up to {} s for that.",
+                    patience.as_secs()
+                );
+                waiting = wait;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        match kept {
+            Some(Some(why)) => {
+                eprintln!(
+                    "atelier: the Manager agent (pid {pid}) was not closed: {why}. It closes \
+                     only when it is idle: no turn in progress, nothing asked of you, no \
+                     terminal on its conversation. It was left as it is. `atelier manager \
+                     agent stop --force` ends it now, whatever it is doing."
+                );
+                return Ok(EXIT_ERROR);
+            }
+            Some(None) => {
+                eprintln!(
+                    "atelier: the Manager agent (pid {pid}) is not known to have closed: it \
+                     did not answer, or said it was on its way out, and its process is still \
+                     there after {} s. Look with `atelier manager agent`.",
+                    GONE.as_secs()
+                );
+                return Ok(EXIT_ERROR);
+            }
+            None => {}
         }
         if !gone(GONE) {
             eprintln!(
