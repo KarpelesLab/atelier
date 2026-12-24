@@ -302,17 +302,9 @@ mod tests {
     use std::time::Duration;
 
     fn tempdir(name: &str) -> PathBuf {
-        let dir = crate::testdir::root().join(format!(
-            "atelier-test-spill-{}-{}-{}",
-            name,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // A short name: where the full output is kept is named after the
+        // project's path, and that name is part of what a test measures.
+        crate::testdir::dir(&format!("spill-{name}"))
     }
 
     fn numbered(lines: usize) -> String {
