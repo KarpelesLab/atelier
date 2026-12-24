@@ -395,6 +395,117 @@ shared handle that the `mcp` context provider (`src/context/mcp.rs`) reads on
 every turn. With the Claude backend `claude` connects the servers itself and
 handles their instructions its own way.
 
+## While a server is connected
+
+A server may speak without being asked: announce that its tools changed,
+log, or simply exit. Both transports read what a server sends for as long as
+it is connected — over stdio on a thread that reads the server's output from
+the moment it starts, over HTTP on the streams described
+[below](#the-streamable-http-transport-in-detail) — so none of this waits for
+atelier's next request.
+
+### A server that changes what it offers
+
+On `notifications/tools/list_changed`, `notifications/resources/list_changed`
+or `notifications/prompts/list_changed`, atelier asks the server for that
+list again (`tools/list`, `resources/list`, `prompts/list`) and makes the
+session offer what it now says:
+
+- the server's **tools** — added, removed, or the same name with another
+  description or schema — within its `enabled_tools` / `disabled_tools`;
+- the descriptions of its **`read_resource`** and **`get_prompt`** tools,
+  which list the resources and prompts (and the tools themselves, when a
+  server gets its first resource or prompt, or loses its last);
+- its **prompts as slash commands** (`/mcp:<server>:<prompt>`), in `/help`
+  and in an editor's command list.
+
+**When it takes effect.** Between turns, never during one. The list is read
+again in the background as soon as the server says it changed, and taken in
+when the next turn starts, or at once if the session is waiting for your
+input. A turn in progress keeps the tools it started with to its end: the
+model is never shown one list and held to another. A call that was running
+when the server withdrew its tool still gets its result, and so does a
+background agent that was started with that tool: it keeps the tool, and the
+connection, until it is done.
+
+**What you see.** One line per server, naming what changed:
+
+```text
+mcp: 'tracker' changed: tools added close_issue, removed legacy_search, updated search; resources 14 (were 12); prompts added triage
+```
+
+At most six names are listed for each kind of change, then a count. A change
+that touches nothing the session offers (a tool your filters leave out) says
+nothing. A [remote](sessions.md#remote-control) shows the line where the
+session's own terminal does. A [`serve`](protocol.md) client gets it as
+`event/info` when it comes with the start of a turn, and as
+[`event/idle`](protocol.md#eventidle) of kind `info` between turns. An
+[ACP](acp.md) client that takes notices gets a `notice` session update
+(severity `info`) and, when the prompts changed, the new command list in an
+`available_commands_update`; for one that does not, the line goes to
+atelier's stderr.
+
+**What stays as it was.**
+
+- [Permission rules](permissions.md) and approvals go by the tool's name
+  (`mcp__<server>__<tool>`), so they apply to a tool that comes back, and to
+  one whose description or schema the server changed: an "always allow"
+  given to `mcp__tracker__search` holds for the updated `search`. The line
+  above is how you learn that it was updated.
+- Whether the tools are [deferred](#deferred-tools) is decided again from
+  the new total. While they are, the new set is what `mcp_search` finds.
+- The server's `instructions` are those of its `initialize` answer.
+
+A changed server's tools are advertised after the other servers' until
+atelier is started again (which is back to the order of `atelier.toml`).
+The change costs the provider's prompt cache once, like any change to the
+tool list.
+
+**A server that announces changes all the time** is not listed in a loop.
+The three notifications are marks, not a queue: however many arrive while
+one listing is under way, they cost one more listing. After a listing
+atelier waits a second before the next; if the server announced another
+change meanwhile the next wait is twice as long, up to a minute, and a wait
+in which nothing arrived resets it. A listing that fails or is not answered
+within the server's `startup_timeout_secs` leaves the list as it was.
+
+With the [Claude backend](claude.md) the servers are claude's, and so is
+what happens when they change.
+
+### A server's log and progress
+
+- **`notifications/message`** (the server's log): a message at level
+  `warning` or above is shown as a line — `mcp: 'tracker' warning: rate
+  limit nearly reached` — at the next turn start or while the session
+  waits, cut to one line of 300 characters. Lower levels are dropped. At
+  most five lines per server are kept between two such moments, and the
+  last says how many more there were. atelier never sends
+  `logging/setLevel`: which levels a server sends is the server's default.
+- **`notifications/progress`** is read and dropped. atelier sends no
+  `progressToken` with its requests, so a server that follows the protocol
+  sends none; a call's time limit (`tool_timeout_secs`) runs from its start
+  whatever the server reports.
+- Any other notification is read and dropped.
+
+### A stdio server that exits
+
+The end of a stdio server's output is taken for its exit. It is noticed when
+it happens, not at the next call:
+
+- a call that was waiting fails at once, and every later call fails without
+  being sent, each with the exit status: `MCP server process closed its
+  stdout (exit status: 1)`;
+- at the next turn start, or at once if the session is waiting, its tools
+  and prompt commands are withdrawn and one line says so — `mcp: 'tracker'
+  is gone (exit status: 1); its tools are no longer offered — restart
+  atelier to connect it again`. It is said once, as a notice
+  (`event/notice`, or `event/idle` of kind `notice`, for a `serve` client;
+  severity `warning` over ACP);
+- `/mcp` then lists the server as failed, with that reason.
+
+atelier does not start the server again by itself. A server atelier stops —
+`/mcp remove`, the end of the session — is not reported.
+
 ## The Streamable HTTP transport in detail
 
 `src/mcp/http.rs` (`connect_http`, `HttpServer`) is written against the
@@ -418,8 +529,9 @@ server answered `initialize` with, as `MCP-Protocol-Version` (required from
 
 - A `404` to a request carrying the session id means the server ended the
   session. atelier starts another — `initialize` without a session id, then
-  `notifications/initialized` — and sends the request again, once. The
-  server's tools stay the ones it listed when it was first connected.
+  `notifications/initialized` — and sends the request again, once. It
+  then reads the server's lists again, as after a `list_changed`: a server
+  that lost the session may be back offering something else.
 - When a server is dropped (the session ends, `/mcp remove`), atelier ends
   the session with an HTTP `DELETE` where the server gave an id, waiting two
   seconds at most for it. A server may refuse (`405`); nothing depends on
@@ -437,13 +549,16 @@ that answers a POST, before the response. Either way, and over stdio too:
 |------------------|---------|
 | `ping` | answers with an empty result |
 | `sampling/createMessage`, `elicitation/create`, `roots/list`, any other request | answers with the JSON-RPC error `-32601`. atelier declares none of these client capabilities, so a server that follows the protocol does not ask |
-| `notifications/tools/list_changed`, `…/resources/list_changed`, `…/prompts/list_changed` | reads and drops it: the tools, resources and prompts stay those listed at connection. `/mcp remove` and `/mcp add` (or a restart) list them again |
-| `notifications/progress`, `notifications/message` (logging), any other notification | reads and drops it |
+| `notifications/tools/list_changed`, `…/resources/list_changed`, `…/prompts/list_changed` | reads that list again and offers what it now says, from the next turn on ([above](#a-server-that-changes-what-it-offers)) |
+| `notifications/message` (logging) | shows it at `warning` and above, drops it below ([above](#a-servers-log-and-progress)) |
+| `notifications/progress`, any other notification | reads and drops it |
 
 Over HTTP the answer to a server's request is a POST of its own, sent before
-anything more is read. Over stdio the server's messages are read while a
-request of atelier's waits for its answer, so a `ping` sent between two
-tool calls is answered at the next one.
+anything more is read. Over stdio it is written by the thread that reads the
+server's output, as soon as the request is read: a `ping` sent between two
+tool calls is answered then, not at the next call. atelier's own requests
+still go one at a time on a connection, each waiting for its answer or its
+time limit.
 
 **Reconnecting and resuming.** When the `GET` stream ends it is reopened:
 after the time the server's last `retry:` named, one second if it named
@@ -475,11 +590,12 @@ closed and is followed by `notifications/cancelled` (not waited for).
 
 **Still not supported:**
 
-- Acting on notifications. A `list_changed` does not refresh a connected
-  server's tools, resources or prompts; progress and log messages are not
-  shown.
 - Serving the server's requests other than `ping`: sampling, elicitation
   and roots.
+- Showing progress, and subscribing to a resource (`resources/subscribe`):
+  `notifications/resources/updated` is never asked for.
+- Lists in several pages: the first page of `tools/list`, `resources/list`
+  and `prompts/list` is what is offered; a `nextCursor` is not followed.
 - Sending batches (see above), and cancelling a call other than by its
   timeout.
 - Reusing connections: each POST and each `GET` opens a connection of its

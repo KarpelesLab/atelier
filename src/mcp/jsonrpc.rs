@@ -9,14 +9,17 @@
 //! # What a server sends on its own
 //!
 //! Besides answers, a server may send notifications and requests of its
-//! own. Both transports hand each such message to [`reply_to`], so that they
+//! own, at any time: over stdio they are read by the connection's reader
+//! thread whether or not a request of atelier's is waiting, over HTTP as
+//! they arrive on a stream. Both transports hand each such message to
+//! [`reply_to`] and then to the connection's inbox (`live.rs`), so that they
 //! cannot differ on what is done with it:
 //!
-//! - a **notification** (`notifications/tools/list_changed`,
-//!   `…/resources/list_changed`, `…/prompts/list_changed`, `…/progress`,
-//!   `…/message`, …) is taken off the wire and dropped. In particular the
-//!   tools, resources and prompts of a connected server are those it listed
-//!   when it was connected: a `list_changed` does not list them again;
+//! - a **notification** is taken off the wire and gets no answer. The
+//!   `list_changed` ones have the list they name read again, a
+//!   `notifications/message` at `warning` or above is kept for the user,
+//!   and the rest — `notifications/progress` among them — is dropped
+//!   (`live.rs` has the details);
 //! - **`ping`** is answered with an empty result, as the protocol requires
 //!   of either side;
 //! - **any other request** (`sampling/createMessage`, `elicitation/create`,
@@ -30,8 +33,13 @@
 //! batch: it has one request in flight per connection, so there is nothing
 //! to put in one.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Result;
 use serde_json::{Value, json};
+
+use super::live::Inbox;
 
 /// A live JSON-RPC 2.0 connection to an MCP server, independent of transport.
 pub(crate) trait JsonRpc: Send {
@@ -42,6 +50,20 @@ pub(crate) trait JsonRpc: Send {
 
     /// Send a notification (no response expected).
     fn notify(&mut self, method: &str, params: Value) -> Result<()>;
+
+    /// [`request`](Self::request), given `limit` to be answered in rather
+    /// than the time the connection gives its requests: for listing a
+    /// server's tools again, which must not be waited for as long as a tool
+    /// call. A connection that has no time limits just makes the request.
+    fn request_within(&mut self, method: &str, params: Value, _limit: Duration) -> Result<Value> {
+        self.request(method, params)
+    }
+
+    /// Where the connection puts what the server sends on its own
+    /// initiative (see `live.rs`). `None` if nothing arrives on it unasked.
+    fn inbox(&self) -> Option<Arc<Inbox>> {
+        None
+    }
 }
 
 /// The messages of `payload`: its items if it is a batch, else itself.
@@ -62,7 +84,7 @@ pub(crate) fn is_from_server(msg: &Value) -> bool {
 
 /// What to send back for `msg`, a message the server sent on its own
 /// initiative (see the module docs): `None` for a notification, which is
-/// dropped, and for anything that is not a request.
+/// not answered, and for anything that is not a request.
 pub(crate) fn reply_to(msg: &Value) -> Option<Value> {
     let method = msg.get("method")?.as_str()?;
     let id = msg.get("id").filter(|id| !id.is_null())?;

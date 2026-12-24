@@ -22,7 +22,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{Annotations, Connection, Prompt};
+use super::{Annotations, Connection, Live, News, Prompt};
+use crate::tools::ToolRegistry;
 
 /// Most bytes of one server's `instructions` kept for the model. They are
 /// sent with every request, and a server's author decides their length: one
@@ -51,6 +52,9 @@ struct Entry {
     annotations: HashMap<String, Annotations>,
     /// The server's prompts, in its order.
     prompts: Vec<Prompt>,
+    /// What keeps the above up to date, and the connection alive (see
+    /// `live.rs`).
+    live: Option<Live>,
 }
 
 impl Catalog {
@@ -69,7 +73,65 @@ impl Catalog {
             instructions,
             annotations: connection.annotations.clone(),
             prompts: connection.prompts.clone(),
+            live: connection.live.clone(),
         });
+    }
+
+    /// Take in what the connected servers did since the last call: `tools`
+    /// and this catalog are made to hold what each server offers now, and
+    /// what happened is returned for the user to be told. A server that
+    /// went away is taken out, tools and all.
+    ///
+    /// Asks no server anything — the listing was done already, off this
+    /// thread (see `live.rs`) — so it costs nothing to call often. The
+    /// session calls it between turns, never during one: the model's tools
+    /// do not change under a turn. A changed server's tools are registered
+    /// anew, after the other servers' (until the next start, which is back
+    /// to configuration order); whether the tools are deferred is for the
+    /// caller to decide again.
+    pub fn refresh(&self, tools: &mut ToolRegistry) -> Vec<News> {
+        let mut news = Vec::new();
+        let mut state = self.state();
+        let mut gone = Vec::new();
+        for entry in &mut state.entries {
+            let Some(live) = &entry.live else { continue };
+            let look = live.look();
+            let server = entry.server.clone();
+            let last = look.said.len().saturating_sub(1);
+            for (n, (level, text)) in look.said.into_iter().enumerate() {
+                let more = if n == last { look.unsaid } else { 0 };
+                news.push(News::Said {
+                    server: server.clone(),
+                    level,
+                    text,
+                    more,
+                });
+            }
+            // The registry less the tools this server had in it.
+            let without = |entry: &Entry, tools: &ToolRegistry| {
+                tools.filtered(|name| !entry.tools.iter().any(|t| t == name))
+            };
+            if let Some(how) = look.ended {
+                *tools = without(entry, tools);
+                gone.push(server.clone());
+                news.push(News::Ended { server, how });
+            } else if let Some((connection, what)) = look.update {
+                *tools = without(entry, tools);
+                entry.tools = connection
+                    .tools
+                    .iter()
+                    .map(|t| t.name().to_string())
+                    .collect();
+                entry.annotations = connection.annotations;
+                entry.prompts = connection.prompts;
+                for tool in connection.tools {
+                    tools.register(tool);
+                }
+                news.push(News::Changed { server, what });
+            }
+        }
+        state.entries.retain(|e| !gone.contains(&e.server));
+        news
     }
 
     /// Forget a server that was removed.
@@ -225,6 +287,7 @@ mod tests {
             instructions: instructions.map(str::to_string),
             annotations: HashMap::new(),
             prompts: Vec::new(),
+            live: None,
         }
     }
 

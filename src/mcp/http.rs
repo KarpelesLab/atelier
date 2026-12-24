@@ -32,7 +32,9 @@
 //! session. [`HttpConn`] then starts another — `initialize` without a
 //! session id, with the parameters of the first, and
 //! `notifications/initialized` — and sends the request again, once. The
-//! tools stay the ones listed when the server was first connected.
+//! server's lists are then read again like after a `list_changed`
+//! (`live.rs`): a server that lost the session may be back offering
+//! something else.
 //!
 //! Dropping the connection (the last tool of the server is gone: the
 //! session ended, or `/mcp remove`) ends the session with an HTTP `DELETE`
@@ -84,10 +86,10 @@
 //!
 //! # What is not covered
 //!
-//! - Acting on notifications: they are read and dropped (see `jsonrpc.rs`),
-//!   so a `list_changed` does not refresh a server's tools.
 //! - Serving the server's requests other than `ping`: sampling, elicitation
 //!   and roots are refused, and their capabilities not declared.
+//! - Progress: `notifications/progress` is read and dropped (`live.rs` says
+//!   what is done with the other notifications).
 //! - Connection reuse: every exchange opens its own connection (HTTP/1.1),
 //!   so that a response can be read as it streams.
 
@@ -101,6 +103,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::jsonrpc::{self, JsonRpc};
+use super::live::Inbox;
 use super::oauth::{self, LoginRequired, TokenStore};
 use super::{Connection, ServerOptions};
 
@@ -217,6 +220,7 @@ impl HttpConn {
                 headers,
                 auth,
                 session: Mutex::default(),
+                inbox: Arc::default(),
             }),
             next_id: 0,
             timeout,
@@ -342,6 +346,9 @@ impl JsonRpc for HttpConn {
                 reopen(self).with_context(|| {
                     format!("starting a new session after the MCP HTTP server ended the one `{method}` was sent in")
                 })?;
+                // A server that lost the session may have come back
+                // offering something else: have its lists read again.
+                self.link.inbox.mark_all();
                 self.call(method, &params)
             }
             outcome => outcome,
@@ -365,10 +372,22 @@ impl JsonRpc for HttpConn {
         }
         Ok(())
     }
+
+    fn request_within(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        let usual = std::mem::replace(&mut self.timeout, limit);
+        let outcome = self.request(method, params);
+        self.timeout = usual;
+        outcome
+    }
+
+    fn inbox(&self) -> Option<Arc<Inbox>> {
+        Some(self.link.inbox.clone())
+    }
 }
 
 impl Drop for HttpConn {
     fn drop(&mut self) {
+        self.link.inbox.close();
         if let Some(listener) = self.listener.take() {
             listener.stop();
         }
@@ -491,6 +510,8 @@ struct Link {
     /// Where this server's OAuth token is looked up before each request.
     auth: Option<TokenStore>,
     session: Mutex<Session>,
+    /// What the server sent on its own initiative (see `live.rs`).
+    inbox: Arc<Inbox>,
 }
 
 impl Link {
@@ -689,6 +710,7 @@ impl Link {
                     // Sent before reading on: the server may be waiting.
                     let _ = self.post(&reply, None, ASIDE_TIMEOUT, stop);
                 }
+                self.inbox.note(msg);
             } else if answer.is_none() && want.is_some() && msg.get("id") == want {
                 answer = Some(msg.clone());
             }
@@ -1219,6 +1241,72 @@ mod tests {
     }
 
     #[test]
+    fn a_list_changed_on_the_servers_stream_has_the_tools_listed_again() {
+        use crate::mcp::{Catalog, News};
+        use crate::tools::ToolRegistry;
+
+        let (done, open) = held_open();
+        let (announce, announced) = held_open();
+        let (listed, asked) = channel();
+        let listed = Mutex::new(listed);
+        let offered = Arc::new(Mutex::new(json!([{ "name": "echo" }])));
+        let theirs = offered.clone();
+        let fake = FakeHttp::raw(move |request, out| {
+            if request.method == "GET" {
+                let mut stream = Sse::open(out, &[]);
+                // Says so when the test says to, then stays open.
+                hold(&announced);
+                let changed =
+                    json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+                stream.event(None, &changed);
+                return hold(&open);
+            }
+            let tools = theirs.lock().unwrap().clone();
+            if request.message()["method"] == "tools/list" {
+                let _ = listed.lock().unwrap().send(());
+            }
+            mcp_reply(request, &tools_only(tools)).send(out)
+        });
+
+        let connection = connect_http(&server_at(&fake)).unwrap();
+        let catalog = Catalog::default();
+        let mut registry = ToolRegistry::new();
+        catalog.insert("fake", &connection);
+        for tool in connection.tools {
+            registry.register(tool);
+        }
+        let wait = Duration::from_secs(20);
+        asked
+            .recv_timeout(wait)
+            .expect("the handshake lists the tools");
+
+        *offered.lock().unwrap() = json!([{ "name": "echo" }, { "name": "extra" }]);
+        announce.send(()).unwrap();
+        asked
+            .recv_timeout(wait)
+            .expect("the tools are listed again");
+        // The connection is the listing's until its result is left for the
+        // session: a call made now returns after that.
+        let mut fstate = crate::tools::FileState::new();
+        let mut ctx = crate::tools::ToolCtx {
+            project_root: std::path::Path::new("/"),
+            fstate: &mut fstate,
+            approved: true,
+        };
+        let echo = registry.get("mcp__fake__echo").unwrap();
+        echo.call(&mut ctx, json!({})).unwrap();
+
+        let news = catalog.refresh(&mut registry);
+        let expected = News::Changed {
+            server: "fake".into(),
+            what: "tools added extra".into(),
+        };
+        assert_eq!(news, [expected]);
+        assert!(registry.get("mcp__fake__extra").is_some());
+        drop((done, announce));
+    }
+
+    #[test]
     fn a_server_with_no_stream_to_offer_is_used_without_one() {
         let (fake, log) = recording(|request, out| plainly(request, None).send(out));
         let tools = connect_http(&server_at(&fake)).unwrap().tools;
@@ -1442,19 +1530,22 @@ mod tests {
             plainly(request, Some(&format!("s{sessions}"))).send(out)
         });
 
-        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        // Kept whole: a server the session let go of is not listed again.
+        let connection = connect_http(&server_at(&fake)).unwrap();
+        let tools = &connection.tools;
         assert_eq!(
-            call_tool(&tools, "echo", json!({})).unwrap(),
+            call_tool(tools, "echo", json!({})).unwrap(),
             "called \"echo\""
         );
         let before = received(&log, "POST").len();
         *ended.lock().unwrap() = true;
 
         assert_eq!(
-            call_tool(&tools, "echo", json!({ "n": 2 })).unwrap(),
+            call_tool(tools, "echo", json!({ "n": 2 })).unwrap(),
             "called \"echo\""
         );
-        let since: Vec<(String, String)> = received(&log, "POST")[before..]
+        // (What follows these four is the lists being read again.)
+        let since: Vec<(String, String)> = received(&log, "POST")[before..before + 4]
             .iter()
             .map(|r| {
                 let method = r.message()["method"].as_str().unwrap_or("").to_string();
@@ -1477,7 +1568,18 @@ mod tests {
             let gets = received(&log, "GET");
             gets.iter().any(|r| r.header("mcp-session-id") == "s2")
         });
-        drop(tools);
+        // What the server offers is asked again in it: it may not be what
+        // the lost session's server offered.
+        // The last of the three lists: the connection is then free.
+        eventually("the lists are read again in the new session", || {
+            let posts = received(&log, "POST");
+            let again = |r: &HttpRequest| {
+                r.message()["method"] == "prompts/list" && r.header("mcp-session-id") == "s2"
+            };
+            posts.iter().any(again)
+        });
+        call_tool(tools, "echo", json!({ "n": 3 })).unwrap();
+        drop(connection);
         let delete = &received(&log, "DELETE")[0];
         assert_eq!(delete.header("mcp-session-id"), "s2");
     }

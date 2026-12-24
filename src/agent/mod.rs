@@ -1348,10 +1348,12 @@ impl Session {
 
     /// Show the messages other instances sent since the last look; they
     /// are kept for the model's next turn. Returns whether any arrived.
-    /// Background jobs and agents that ended, and the loss of this
-    /// session's local server, are shown on the same occasion.
+    /// Background jobs and agents that ended, the loss of this session's
+    /// local server, and what its MCP servers did meanwhile are shown on
+    /// the same occasion.
     pub fn poll_peers(&mut self, ui: &mut dyn Ui) -> bool {
         let mut ended = self.look_at_jobs(ui);
+        ended |= self.mcp_news(ui);
         if let Some(notice) = self
             .local
             .as_ref()
@@ -2088,6 +2090,44 @@ impl Session {
         status
     }
 
+    /// Take in what the connected MCP servers did since the last look —
+    /// tools, resources or prompts one of them listed anew, a line of its
+    /// log, its exit — and say each in a line. Returns whether there was
+    /// anything.
+    ///
+    /// This is the one place the servers' tools change under a running
+    /// session, and it is called between turns only: when one starts, and
+    /// while the interface waits for input (see `mcp::live`). The servers
+    /// were asked already, on threads of their own; nothing here waits for
+    /// one.
+    fn mcp_news(&mut self, ui: &mut dyn Ui) -> bool {
+        // A subagent has the tools its parent gave it, and no more.
+        if self.child.is_some() {
+            return false;
+        }
+        let news = self.mcp_catalog.refresh(&mut self.tools);
+        let mut offer_changed = false;
+        for item in &news {
+            match item {
+                mcp::News::Changed { .. } => {
+                    offer_changed = true;
+                    ui.info(&item.line());
+                }
+                mcp::News::Said { .. } => ui.info(&item.line()),
+                mcp::News::Ended { server, how } => {
+                    offer_changed = true;
+                    let why = anyhow::anyhow!("the server process ended ({how})");
+                    self.mcp_problem(server, &why);
+                    ui.notice(&item.line());
+                }
+            }
+        }
+        if offer_changed {
+            self.mcp_defer();
+        }
+        !news.is_empty()
+    }
+
     /// Re-decide whether the MCP tools are advertised one by one or
     /// deferred, now that the set of them changed (see `mcp::deferred`).
     fn mcp_defer(&mut self) -> Option<mcp::deferred::Deferral> {
@@ -2337,6 +2377,9 @@ impl Session {
         let user_input = &self.hook_prompt(user_input, ui)?;
         // A warning about quitting was about the moment it was given.
         self.quit_warned = false;
+        // What the MCP servers changed since the last turn is in force from
+        // this one on.
+        self.mcp_news(ui);
         // Background jobs and agents that ended: the ones since the last
         // turn lead the prompt, the ones that end during this turn join
         // what is queued.
@@ -5289,6 +5332,145 @@ mod tests {
         for dir in [root, state] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Call the registered tool `name` with no arguments.
+    fn call_registered(session: &Session, name: &str) -> Result<String> {
+        let mut fstate = crate::tools::FileState::new();
+        let mut ctx = crate::tools::ToolCtx {
+            project_root: std::path::Path::new("/"),
+            fstate: &mut fstate,
+            approved: true,
+        };
+        let tool = session.tools.get(name).expect("a registered tool");
+        tool.call(&mut ctx, serde_json::json!({}))
+    }
+
+    /// What a connected MCP server changes reaches a running session when
+    /// it looks, between turns: one line for the user, and the tools of the
+    /// next request — advertised, or deferred like the others.
+    #[test]
+    fn what_an_mcp_server_changes_is_taken_in_between_turns_and_said_in_a_line() {
+        use crate::mcp::testutil::FakeStdio;
+        use crate::mcp::{ServerOptions, assemble, discover};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (mut session, root) = scratch_session("mcp-changes");
+        let _cleared = Cleared(root);
+        let offered = Arc::new(Mutex::new(json!([{ "name": "a" }])));
+        let theirs = offered.clone();
+        let handler = move |method: &str, _: &serde_json::Value| match method {
+            "initialize" => Some(json!({ "capabilities": {} })),
+            "tools/list" => Some(json!({ "tools": *theirs.lock().unwrap() })),
+            "tools/call" => Some(json!({ "content": [{ "type": "text", "text": "ok" }] })),
+            _ => None,
+        };
+        let patience = std::time::Duration::from_secs(20);
+        let (mut conn, server) = FakeStdio::serve(patience, handler);
+        let found = discover(&mut conn, "s", "2024-11-05").unwrap();
+        server.next("prompts/list");
+        server.forget();
+        let options = ServerOptions::default();
+        let connection = assemble(Arc::new(Mutex::new(conn)), "s", &options, found);
+        assert_eq!(session.mcp_register("s", connection), 1);
+        assert!(session.mcp_defer().is_none());
+        let advertised = |s: &Session| -> Vec<String> {
+            let names = s.tools.specs().into_iter().map(|spec| spec.name);
+            names.filter(|name| name.starts_with("mcp_")).collect()
+        };
+        assert_eq!(advertised(&session), ["mcp__s__a"]);
+
+        // The server grows a tool and says so. Once it has been asked again
+        // and the connection is free, the listing waits for the session.
+        let announce = |tools: serde_json::Value| {
+            *offered.lock().unwrap() = tools;
+            server.notify("notifications/tools/list_changed", json!({}));
+            server.next("tools/list");
+        };
+        announce(json!([{ "name": "a" }, { "name": "b" }]));
+        call_registered(&session, "mcp__s__a").unwrap();
+        assert_eq!(advertised(&session), ["mcp__s__a"], "not before a look");
+
+        let mut ui = Quiet::default();
+        assert!(session.poll_peers(&mut ui));
+        assert_eq!(ui.infos, ["mcp: 's' changed: tools added b"]);
+        assert_eq!(advertised(&session), ["mcp__s__a", "mcp__s__b"]);
+        assert!(!session.poll_peers(&mut ui), "said once");
+
+        // With the tools deferred, the changed set is deferred too: found
+        // by `mcp_search`, run by `mcp_call`, and none of it advertised.
+        session.settings.defaults.mcp_tool_budget = Some(1);
+        assert!(session.mcp_defer().is_some());
+        announce(json!([{ "name": "b" }, { "name": "c" }]));
+        call_registered(&session, "mcp__s__b").unwrap();
+        ui.infos.clear();
+        assert!(session.poll_peers(&mut ui));
+        assert_eq!(ui.infos, ["mcp: 's' changed: tools added c, removed a"]);
+        assert_eq!(advertised(&session), ["mcp_search", "mcp_call"]);
+        assert!(session.tools.get("mcp__s__a").is_none());
+        let resolved = |tool: &str| {
+            let arguments = json!({ "tool": tool }).to_string();
+            mcp::deferred::resolve(&session.tools, "mcp_call", &arguments).is_some()
+        };
+        assert!(resolved("mcp__s__c"));
+        assert!(!resolved("mcp__s__a"));
+    }
+
+    /// A stdio MCP server that exits under a running session is reported
+    /// once, loses its tools, and is then listed with what happened to it.
+    #[test]
+    fn an_mcp_server_that_exits_is_reported_once_and_listed_as_failed() {
+        /// Keeps the notices, which `Quiet` drops.
+        #[derive(Default)]
+        struct Heard(Vec<String>);
+        impl Ui for Heard {
+            fn reasoning(&mut self, _: &str) {}
+            fn content(&mut self, _: &str) {}
+            fn tool_start(&mut self, _: &str, _: &str) {}
+            fn tool_end(&mut self, _: &str, _: &str, _: bool) {}
+            fn info(&mut self, _: &str) {}
+            fn ask_approval(&mut self, _: &str, _: &str) -> Approval {
+                Approval::Deny
+            }
+            fn notice(&mut self, text: &str) {
+                self.0.push(text.to_string());
+            }
+        }
+
+        let (mut session, root) = scratch_session("mcp-exit");
+        let _cleared = Cleared(root);
+        let server = crate::mcp::testutil::quitter("q");
+        session.settings.mcp.push(McpServerConfig {
+            name: "q".into(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            options: McpOptions::default(),
+        });
+        let connection = mcp::connect_stdio(&server).unwrap();
+        assert_eq!(session.mcp_register("q", connection), 1);
+        let mut ui = Heard::default();
+        assert!(!session.poll_peers(&mut ui), "it is running");
+
+        // The call that makes it exit fails with what happened...
+        let err = call_registered(&session, "mcp__q__quit").unwrap_err();
+        assert!(format!("{err:#}").contains("exit status: 7"), "{err:#}");
+        // ...and the session says so the next time it looks, once.
+        assert!(session.poll_peers(&mut ui));
+        assert_eq!(
+            ui.0,
+            [
+                "mcp: 'q' is gone (exit status: 7); its tools are no longer offered — \
+              restart atelier to connect it again"
+            ]
+        );
+        assert!(session.tools.get("mcp__q__quit").is_none());
+        assert!(!session.poll_peers(&mut ui));
+        assert_eq!(ui.0.len(), 1);
+        let Some(query::McpProblem::Failed(why)) = session.mcp_problems.get("q") else {
+            panic!("the server is listed with what happened to it");
+        };
+        assert!(why.contains("exit status: 7"), "{why}");
     }
 
     /// The OAuth path as the session drives it: a server that wants a

@@ -49,6 +49,14 @@
 //! (a title, read-only and destructive hints; see `tool.rs`), which the
 //! `/tools` listing shows.
 //!
+//! # While a server is connected
+//!
+//! What a server sends on its own — that one of its lists changed, a line
+//! of its log — and its exit are taken in by `live.rs`: the lists are read
+//! again off the session's thread, and the session makes them what it
+//! offers when it next looks, between turns ([`Catalog::refresh`]). The
+//! [`Connection`] carries the handle for that ([`Live`]).
+//!
 //! # Connecting several servers
 //!
 //! [`connect_all`] connects a list of servers at once, each on a thread of
@@ -91,6 +99,7 @@ mod conn;
 pub mod deferred;
 mod http;
 mod jsonrpc;
+mod live;
 pub mod oauth;
 mod prompt;
 mod resource;
@@ -126,6 +135,7 @@ use tool::McpTool;
 pub use http::{HttpServer, connect_http};
 
 pub use catalog::Catalog;
+pub use live::{Live, News};
 pub use prompt::Prompt;
 pub use tool::Annotations;
 
@@ -144,6 +154,9 @@ pub struct Connection {
     /// The tool filters do not apply: they decide what the model is offered,
     /// and these are the user's to type.
     pub prompts: Vec<Prompt>,
+    /// What keeps the above up to date while the server is connected (see
+    /// `live.rs`); `None` for a connection nothing arrives on unasked.
+    pub live: Option<Live>,
 }
 
 /// Seconds a handshake request may take unless the server's
@@ -422,10 +435,35 @@ pub(crate) fn discover(
     })
 }
 
-/// Turn what [`discover`] found into a [`Connection`]. Its [`Tool`]s all
+/// Turn what [`discover`] found into a [`Connection`] — its tools, as
+/// [`offer`] makes them — and start keeping it up to date (`live.rs`).
+pub(crate) fn assemble(
+    conn: Arc<Mutex<dyn JsonRpc>>,
+    server_name: &str,
+    options: &ServerOptions,
+    found: Discovered,
+) -> Connection {
+    assemble_paced(conn, server_name, options, found, live::Pace::default())
+}
+
+/// [`assemble`], listing the server again at `pace`.
+pub(crate) fn assemble_paced(
+    conn: Arc<Mutex<dyn JsonRpc>>,
+    server_name: &str,
+    options: &ServerOptions,
+    found: Discovered,
+    pace: live::Pace,
+) -> Connection {
+    let live = Live::start(&conn, server_name, options, &found, pace);
+    let mut connection = offer(conn, server_name, options, found);
+    connection.live = live;
+    connection
+}
+
+/// What a server listing `found` offers through `conn`. Its [`Tool`]s all
 /// share `conn`: one per advertised tool, then `read_resource` and
 /// `get_prompt` where the server has any — each only if `options` allows it.
-pub(crate) fn assemble(
+pub(crate) fn offer(
     conn: Arc<Mutex<dyn JsonRpc>>,
     server_name: &str,
     options: &ServerOptions,
@@ -453,6 +491,7 @@ pub(crate) fn assemble(
         instructions: found.instructions,
         annotations,
         prompts,
+        live: None,
     }
 }
 

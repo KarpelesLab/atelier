@@ -88,6 +88,7 @@ mod tests {
             instructions: instructions.map(str::to_string),
             annotations: Default::default(),
             prompts: Vec::new(),
+            live: None,
         }
     }
 

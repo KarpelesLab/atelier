@@ -15,6 +15,7 @@ use std::thread;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use super::conn::Conn;
 use super::jsonrpc::JsonRpc;
 
 /// What a fake server does with a request: `Some(result)`, or `None` for
@@ -65,6 +66,188 @@ pub(crate) fn tools_only(tools: Value) -> impl Fn(&str, &Value) -> Option<Value>
             "content": [{ "type": "text", "text": format!("called {}", params["name"]) }],
         })),
         _ => None,
+    }
+}
+
+/// A stdio MCP server played inside the test process, over a pair of pipes
+/// to a real [`Conn`]: requests are answered by a handler, like
+/// [`FakeRpc`]'s, and the test speaks for the server whenever it likes —
+/// a notification, a `ping`, the answer to a request it had held back.
+///
+/// Everything atelier writes can be waited for ([`next`](Self::next)), which
+/// is how a test puts what happens on atelier's threads in order without
+/// sleeping.
+pub(crate) struct FakeStdio {
+    say: Arc<Mutex<std::io::PipeWriter>>,
+    seen: std::sync::mpsc::Receiver<Value>,
+    /// Messages received while waiting for another.
+    passed: std::cell::RefCell<std::collections::VecDeque<Value>>,
+    /// Methods whose requests the test answers itself.
+    held: Arc<Mutex<Vec<String>>>,
+    /// The method of every request and notification received.
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeStdio {
+    /// How long a test waits for atelier to say something.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Start the server and connect to it; requests wait `timeout`.
+    pub(crate) fn serve(
+        timeout: std::time::Duration,
+        handler: impl Fn(&str, &Value) -> Option<Value> + Send + 'static,
+    ) -> (Conn, FakeStdio) {
+        let (server_in, client_out) = std::io::pipe().unwrap();
+        let (client_in, server_out) = std::io::pipe().unwrap();
+        let say = Arc::new(Mutex::new(server_out));
+        let (tx, seen) = std::sync::mpsc::channel();
+        let held: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        // The server's end of the output is the test's alone: dropping the
+        // fake closes it, which ends the connection's reader.
+        let (pen, holding, logging) = (Arc::downgrade(&say), held.clone(), log.clone());
+        thread::spawn(move || {
+            for line in BufReader::new(server_in).lines() {
+                let Ok(line) = line else { break };
+                let msg: Value = serde_json::from_str(&line).expect("atelier writes JSON");
+                let method = msg["method"].as_str().map(str::to_string);
+                if let Some(method) = &method {
+                    logging.lock().unwrap().push(method.clone());
+                }
+                let reply = match (&method, msg.get("id")) {
+                    (Some(method), Some(id)) if !holding.lock().unwrap().contains(method) => {
+                        Some(match handler(method, &msg["params"]) {
+                            Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                            None => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "Method not found" },
+                            }),
+                        })
+                    }
+                    _ => None,
+                };
+                // Answered before the test is told, so that a test which
+                // waited for a request finds it answered.
+                if let (Some(reply), Some(pen)) = (reply, pen.upgrade()) {
+                    let _ = writeln!(pen.lock().unwrap(), "{reply}");
+                }
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        let conn = Conn::new(None, client_out, client_in, timeout);
+        let fake = FakeStdio {
+            say,
+            seen,
+            passed: Default::default(),
+            held,
+            log,
+        };
+        (conn, fake)
+    }
+
+    /// Send `msg` to atelier as the server.
+    pub(crate) fn say(&self, msg: Value) {
+        writeln!(self.say.lock().unwrap(), "{msg}").unwrap();
+    }
+
+    /// Send the notification `method`.
+    pub(crate) fn notify(&self, method: &str, params: Value) {
+        self.say(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    /// The next message from atelier that `wanted` accepts, waiting for it.
+    fn next_where(&self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let mut passed = self.passed.borrow_mut();
+        if let Some(at) = passed.iter().position(&wanted) {
+            return passed.remove(at).unwrap();
+        }
+        loop {
+            let msg = self
+                .seen
+                .recv_timeout(Self::PATIENCE)
+                .unwrap_or_else(|_| panic!("atelier did not send {what}"));
+            if wanted(&msg) {
+                return msg;
+            }
+            passed.push_back(msg);
+        }
+    }
+
+    /// The next request or notification `method` from atelier, waiting for
+    /// it. One that the handler answers has been answered by then.
+    pub(crate) fn next(&self, method: &str) -> Value {
+        self.next_where(method, |msg| msg["method"] == method)
+    }
+
+    /// `ping` atelier and wait for the answer. The connection deals with
+    /// the server's messages in order, so everything said before this has
+    /// been dealt with when it returns.
+    pub(crate) fn ping(&self) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = format!("ping-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        self.say(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+        let pong = self.next_where("the answer to a ping", |msg| msg["id"] == id.as_str());
+        assert_eq!(pong["result"], json!({}), "a ping is answered with nothing");
+    }
+
+    /// From here on, requests `method` are left for the test to
+    /// [`answer`](Self::answer).
+    pub(crate) fn hold(&self, method: &str) {
+        self.held.lock().unwrap().push(method.to_string());
+    }
+
+    /// Requests `method` are the handler's to answer again.
+    pub(crate) fn release(&self, method: &str) {
+        self.held.lock().unwrap().retain(|m| m != method);
+    }
+
+    /// Forget what atelier sent so far, so that [`next`](Self::next) is
+    /// about what comes from here on.
+    pub(crate) fn forget(&self) {
+        self.passed.borrow_mut().clear();
+        while self.seen.try_recv().is_ok() {}
+    }
+
+    /// Answer `request`, which was held back.
+    pub(crate) fn answer(&self, request: &Value, result: Value) {
+        self.say(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }));
+    }
+
+    /// How many requests or notifications `method` atelier has sent.
+    pub(crate) fn count(&self, method: &str) -> usize {
+        let log = self.log.lock().unwrap();
+        log.iter().filter(|m| m.as_str() == method).count()
+    }
+}
+
+/// A shell "server" that connects, offers one tool, `quit`, and exits with
+/// status 7 when that tool is called.
+const QUITTER: &str = r#"
+IFS= read -r _init
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"capabilities":{}}}'
+IFS= read -r _initialized
+IFS= read -r _tools
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"quit"}]}}'
+IFS= read -r _resources
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}'
+IFS= read -r _prompts
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"no"}}'
+IFS= read -r _call
+exit 7
+"#;
+
+/// A stdio server, `name`, that exits when its one tool is called (see
+/// [`QUITTER`]).
+pub(crate) fn quitter(name: &str) -> super::StdioServer {
+    super::StdioServer {
+        name: name.into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), QUITTER.into()],
+        env: Vec::new(),
+        options: super::ServerOptions::default(),
     }
 }
 
