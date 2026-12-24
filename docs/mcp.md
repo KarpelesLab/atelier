@@ -219,6 +219,18 @@ one the server rejects early is refreshed once and the request retried. When
 it cannot be refreshed the call fails and the server asks for `/mcp login`
 again.
 
+The same holds for the stream atelier keeps open to the server
+([below](#the-streamable-http-transport-in-detail)): when it is refused with
+a `401` — at first, or when it is reopened after the token it was opened
+with was revoked or ran out — the token is refreshed and the stream opened
+with the new one. A stream and a call refused at the same moment refresh the
+token once between them, so a server that rotates refresh tokens is not sent
+a spent one. If the token cannot be refreshed, atelier stops asking for the
+stream instead of asking again and again; the next call reports that the
+server needs `/mcp login`, which connects it anew. Two atelier processes
+signed in to the same server share the token file but not this
+coordination: they may each refresh.
+
 The OAuth flow and token refresh still need verification against a live
 authorization server.
 
@@ -599,8 +611,17 @@ closed and is followed by `notifications/cancelled` (not waited for).
 - Sending batches (see above), and cancelling a call other than by its
   timeout.
 - Reusing connections: each POST and each `GET` opens a connection of its
-  own (HTTP/1.1), so that a response can be read as it streams. A remote
-  server costs one TLS handshake per call.
+  own (HTTP/1.1) and closes it when the response has been read, so a remote
+  server costs one TLS handshake per call. The HTTP client atelier uses
+  (`rsurl` 0.1.23) keeps connections alive only for a response it reads
+  whole before handing it over; a response read as it arrives is always
+  given a new connection, over HTTP/1.1 and HTTP/2 alike. And an MCP
+  response has to be read as it arrives: the server chooses, request by
+  request, between a JSON body and an event stream, may send requests of
+  its own on that stream which must be answered before the response comes,
+  and never ends the `GET` stream at all. Reuse waits for a client that can
+  take a connection from its pool for a streamed response and put it back
+  when the body has been read to its end.
 - The older HTTP+SSE transport of the `2024-11-05` revision (a `GET` that
   names a separate endpoint to POST to).
 

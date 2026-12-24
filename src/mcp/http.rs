@@ -72,6 +72,15 @@
 //! browser. A server whose configured `headers` already carry an
 //! `Authorization` is left to them.
 //!
+//! That goes for every exchange, the `GET` of a stream included: a stream
+//! that is refused when it is opened or reopened — the token it was opened
+//! with has since been revoked or has run out — is opened again with the
+//! renewed token. The listening thread and a request refused at the same
+//! moment renew the token once between them (`oauth.rs`). When the token
+//! cannot be renewed the thread stops asking for the stream: the next
+//! request fails with [`LoginRequired`], and `/mcp login` connects the
+//! server anew, stream and all.
+//!
 //! # Timeouts
 //!
 //! Every request is given the connection's current timeout (the server's
@@ -90,8 +99,21 @@
 //!   and roots are refused, and their capabilities not declared.
 //! - Progress: `notifications/progress` is read and dropped (`live.rs` says
 //!   what is done with the other notifications).
-//! - Connection reuse: every exchange opens its own connection (HTTP/1.1),
-//!   so that a response can be read as it streams.
+//! - Connection reuse: every exchange opens its own connection (HTTP/1.1)
+//!   and says `Connection: close`. `rsurl` 0.1.23 pools connections — its
+//!   HTTP/1.1 keep-alive pool and its HTTP/2 one — only behind
+//!   `Request::send`, which returns once the whole body is in memory. What
+//!   hands a body over as it arrives (`send_reader`, used here, and
+//!   `send_streaming` / `send_download`, over HTTP/1.1 and HTTP/2) dials for
+//!   each request and has nowhere to return the connection to. A response
+//!   here must be read as it arrives: whether it is JSON or a stream is the
+//!   server's choice per request, a stream may carry requests to answer
+//!   before the response, and the `GET` stream has no end. Using `send` for
+//!   the few exchanges that cannot stream (a notification, the `DELETE`)
+//!   would pool connections no tool call could use. What is missing is a
+//!   streamed response on a pooled connection, given back when the body has
+//!   been read to its end — or concurrent streams on one HTTP/2 connection,
+//!   which would carry the `GET` stream and the POSTs together.
 
 use std::io::{BufRead, BufReader, Read};
 use std::sync::mpsc::channel;
@@ -533,8 +555,8 @@ impl Link {
         {
             // A token the server no longer takes although it has not
             // expired by our reckoning: one refresh, one more try.
-            if token.is_some()
-                && let Some(fresh) = oauth::refresh(store, &self.url)?
+            if let Some(refused) = &token
+                && let Some(fresh) = oauth::refresh(store, &self.url, refused)?
             {
                 resp = self.send(out, Some(&fresh), stop)?;
             }
@@ -1737,6 +1759,134 @@ mod tests {
             .unwrap();
         let err = whoami(&connection).unwrap_err();
         assert!(err.downcast_ref::<LoginRequired>().is_some(), "{err:#}");
+    }
+
+    /// A protected server with a stream to `GET`. Each stream that is
+    /// opened — the token was taken — is announced on the returned channel;
+    /// the first stays open until `first` is dropped, the later ones until
+    /// `rest` is. Each asks to be reopened ten milliseconds after it ends.
+    fn guarded_stream(
+        first: Arc<Mutex<Receiver<()>>>,
+        rest: Arc<Mutex<Receiver<()>>>,
+    ) -> (oauth::testutil::FakeAuth, Receiver<()>) {
+        let (opened, streams) = channel();
+        let opened = Mutex::new((opened, 0));
+        let fake = oauth::testutil::fake_auth_streaming(move |_, out| {
+            let mut stream = Sse::open(out, &[]);
+            stream.raw("retry: 10\n\n");
+            let nth = {
+                let mut opened = opened.lock().unwrap();
+                opened.1 += 1;
+                let _ = opened.0.send(());
+                opened.1
+            };
+            hold(if nth == 1 { &first } else { &rest });
+        });
+        (fake, streams)
+    }
+
+    /// Change the stored grant for `url`.
+    fn regrant(store: &TokenStore, url: &str, change: impl FnOnce(&mut oauth::Grant)) {
+        let mut grant = store.get(url).unwrap();
+        change(&mut grant);
+        store
+            .update(|grants| grants.insert(url.to_string(), grant))
+            .unwrap();
+    }
+
+    const STREAM_WAIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_stream_refused_for_its_token_is_reopened_with_a_renewed_one() {
+        use oauth::testutil::{sign_in, temp_store};
+        let (end_first, first) = held_open();
+        let (done, rest) = held_open();
+        let (fake, streams) = guarded_stream(first, rest);
+        let store = temp_store("http-stream-renew");
+        sign_in(&store, &fake, None).unwrap();
+        let connection = connect_http(&protected(&fake, &store)).unwrap();
+        streams.recv_timeout(STREAM_WAIT).expect("the stream opens");
+
+        // The server stops taking the token although it has not expired,
+        // and ends the stream that was opened with it.
+        fake.revoke();
+        drop(end_first);
+        streams
+            .recv_timeout(STREAM_WAIT)
+            .expect("the stream is opened again");
+        {
+            let seen = fake.seen.lock().unwrap();
+            // Opened, refused, and opened with the token the refusal had
+            // atelier ask for — once.
+            assert_eq!(seen.streams, ["Bearer at-1", "Bearer at-1", "Bearer at-2"]);
+            assert_eq!(seen.renewals(), 1);
+        }
+        assert_eq!(store.get(&fake.url()).unwrap().access_token, "at-2");
+        // The requests use what the stream obtained: nothing is renewed twice.
+        assert_eq!(whoami(&connection).unwrap(), "called \"whoami\"");
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.bearers.last().map(String::as_str), Some("Bearer at-2"));
+        assert_eq!(seen.renewals(), 1);
+        drop(done);
+    }
+
+    #[test]
+    fn a_stream_and_a_call_refused_together_renew_the_token_once_between_them() {
+        use oauth::testutil::{sign_in, temp_store};
+        let (end_first, first) = held_open();
+        let (done, rest) = held_open();
+        let (fake, streams) = guarded_stream(first, rest);
+        let store = temp_store("http-stream-race");
+        sign_in(&store, &fake, None).unwrap();
+        let connection = connect_http(&protected(&fake, &store)).unwrap();
+        streams.recv_timeout(STREAM_WAIT).expect("the stream opens");
+
+        // Both the stream's thread and the caller's now meet a refusal, in
+        // whichever order. A second renewal would spend a refresh token the
+        // first had already spent, or make the first's new token the wrong
+        // one: either way one of the two would be told to sign in.
+        fake.revoke();
+        drop(end_first);
+        assert_eq!(whoami(&connection).unwrap(), "called \"whoami\"");
+        streams
+            .recv_timeout(STREAM_WAIT)
+            .expect("the stream is opened again");
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.renewals(), 1);
+        assert_eq!(seen.streams.last().map(String::as_str), Some("Bearer at-2"));
+        assert_eq!(seen.bearers.last().map(String::as_str), Some("Bearer at-2"));
+        drop(done);
+    }
+
+    #[test]
+    fn a_stream_whose_token_cannot_be_renewed_is_given_up_on_not_asked_for_in_a_loop() {
+        use oauth::testutil::{sign_in, temp_store};
+        let (end_first, first) = held_open();
+        let (done, rest) = held_open();
+        let (fake, streams) = guarded_stream(first, rest);
+        let store = temp_store("http-stream-dead");
+        sign_in(&store, &fake, None).unwrap();
+        let connection = connect_http(&protected(&fake, &store)).unwrap();
+        streams.recv_timeout(STREAM_WAIT).expect("the stream opens");
+
+        // The token is refused and the grant can no longer be renewed.
+        fake.revoke();
+        regrant(&store, &fake.url(), |grant| {
+            grant.refresh_token = Some("spent".into())
+        });
+        drop(end_first);
+        fake.wait_for("the stream refused and the renewal too", |seen| {
+            seen.streams.len() == 2 && seen.renewals() == 1
+        });
+        // That was the end of it for the stream. A call says what is to be
+        // done, having tried the renewal for itself...
+        let err = whoami(&connection).unwrap_err();
+        assert!(err.downcast_ref::<LoginRequired>().is_some(), "{err:#}");
+        // ...and by then the stream has not been asked for again.
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.streams.len(), 2);
+        assert_eq!(seen.renewals(), 2);
+        drop(done);
     }
 
     #[test]

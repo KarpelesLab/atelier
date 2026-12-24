@@ -22,6 +22,14 @@
 //! [`bearer`] for the token before each request, which refreshes an expired
 //! one, and [`refresh`] when a token is rejected early.
 //!
+//! A connection uses its token from two threads — the one making a request,
+//! and the one reading the server's `GET` stream — and a server that stops
+//! taking a token refuses both at about the same time. Renewals therefore
+//! happen one at a time in this process, each naming the token it found
+//! wanting: the second to arrive finds a newer one stored and uses that,
+//! rather than spend a refresh token the first already spent (which a server
+//! that rotates them answers by revoking the grant).
+//!
 //! # What this is careful about
 //!
 //! - **Nothing opens a browser unasked.** Connecting never starts a sign-in:
@@ -61,6 +69,11 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// connect on parallel threads, and two refreshing at once must not lose
 /// each other's entry.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held for the whole of a renewal, request to the token endpoint included
+/// (see the module docs). Renewals of different servers wait on each other
+/// too; they are rare, and bounded by the request's timeout.
+static RENEW_LOCK: Mutex<()> = Mutex::new(());
 
 /// The server answered 401 and there is no token that it accepts: the user
 /// has to sign in (`/mcp login <name>`). An error type of its own so the
@@ -163,18 +176,28 @@ pub fn bearer(store: &TokenStore, url: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     if grant.expires_at != 0 && is_expired(grant.expires_at, now_unix()) {
-        return renew(store, url, grant).map(Some);
+        return replace(store, url, &grant.access_token);
     }
     Ok(Some(grant.access_token))
 }
 
-/// A new access token for `url` after the server rejected the stored one
-/// before its stated expiry (revoked, or the server gave no expiry). `None`
-/// if the user has not signed in; [`LoginRequired`] if the grant cannot be
-/// refreshed.
-pub fn refresh(store: &TokenStore, url: &str) -> Result<Option<String>> {
+/// An access token for `url` other than `rejected`, which the server
+/// refused before its stated expiry (revoked, or the server gave no
+/// expiry): a renewed one, or the one another thread renewed it to
+/// meanwhile. `None` if the user has not signed in; [`LoginRequired`] if the
+/// grant cannot be refreshed.
+pub fn refresh(store: &TokenStore, url: &str, rejected: &str) -> Result<Option<String>> {
+    replace(store, url, rejected)
+}
+
+/// The access token for `url` once `stale` no longer is it: renewed here,
+/// unless it was renewed while this thread waited its turn. `None` if there
+/// is no grant (any more).
+fn replace(store: &TokenStore, url: &str, stale: &str) -> Result<Option<String>> {
+    let _one_at_a_time = RENEW_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     match store.get(url) {
-        Some(grant) => renew(store, url, grant).map(Some),
+        Some(grant) if grant.access_token == stale => renew(store, url, grant).map(Some),
+        Some(grant) => Ok(Some(grant.access_token)),
         None => Ok(None),
     }
 }
@@ -578,13 +601,36 @@ pub(crate) mod testutil {
         pub(crate) bearers: Vec<String>,
         /// Access tokens issued so far; the last one is the valid one.
         pub(crate) issued: u32,
+        /// The `Authorization` header of each `GET` for the MCP stream.
+        pub(crate) streams: Vec<String>,
+        /// The server no longer takes the last token either, until it has
+        /// issued another.
+        revoked: bool,
         /// The PKCE challenge of the pending authorization.
         challenge: String,
+    }
+
+    impl Seen {
+        /// Whether `authorization` carries the token the server takes.
+        fn accepts(&self, authorization: Option<&str>) -> bool {
+            let valid = format!("Bearer at-{}", self.issued);
+            self.issued != 0 && !self.revoked && authorization == Some(valid.as_str())
+        }
+
+        /// How many times a token was asked for with a refresh token.
+        pub(crate) fn renewals(&self) -> usize {
+            let renewal = |form: &&std::collections::HashMap<String, String>| {
+                form.get("grant_type").map(String::as_str) == Some("refresh_token")
+            };
+            self.token_requests.iter().filter(renewal).count()
+        }
     }
 
     pub(crate) struct FakeAuth {
         pub(crate) http: FakeHttp,
         pub(crate) seen: Arc<Mutex<Seen>>,
+        /// Notified after every request the fake has taken note of.
+        noted: Arc<std::sync::Condvar>,
     }
 
     impl FakeAuth {
@@ -597,6 +643,22 @@ pub(crate) mod testutil {
         pub(crate) fn valid_token(&self) -> String {
             format!("at-{}", self.seen.lock().unwrap().issued)
         }
+
+        /// Stop taking the token issued last: the next one issued is good.
+        pub(crate) fn revoke(&self) {
+            self.seen.lock().unwrap().revoked = true;
+        }
+
+        /// Wait until what the fake has seen satisfies `reached`.
+        pub(crate) fn wait_for(&self, what: &str, reached: impl Fn(&Seen) -> bool) {
+            let seen = self.seen.lock().unwrap();
+            let patience = Duration::from_secs(20);
+            let (_seen, wait) = self
+                .noted
+                .wait_timeout_while(seen, patience, |seen| !reached(seen))
+                .unwrap();
+            assert!(!wait.timed_out(), "never happened: {what}");
+        }
     }
 
     fn form(text: &str) -> std::collections::HashMap<String, String> {
@@ -606,100 +668,135 @@ pub(crate) mod testutil {
             .collect()
     }
 
-    /// Start the fake. Its MCP side offers one tool, `whoami`, and accepts
-    /// only the most recently issued access token.
+    /// Start the fake. Its MCP side offers one tool, `whoami`, accepts only
+    /// the most recently issued access token, and has no stream to `GET`.
     pub(crate) fn fake_auth() -> FakeAuth {
+        fake_auth_streaming(|_, out| HttpReply::empty(405).send(out))
+    }
+
+    /// [`fake_auth`] with a stream to `GET` at the MCP endpoint, which
+    /// `stream` writes — for a request carrying the token the server takes;
+    /// any other is refused like a POST would be.
+    pub(crate) fn fake_auth_streaming(
+        stream: impl Fn(&HttpRequest, &mut std::net::TcpStream) + Send + Sync + 'static,
+    ) -> FakeAuth {
         let seen: Arc<Mutex<Seen>> = Arc::default();
-        let state = seen.clone();
-        let http = FakeHttp::serve(move |request: &HttpRequest| {
+        let noted: Arc<std::sync::Condvar> = Arc::default();
+        let (state, told) = (seen.clone(), noted.clone());
+        let http = FakeHttp::raw(move |request: &HttpRequest, out| {
             let base = format!("http://{}", request.headers["host"]);
-            let mut seen = state.lock().unwrap();
             let path = request.target.split('?').next().unwrap_or("");
-            let query = request.target.split_once('?').map_or("", |(_, q)| q);
-            match (request.method.as_str(), path) {
-                ("POST", "/mcp") => {
-                    let sent = request.headers.get("authorization").cloned();
-                    seen.bearers.push(sent.clone().unwrap_or_default());
-                    let valid = format!("Bearer at-{}", seen.issued);
-                    if seen.issued == 0 || sent.as_deref() != Some(valid.as_str()) {
-                        let challenge = format!(
-                            "Bearer realm=\"mcp\", resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"tools\""
-                        );
-                        return HttpReply {
-                            status: 401,
-                            headers: vec![("WWW-Authenticate".into(), challenge)],
-                            body: String::new(),
-                        };
-                    }
-                    mcp_reply(request, &tools_only(json!([{ "name": "whoami" }])))
-                }
-                ("GET", "/.well-known/oauth-protected-resource/mcp") => HttpReply::json(
-                    200,
-                    &json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base] }),
-                ),
-                ("GET", "/.well-known/oauth-authorization-server") => HttpReply::json(
-                    200,
-                    &json!({
-                        "issuer": base,
-                        "authorization_endpoint": format!("{base}/authorize"),
-                        "token_endpoint": format!("{base}/token"),
-                        "registration_endpoint": format!("{base}/register"),
-                        "code_challenge_methods_supported": ["S256"],
-                    }),
-                ),
-                ("POST", "/register") => {
-                    let body: Value = serde_json::from_slice(&request.body).unwrap();
-                    let uri = body["redirect_uris"][0].as_str().unwrap().to_string();
-                    seen.registered.push(uri);
-                    let id = format!("dyn-{}", seen.registered.len());
-                    HttpReply::json(201, &json!({ "client_id": id }))
-                }
-                ("GET", "/authorize") => {
-                    let query = form(query);
-                    seen.challenge = query["code_challenge"].clone();
-                    let back = format!(
-                        "{}?code=the-code&state={}",
-                        query["redirect_uri"],
-                        oauth::percent_encode(&query["state"])
-                    );
-                    seen.authorizations.push(query);
-                    HttpReply {
-                        status: 302,
-                        headers: vec![("Location".into(), back)],
-                        body: String::new(),
-                    }
-                }
-                ("POST", "/token") => {
-                    let sent = form(&String::from_utf8_lossy(&request.body));
-                    let ok = match sent["grant_type"].as_str() {
-                        // The code, and proof of the verifier behind the
-                        // challenge the authorization request carried.
-                        "authorization_code" => {
-                            sent["code"] == "the-code"
-                                && oauth::pkce_challenge(&sent["code_verifier"]) == seen.challenge
-                        }
-                        "refresh_token" => sent["refresh_token"] == format!("rt-{}", seen.issued),
-                        _ => false,
-                    };
-                    seen.token_requests.push(sent);
-                    if !ok {
-                        return HttpReply::json(400, &json!({ "error": "invalid_grant" }));
-                    }
-                    seen.issued += 1;
-                    HttpReply::json(
-                        200,
-                        &json!({
-                            "access_token": format!("at-{}", seen.issued),
-                            "refresh_token": format!("rt-{}", seen.issued),
-                            "expires_in": 3600,
-                            "scope": "tools",
-                        }),
-                    )
-                }
-                _ => HttpReply::json(404, &json!({ "error": "not found" })),
+            if (request.method.as_str(), path) != ("GET", "/mcp") {
+                let reply = answer(&mut state.lock().unwrap(), &base, request);
+                told.notify_all();
+                return reply.send(out);
+            }
+            let sent = request.headers.get("authorization").cloned();
+            let accepted = {
+                let mut seen = state.lock().unwrap();
+                seen.streams.push(sent.clone().unwrap_or_default());
+                seen.accepts(sent.as_deref())
+            };
+            told.notify_all();
+            match accepted {
+                true => stream(request, out),
+                false => unauthorized(&base).send(out),
             }
         });
-        FakeAuth { http, seen }
+        FakeAuth { http, seen, noted }
+    }
+
+    /// The `401` of the protected resource, saying where to sign in.
+    fn unauthorized(base: &str) -> HttpReply {
+        let challenge = format!(
+            "Bearer realm=\"mcp\", resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"tools\""
+        );
+        HttpReply {
+            status: 401,
+            headers: vec![("WWW-Authenticate".into(), challenge)],
+            body: String::new(),
+        }
+    }
+
+    /// What the fake answers to anything but a `GET` of the MCP stream.
+    fn answer(seen: &mut Seen, base: &str, request: &HttpRequest) -> HttpReply {
+        let path = request.target.split('?').next().unwrap_or("");
+        let query = request.target.split_once('?').map_or("", |(_, q)| q);
+        match (request.method.as_str(), path) {
+            ("POST", "/mcp") => {
+                let sent = request.headers.get("authorization").cloned();
+                seen.bearers.push(sent.clone().unwrap_or_default());
+                if !seen.accepts(sent.as_deref()) {
+                    return unauthorized(base);
+                }
+                mcp_reply(request, &tools_only(json!([{ "name": "whoami" }])))
+            }
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => HttpReply::json(
+                200,
+                &json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base] }),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            ),
+            ("POST", "/register") => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let uri = body["redirect_uris"][0].as_str().unwrap().to_string();
+                seen.registered.push(uri);
+                let id = format!("dyn-{}", seen.registered.len());
+                HttpReply::json(201, &json!({ "client_id": id }))
+            }
+            ("GET", "/authorize") => {
+                let query = form(query);
+                seen.challenge = query["code_challenge"].clone();
+                let back = format!(
+                    "{}?code=the-code&state={}",
+                    query["redirect_uri"],
+                    oauth::percent_encode(&query["state"])
+                );
+                seen.authorizations.push(query);
+                HttpReply {
+                    status: 302,
+                    headers: vec![("Location".into(), back)],
+                    body: String::new(),
+                }
+            }
+            ("POST", "/token") => {
+                let sent = form(&String::from_utf8_lossy(&request.body));
+                let ok = match sent["grant_type"].as_str() {
+                    // The code, and proof of the verifier behind the
+                    // challenge the authorization request carried.
+                    "authorization_code" => {
+                        sent["code"] == "the-code"
+                            && oauth::pkce_challenge(&sent["code_verifier"]) == seen.challenge
+                    }
+                    "refresh_token" => sent["refresh_token"] == format!("rt-{}", seen.issued),
+                    _ => false,
+                };
+                seen.token_requests.push(sent);
+                if !ok {
+                    return HttpReply::json(400, &json!({ "error": "invalid_grant" }));
+                }
+                seen.issued += 1;
+                seen.revoked = false;
+                HttpReply::json(
+                    200,
+                    &json!({
+                        "access_token": format!("at-{}", seen.issued),
+                        "refresh_token": format!("rt-{}", seen.issued),
+                        "expires_in": 3600,
+                        "scope": "tools",
+                    }),
+                )
+            }
+            _ => HttpReply::json(404, &json!({ "error": "not found" })),
+        }
     }
 
     /// What a user does with the authorization URL, minus the user: fetch
@@ -830,19 +927,44 @@ mod tests {
     }
 
     #[test]
+    fn a_token_another_thread_already_renewed_is_used_not_renewed_again() {
+        let fake = fake_auth();
+        let store = temp_store("renewed");
+        let url = fake.url();
+        sign_in(&store, &fake, None).unwrap();
+        // Two threads were refused with `at-1`. The first renews it...
+        assert_eq!(
+            refresh(&store, &url, "at-1").unwrap().as_deref(),
+            Some("at-2")
+        );
+        // ...and the second, arriving with the same complaint, is handed
+        // the result: the refresh token was spent once.
+        assert_eq!(
+            refresh(&store, &url, "at-1").unwrap().as_deref(),
+            Some("at-2")
+        );
+        assert_eq!(fake.seen.lock().unwrap().token_requests.len(), 2);
+        // The new one being refused is another matter.
+        assert_eq!(
+            refresh(&store, &url, "at-2").unwrap().as_deref(),
+            Some("at-3")
+        );
+    }
+
+    #[test]
     fn a_grant_that_cannot_be_renewed_asks_for_sign_in() {
         let fake = fake_auth();
         let store = temp_store("dead");
         let url = fake.url();
         // Never signed in: nothing to send, and nothing to refresh.
         assert_eq!(bearer(&store, &url).unwrap(), None);
-        assert_eq!(refresh(&store, &url).unwrap(), None);
+        assert_eq!(refresh(&store, &url, "at-1").unwrap(), None);
 
         sign_in(&store, &fake, None).unwrap();
         let mut grant = store.get(&url).unwrap();
         grant.refresh_token = Some("revoked".into());
         store.put(&url, grant.clone()).unwrap();
-        let err = refresh(&store, &url).unwrap_err();
+        let err = refresh(&store, &url, "at-1").unwrap_err();
         assert!(err.downcast_ref::<LoginRequired>().is_some(), "{err:#}");
 
         grant.refresh_token = None;
