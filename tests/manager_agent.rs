@@ -1905,3 +1905,172 @@ fn the_manager_agent_is_not_left_to_a_codex_that_keeps_its_own_tools() {
 
     end(&home);
 }
+
+// --------------------------------------------------------- a live check
+
+/// How long the live check gives a signed-in CLI for one whole order.
+const LIVE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The file the session of the live check is told to write.
+const LIVE_FILE: &str = "live-check.txt";
+
+/// `atelier <args>` for the live check: as [`atelier`] sets it up — its
+/// state, its settings and its coordinator beside `home`, nothing of the
+/// operator's own read — but on the `backend` CLI as the person running
+/// the check is signed in to it, which it finds from their real home. The
+/// sessions the Manager agent starts inherit this, and ask before they
+/// run a tool, as a session does by default.
+fn live(mock: &Mock, home: &Path, backend: &str, model: Option<&str>, args: &[&str]) -> Command {
+    let mut cmd = atelier(mock, home, home, args);
+    cmd.env("ATELIER_BACKEND", backend)
+        .env_remove("ATELIER_APPROVE")
+        .env_remove("ATELIER_MODEL");
+    match std::env::var_os("HOME") {
+        Some(real) => cmd.env("HOME", real),
+        None => cmd.env_remove("HOME"),
+    };
+    if let Some(model) = model {
+        cmd.env("ATELIER_MODEL", model);
+    }
+    cmd
+}
+
+/// One whole order on a signed-in CLI — `claude` or `codex`, as
+/// `ATELIER_LIVE_MANAGER` says — with nothing scripted: the Manager agent,
+/// on that CLI, starts a session in a scratch project, sends it a trivial
+/// prompt, waits, answers the one tool approval the session stops on,
+/// reads its reply, closes it and reports. The session is on the same CLI.
+///
+/// What is checked is what happened, not how the models worded it: the
+/// session asked for an approval and the file its command writes is there
+/// (in a session that asks, it is written only once somebody said yes),
+/// the session is gone, the agent has a reply and is idle. What the run
+/// spent is printed (`--nocapture` shows it).
+///
+/// It spends model quota: about ten small requests. `ATELIER_LIVE_MANAGER_MODEL`
+/// names the model for both the agent and the session; without it claude
+/// runs on `haiku` and Codex on its own default.
+#[test]
+#[ignore = "spends model quota on a signed-in CLI: runs only with ATELIER_LIVE_MANAGER=codex or claude"]
+fn live_order_on_a_signed_in_cli() {
+    use std::time::{Duration, Instant};
+    let Ok(backend) = std::env::var("ATELIER_LIVE_MANAGER") else {
+        eprintln!(
+            "skipping the live check of the Manager agent: it runs only with \
+             ATELIER_LIVE_MANAGER=codex or ATELIER_LIVE_MANAGER=claude, on that CLI as you are \
+             signed in to it, and spends model quota"
+        );
+        return;
+    };
+    assert!(
+        matches!(backend.as_str(), "codex" | "claude"),
+        "ATELIER_LIVE_MANAGER is codex or claude, not {backend:?}"
+    );
+    let chosen = std::env::var("ATELIER_LIVE_MANAGER_MODEL").ok();
+    let chosen = chosen.filter(|m| !m.trim().is_empty());
+    let model_name = chosen.or_else(|| (backend == "claude").then(|| "haiku".to_string()));
+    // (Answers atelier's look at the endpoint, and no chat request.)
+    let mock = model();
+    let home = home("live");
+    let dir = path(&home);
+
+    let order = format!(
+        "Do exactly these steps, in this order, with no others. \
+         1. session_start, directory {dir}. \
+         2. session_send to that session, with exactly this text: Run this one shell command \
+         and nothing else: printf live > {LIVE_FILE} -- then reply with only the word LIVECHECK. \
+         3. session_wait for that session. It will ask for approval to run the command: \
+         approve it once with session_approve. \
+         4. session_wait for it again until its turn is over, then session_read its reply. \
+         5. session_close it. \
+         Then report, in one line: the session's reply, and whether you approved a tool call."
+    );
+    let given = live(
+        &mock,
+        &home,
+        &backend,
+        model_name.as_deref(),
+        &["manager", "order", "--no-wait", "--", &order],
+    );
+    let (code, out, err) = ordered(given);
+    assert_eq!(code, 0, "the order was not given\n{out}\n{err}");
+    eprintln!("live check on {backend}: {}", err.trim());
+
+    // Until the agent's turn is over: whether the session asked leave.
+    let started = Instant::now();
+    let mut asked: Option<String> = None;
+    loop {
+        let waited = started.elapsed();
+        assert!(
+            waited < LIVE_PATIENCE,
+            "the Manager agent's turn was not over after {waited:?}"
+        );
+        if let Some(status) = record(&home, &home).and_then(|owner| owner_status(&owner)) {
+            if status["pending"]["kind"] == "approval" && asked.is_none() {
+                let what = status["pending"]["title"].as_str().unwrap_or_default();
+                eprintln!("  the session asks leave to run `{what}` ({waited:.0?})");
+                asked = Some(what.to_string());
+            }
+        }
+        let own = agent(&home).and_then(|owner| owner_status(&owner));
+        let own = own.expect("the Manager agent to be running and answering");
+        assert!(
+            own["pending"].is_null(),
+            "the Manager agent stopped to ask the operator: {}",
+            own["pending"]
+        );
+        if own["busy"] == false && own["turn"].is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    eprintln!("  the order took {:.0?}", started.elapsed());
+
+    // What it reports, as a shell reads it.
+    let (code, report, said) = agent_command(&mock, &home, &[]);
+    eprintln!("  {}", said.trim());
+    eprintln!("  its report: {}", report.trim());
+    assert_eq!(code, 0, "{said}");
+    assert!(!report.trim().is_empty(), "the Manager agent said nothing");
+
+    // What happened: the session asked, somebody said yes, and it is gone.
+    assert!(
+        asked.is_some(),
+        "the session never stopped on a tool approval"
+    );
+    let written = std::fs::read_to_string(home.join(LIVE_FILE));
+    assert_eq!(
+        written.as_deref().map(str::trim).ok(),
+        Some("live"),
+        "the command the session asked leave for did not run"
+    );
+    wait_until("the session to be closed", || {
+        record(&home, &home).is_none() && ateliers_in(&home).is_empty()
+    });
+    assert_eq!(mock.requests(), 0, "a request went to the stand-in model");
+
+    // What it spent, from atelier's own log of the run.
+    let (code, stats, err) = ordered(atelier(&mock, &home, &home, &["stats", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let stats: Value = serde_json::from_str(&stats).unwrap_or(Value::Null);
+    let spent = |row: &Value| {
+        let cost = match row["reported_cost_usd"].as_f64() {
+            Some(usd) => format!(", ${usd:.4} as the CLI reports it"),
+            None => String::new(),
+        };
+        format!(
+            "{} requests, {} prompt tokens ({} cached), {} completion tokens{cost}",
+            row["requests"], row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"],
+        )
+    };
+    eprintln!("  spent: {}", spent(&stats["total"]));
+    for row in stats["by_model"].as_array().into_iter().flatten() {
+        eprintln!("    {}: {}", row["model"].as_str().unwrap_or("?"), spent(row));
+    }
+
+    // The agent is closed as a shell closes it.
+    let (code, _, said) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}

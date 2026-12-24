@@ -322,6 +322,47 @@ raising it has what waits told within a second, and lowering it holds back
 the next. These lines are said to the terminals that are on its
 conversation at that moment.
 
+### Checking it on your own CLI
+
+The tests drive the Manager agent with scripted models. One check runs it
+for real, on Claude Code or Codex as you are signed in to it. The Manager
+agent, on that CLI, is given one order: start a session in a scratch
+project, send it a one-line prompt, wait, approve the one tool call the
+session asks about, read its reply, close it, and report. The session it
+starts runs on the same CLI. From a checkout of atelier:
+
+```sh
+ATELIER_LIVE_MANAGER=claude cargo test --test manager_agent live_order_on_a_signed_in_cli -- --ignored --nocapture
+ATELIER_LIVE_MANAGER=codex cargo test --test manager_agent live_order_on_a_signed_in_cli -- --ignored --nocapture
+```
+
+**It spends model quota**: one order of about eight tool calls for the
+agent and one short turn for the session, some ten small requests in all.
+With Claude Code both run on `haiku`; with Codex, on Codex's default model.
+`ATELIER_LIVE_MANAGER_MODEL=<model>` names another for both. Without
+`ATELIER_LIVE_MANAGER` the test says that it is skipped, and does nothing;
+it is never part of an ordinary `cargo test`.
+
+`--nocapture` shows what the check prints as it goes: the order as given,
+the tool the session asks leave for, how long the order took, the agent's
+state and its report, and what the run spent — requests, prompt, cached
+and completion tokens, in total and per model, with the cost where the CLI
+reports one. The figures are from atelier's
+[usage log](configuration.md#usage-and-cost-price-atelier-stats-usage) of
+the run.
+
+The check passes when the session stopped on a tool approval, the file its
+command writes is there — in a session that asks, it is written only once
+somebody said yes — the session is closed, and the Manager agent is idle
+with a report. How the models worded anything is not checked. It gives the
+order up to ten minutes.
+
+It keeps atelier's state, settings and coordinator in a temporary directory
+of its own and removes it: your `atelier.toml` is not read, and your
+sessions and your own Manager agent are not touched. The CLI is yours — it
+is found on your `PATH` and finds your sign-in from your home directory —
+and keeps its own transcript of the check, as of any conversation.
+
 ## Answering a request
 
 Press Enter on a waiting session to read the full question or tool request.
