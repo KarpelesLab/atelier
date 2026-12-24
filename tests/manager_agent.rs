@@ -946,7 +946,10 @@ fn its_stop_waits_for_a_client_that_is_leaving_and_for_an_agent_slow_to_answer()
     // closes when it runs again.
     let signal = |name: &str| {
         let sent = Command::new("kill").args([name, &pid.to_string()]).status();
-        assert!(sent.is_ok_and(|status| status.success()), "kill {name} {pid}");
+        assert!(
+            sent.is_ok_and(|status| status.success()),
+            "kill {name} {pid}"
+        );
     };
     signal("-STOP");
     let mut stopping = stop();
@@ -1144,7 +1147,13 @@ fn news_starts_no_more_turns_than_the_operator_s_cap() {
     assert_eq!(woken(&mock).len(), 2, "{:?}", woken(&mock));
 
     assert_eq!(first.finish(), 0, "{}\n{}", first.stdout(), first.stderr());
-    assert_eq!(second.finish(), 0, "{}\n{}", second.stdout(), second.stderr());
+    assert_eq!(
+        second.finish(),
+        0,
+        "{}\n{}",
+        second.stdout(),
+        second.stderr()
+    );
     end(&home);
     assert!(ateliers_in(&work).is_empty());
 }
