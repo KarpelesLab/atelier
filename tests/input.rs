@@ -17,6 +17,8 @@
 
 #[path = "support/pty.rs"]
 mod pty;
+#[path = "support/screen.rs"]
+mod screen;
 #[path = "support/sessions.rs"]
 mod sessions;
 
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use pty::{Reflow, Screen, Term};
+use pty::{Keys, Kind, Reflow, Screen, Term};
 use sessions::{
     Mock, Project, after_tool, agent_dir, alive, answer, atelier, ateliers_in, gated_bash,
     last_user, owner_status, record, tool_call, wait_until,
@@ -112,6 +114,14 @@ both!(
     a_narrower_window_that_cuts,
     prompts_keep_to_themselves,
     screens_and_commands,
+    in_gnu_screen_a_window_that_changes,
+    keys_told_apart_by_kitty_s_protocol,
+    keys_told_apart_by_modify_other_keys,
+    keys_as_terminals_always_sent_them,
+    a_paste_that_is_not_marked,
+    a_list_under_a_draft_in_a_window_that_changes,
+    small_windows,
+    ctrl_z,
 );
 
 /// A project directory of a test's own, in the system's directory for
@@ -207,15 +217,27 @@ fn prompt(mock: &Mock, n: usize) -> String {
 /// The front end `front` on a terminal of `cols` by `rows`, up.
 fn start_in(
     front: Front,
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     dir: &Path,
     (cols, rows): (u16, u16),
     reflow: Reflow,
 ) -> Term {
+    start_on(front, cmd, dir, (cols, rows), Kind::of(reflow))
+}
+
+/// The front end `front` on a terminal of `cols` by `rows` and of this
+/// `kind`, up.
+fn start_on(
+    front: Front,
+    mut cmd: std::process::Command,
+    dir: &Path,
+    (cols, rows): (u16, u16),
+    kind: Kind,
+) -> Term {
     if front == Front::Own {
         cmd.arg("--foreground");
     }
-    let term = Term::spawn(cmd, cols, rows, reflow);
+    let term = Term::spawn_on(cmd, cols, rows, kind);
     match front {
         Front::Own => wait_until("the terminal to own its session", || {
             record(dir, dir).is_some_and(|owner| owner["pid"] == term.pid())
@@ -271,10 +293,20 @@ fn end(front: Front, mut term: Term, dir: &Path) {
     });
     assert_eq!(term.exit(), 0, "{}", term.screen().all());
     wait_until("the session's process to be gone", || !alive(host));
+    given_back(&term);
+}
+
+/// The terminal is as the program found it: what was asked of it for the
+/// time of the interface is taken back, and it was never told anything a
+/// terminal of its kind does not understand.
+fn given_back(term: &Term) {
     let screen = term.screen();
     assert!(!screen.paste_marks, "pastes are still marked after leaving");
     assert!(screen.cursor_shown);
     assert!(!screen.alternate());
+    assert_eq!(screen.key_stacks(), (0, 0), "keys are still told apart");
+    assert_eq!(screen.other_keys(), 0, "keys are still told apart");
+    assert_eq!(screen.strange(), [] as [String; 0]);
 }
 
 /// Where atelier keeps what it writes for the directory `dir`, in the
@@ -1089,6 +1121,876 @@ fn screens_and_commands(front: Front) {
     // What the command was typed is no line of the history.
     assert_eq!(history_file(&dir), ["say one", "/config", "hold"]);
     end(front, term, &dir);
+}
+
+// ------------------------------------------------- terminals of each kind
+
+/// What a key sends on a terminal that reports its keys as `.0`, once it
+/// was asked to tell them apart.
+struct Sends(Keys);
+
+impl Sends {
+    fn ctrl(&self, c: char) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => format!("\x1b[{};5u", c as u32).into_bytes(),
+            _ => vec![c as u8 - b'a' + 1],
+        }
+    }
+
+    fn alt(&self, c: char) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => format!("\x1b[{};3u", c as u32).into_bytes(),
+            _ => vec![0x1b, c as u8],
+        }
+    }
+
+    fn esc(&self) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => b"\x1b[27u".to_vec(),
+            _ => ESC.to_vec(),
+        }
+    }
+
+    /// Enter with Shift (2) or Ctrl (5) held. A terminal that tells
+    /// nothing apart sends Enter for both: there, it is Alt-Enter.
+    fn enter_with(&self, modifier: u8) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => format!("\x1b[13;{modifier}u").into_bytes(),
+            Keys::Other => format!("\x1b[27;{modifier};13~").into_bytes(),
+            Keys::Plain => ALT_ENTER.to_vec(),
+        }
+    }
+
+    fn shift_tab(&self) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => b"\x1b[9;2u".to_vec(),
+            _ => SHIFT_TAB.to_vec(),
+        }
+    }
+
+    fn alt_backspace(&self) -> Vec<u8> {
+        match self.0 {
+            Keys::Kitty => b"\x1b[127;3u".to_vec(),
+            _ => ALT_BACKSPACE.to_vec(),
+        }
+    }
+}
+
+/// On a terminal that says it can tell Shift-Enter from Enter, atelier
+/// asks it to — and every key the interface knows still does what it did,
+/// as that terminal then sends it. What was asked is taken back wherever
+/// the keys are somebody else's: on a full-screen screen (kitty's protocol
+/// is asked for per screen), for a command handed the keyboard, and on
+/// the way out.
+fn keys_on(front: Front, keys: Keys, name: &str) {
+    let mock = model();
+    let dir = project(&format!("in-{name}-{}", front.tag()));
+    let kind = Kind::of(Reflow::Wraps).keys(keys);
+    let cmd = atelier(&mock, &dir, &dir, &[]);
+    let mut term = start_on(front, cmd, &dir, (100, 30), kind);
+    let sends = Sends(keys);
+    let told = move |screen: &Screen| match keys {
+        Keys::Kitty => screen.key_flags() == 1 && screen.key_stacks() == (1, 0),
+        Keys::Other => screen.other_keys() == 1,
+        Keys::Plain => screen.key_stacks() == (0, 0) && screen.other_keys() == 0,
+    };
+    term.wait_screen("the keys to be told apart", told);
+    say(&mut term, &dir, "say one", "re: say one");
+
+    // Enter with Shift, and with Ctrl, starts a new line.
+    term.type_text("first");
+    term.keys(&sends.enter_with(2));
+    term.type_text("second");
+    term.keys(&sends.enter_with(5));
+    term.type_text("third");
+    wait_draft(&term, &["first", "second", "third"]);
+    // Alt with a letter and with Backspace, Ctrl with a letter.
+    term.keys(&sends.alt('b'));
+    term.type_text("3 ");
+    wait_draft(&term, &["first", "second", "3 third"]);
+    term.keys(&sends.alt_backspace());
+    wait_draft(&term, &["first", "second", "third"]);
+    term.keys(&sends.ctrl('e'));
+    term.type_text(">");
+    term.keys(&sends.ctrl('a'));
+    term.type_text("<");
+    wait_draft(&term, &["first", "second", "<third>"]);
+    term.keys(&sends.ctrl('e'));
+    term.keys(&sends.ctrl('u'));
+    wait_draft(&term, &["first", "second", ""]);
+    term.keys(&sends.ctrl('y'));
+    wait_draft(&term, &["first", "second", "<third>"]);
+    // The arrows, alone and with Ctrl; Backspace; the line feed.
+    term.keys(UP);
+    term.wait_line("  second");
+    term.keys(CTRL_LEFT);
+    term.type_text("2");
+    term.keys(b"\x7f");
+    term.type_text("the ");
+    wait_draft(&term, &["first", "the second", "<third>"]);
+    term.keys(&sends.ctrl('e'));
+    term.keys(&sends.ctrl('j'));
+    term.type_text("more");
+    wait_draft(&term, &["first", "the second", "more", "<third>"]);
+    // Enter alone enters.
+    term.keys(b"\r");
+    assert_eq!(prompt(&mock, 2), "first\nthe second\nmore\n<third>");
+    term.wait_for("re: first");
+    at_rest(&term, &dir);
+
+    // Ctrl-C clears. Ctrl-R searches, and Esc gives the search up. Tab
+    // lists, Shift-Tab goes back in the list, and Esc gives it up.
+    term.type_text("gone");
+    term.wait_line("› gone");
+    term.keys(&sends.ctrl('c'));
+    term.wait_line("›");
+    term.keys(&sends.ctrl('r'));
+    term.wait_screen("the search", |screen| {
+        screen.cursor_line().starts_with("  search:")
+    });
+    term.keys(&sends.esc());
+    term.wait_screen("the search to be over", |screen| {
+        screen.count("search:") == 0 && screen.cursor_line() == "›"
+    });
+    let chosen = |screen: &Screen| -> bool {
+        let all = screen.reversed();
+        all.iter().any(|text| text.starts_with("/models"))
+    };
+    term.type_text("/mod");
+    term.keys(b"\t");
+    term.wait_screen("the candidates", |screen| {
+        screen.find("  /models").is_some()
+    });
+    term.keys(&sends.shift_tab());
+    term.wait_screen("the last candidate", chosen);
+    term.keys(&sends.esc());
+    term.wait_screen("the list to be gone", |screen| {
+        screen.cursor_line() == "› /mod" && screen.count("/mode") == 0
+    });
+    term.keys(&sends.ctrl('c'));
+    term.wait_line("›");
+    // Ctrl-L, and Ctrl-Z, which only says what it does not do.
+    term.keys(&sends.ctrl('z'));
+    term.wait_screen("the word about Ctrl-Z", |screen| {
+        screen.count("Ctrl-Z does not suspend atelier") == 1
+    });
+    term.keys(&sends.ctrl('l'));
+    term.wait_screen("a clean screen", |screen| {
+        screen.cursor() == (0, 2) && screen.strip_row() == Some(1)
+    });
+
+    // A full-screen screen has the keys as they always were: there the
+    // terminal is asked for nothing (and `q` leaves it).
+    term.line("/config");
+    let screen = term.wait_screen("the settings screen", |screen| {
+        screen.alternate() && screen.find("atelier · settings").is_some()
+    });
+    assert_eq!(screen.key_flags(), 0);
+    term.keys(b"q");
+    let screen = term.wait_screen("the screen to be down", |screen| !screen.alternate());
+    assert!(told(&screen), "{:?}", screen.key_stacks());
+    at_rest(&term, &dir);
+
+    // A command that is handed the keyboard gets the terminal as it was
+    // found, and atelier has it back as it had it.
+    term.line("hold");
+    wait_until("the command to start", || dir.join("started").exists());
+    term.wait_screen("the command to be known here", |screen| {
+        screen.all().contains("⚙ bash")
+    });
+    press_until(
+        &mut term,
+        &sends.ctrl('t'),
+        "your keys now go to the command",
+    );
+    term.wait_screen("the keys to be as they were found", |screen| {
+        !screen.paste_marks && screen.key_stacks() == (0, 0) && screen.other_keys() == 0
+    });
+    term.type_text("typed to the command\r");
+    term.keys(CTRL_RIGHT_BRACKET);
+    term.wait_for("back to atelier");
+    term.wait_screen("the keys to be told apart again", |screen| {
+        screen.paste_marks && told(screen)
+    });
+    std::fs::write(dir.join("go"), "").unwrap();
+    term.wait_for("finished");
+    at_rest(&term, &dir);
+
+    // Ctrl-D on an empty line leaves, and the terminal is given back.
+    let owner = record(&dir, &dir).expect("a session");
+    let host = owner["pid"].as_u64().unwrap() as u32;
+    term.keys(&sends.ctrl('d'));
+    assert_eq!(term.exit(), 0, "{}", term.screen().all());
+    given_back(&term);
+    match front {
+        Front::Own => wait_until("the session's process to be gone", || !alive(host)),
+        // (Left, the session in the background goes on.)
+        Front::Remote => sessions::close_background(&dir, &dir),
+    }
+}
+
+fn keys_told_apart_by_kitty_s_protocol(front: Front) {
+    keys_on(front, Keys::Kitty, "kitty");
+}
+
+fn keys_told_apart_by_modify_other_keys(front: Front) {
+    keys_on(front, Keys::Other, "mok");
+}
+
+fn keys_as_terminals_always_sent_them(front: Front) {
+    keys_on(front, Keys::Plain, "plain");
+}
+
+/// A terminal that does not mark what is pasted types it: lines and all,
+/// in one go. That is how atelier knows it from what a person types — a
+/// line's end with more behind it, in one read — and nothing of it is
+/// entered.
+fn a_paste_that_is_not_marked(front: Front) {
+    let mock = model();
+    let dir = project(&format!("in-nomark-{}", front.tag()));
+    let kind = Kind::of(Reflow::Wraps).unmarked();
+    let cmd = atelier(&mock, &dir, &dir, &[]);
+    let mut term = start_on(front, cmd, &dir, (100, 30), kind);
+    // (A line and Enter, typed, are a line and Enter.)
+    say(&mut term, &dir, "say one", "re: say one");
+    assert!(!term.screen().paste_marks);
+
+    term.paste_unmarked("alpha\nbeta\ngamma");
+    wait_draft(&term, &["alpha", "beta", "gamma"]);
+    term.settle();
+    assert_eq!(prompts(&mock).len(), 1, "a pasted line was entered");
+    term.type_text(" and typed");
+    wait_draft(&term, &["alpha", "beta", "gamma and typed"]);
+    term.keys(CTRL_C);
+    term.wait_line("›");
+    // One that ends in a newline, as lines copied whole do.
+    term.paste_unmarked("delta\nepsilon\n");
+    wait_draft(&term, &["delta", "epsilon", ""]);
+    term.settle();
+    assert_eq!(prompts(&mock).len(), 1, "a pasted line was entered");
+    // Enter, typed, enters it.
+    term.keys(b"\r");
+    assert_eq!(prompt(&mock, 2).trim_end(), "delta\nepsilon");
+    term.wait_for("re: delta");
+    at_rest(&term, &dir);
+    // The limit of it: one line and its newline is a line and Enter.
+    term.paste_unmarked("say three\n");
+    assert_eq!(prompt(&mock, 3), "say three");
+    term.wait_for("re: say three");
+    at_rest(&term, &dir);
+    end(front, term, &dir);
+}
+
+/// A terminal that answers nothing has a program typing into it, not a
+/// person pasting: the lines it types in one go are entered, each one —
+/// what `expect` and its like, and atelier's own tests, rely on.
+#[test]
+fn lines_typed_by_a_program_are_entered() {
+    let mock = model();
+    let dir = project("in-typed");
+    let kind = Kind::of(Reflow::Wraps).mute();
+    let cmd = atelier(&mock, &dir, &dir, &[]);
+    let mut term = start_on(Front::Own, cmd, &dir, (100, 30), kind);
+    term.keys(b"say one\rsay two\r");
+    // The first is the prompt; the second, entered while its turn ran, is
+    // a message for that turn. (Pasted, both would be in the draft.)
+    assert!(prompt(&mock, 1).starts_with("say one"));
+    term.wait_screen("both lines entered", |screen| {
+        screen.count("› say two") >= 1 && screen.cursor_line() == "›"
+    });
+    at_rest(&term, &dir);
+    // It was asked what it is, and nothing after that went unanswered.
+    let raw = String::from_utf8_lossy(&term.raw()).into_owned();
+    assert_eq!(raw.matches("\x1b[c").count(), 1, "{raw:?}");
+    assert_eq!(raw.matches("\x1b[6n").count(), 0, "{raw:?}");
+    assert_eq!(raw.matches("$p").count(), 0, "{raw:?}");
+    end(Front::Own, term, &dir);
+}
+
+/// The Linux console is told nothing it would misread — it takes one of
+/// the questions other terminals are asked for a setting of its own, and
+/// prints the end of another — and a paste into it is known for one.
+#[test]
+fn the_linux_console_is_asked_only_what_it_understands() {
+    let mock = model();
+    let dir = project("in-console");
+    let cmd = atelier(&mock, &dir, &dir, &[]);
+    let mut term = start_on(Front::Own, cmd, &dir, (80, 25), Kind::console());
+    say(&mut term, &dir, "say one", "re: say one");
+    term.paste_unmarked("alpha\nbeta");
+    wait_draft(&term, &["alpha", "beta"]);
+    term.keys(b"\r");
+    assert_eq!(prompt(&mock, 2), "alpha\nbeta");
+    term.wait_for("re: alpha");
+    at_rest(&term, &dir);
+    assert_eq!(term.screen().strange(), [] as [String; 0]);
+    end(Front::Own, term, &dir);
+}
+
+/// The window changes width under a draft of several rows that has a
+/// list of candidates under it: both are drawn again as they are, once,
+/// on a terminal that wraps and on one that cuts.
+fn a_list_under_a_draft_in_a_window_that_changes(front: Front) {
+    for reflow in [Reflow::Wraps, Reflow::Cuts] {
+        let mock = model();
+        let dir = project(&format!("in-list-{}", front.tag()));
+        std::fs::create_dir(dir.join("shots")).unwrap();
+        for file in ["login.png", "logout.png"] {
+            std::fs::write(dir.join("shots").join(file), "").unwrap();
+        }
+        let cmd = atelier(&mock, &dir, &dir, &[]);
+        let mut term = start_in(front, cmd, &dir, (70, 30), reflow);
+        say(&mut term, &dir, "say one", "re: say one");
+
+        let words: Vec<String> = (1..=24).map(|n| format!("word{n}")).collect();
+        let text = format!("{} shots/log", words.join(" "));
+        term.type_text(&format!("{} shots/lo", words.join(" ")));
+        term.keys(b"\t");
+        // The rows of the draft, and the list's one row under them.
+        let parts = |screen: &Screen| -> Option<(Vec<String>, String)> {
+            screen.find("›")?;
+            let mut rows = draft(screen);
+            let list = rows.pop().filter(|row| row.contains("login.png"))?;
+            Some((rows, list))
+        };
+        let check = |term: &Term, cols: usize, what: &str| {
+            let screen = term.wait_screen(what, |screen| {
+                let drawn = parts(screen).is_some_and(|(rows, _)| {
+                    rows.concat().replace(' ', "") == text.replace(' ', "")
+                        && typed_so_far(screen) == rows[rows.len() - 1]
+                });
+                screen.cols == cols && drawn && screen.strips() == [cols]
+            });
+            let all = screen.all();
+            for once in ["re: say one", "› say one", "word1 ", "login.png"] {
+                assert_eq!(all.matches(once).count(), 1, "{what}: {once:?} in\n{all}");
+            }
+            // The draft, the list under it, the strip under that: last.
+            let (rows, list) = parts(&screen).unwrap();
+            assert!(rows.len() > 1, "{what}:\n{all}");
+            assert!(list.contains("logout.png"), "{what}:\n{all}");
+            let strip = screen.strip_row().unwrap();
+            assert_eq!(strip, screen.lines().len() - 1, "{what}:\n{all}");
+        };
+        check(&term, 70, "the list under the draft");
+        for (cols, what) in [
+            (44, "a narrower window"),
+            (35, "half the first"),
+            (28, "a much narrower one"),
+            (96, "a wider one"),
+            (70, "the window as it was"),
+        ] {
+            term.resize(cols, 30);
+            check(&term, cols.into(), &format!("{what}, {reflow:?}"));
+        }
+        term.keys(ESC);
+        term.wait_screen("the list to be gone", |screen| {
+            screen.count("login.png") == 0
+        });
+        term.keys(CTRL_C);
+        term.wait_line("›");
+        end(front, term, &dir);
+    }
+}
+
+/// On a terminal that does not say where its cursor is, a window that
+/// changes width under a draft of several rows is redrawn without
+/// anything above the draft being taken away: at worst, rows of the old
+/// drawing stay above the new one.
+#[test]
+fn a_terminal_that_does_not_answer_loses_nothing_to_a_resize() {
+    for reflow in [Reflow::Wraps, Reflow::Cuts] {
+        let mock = model();
+        let dir = project("in-mute");
+        let kind = Kind::of(reflow).mute();
+        let cmd = atelier(&mock, &dir, &dir, &[]);
+        let mut term = start_on(Front::Own, cmd, &dir, (60, 40), kind);
+        say(&mut term, &dir, "say one", "re: say one");
+        let words: Vec<String> = (1..=30).map(|n| format!("word{n}")).collect();
+        let text = words.join(" ");
+        term.type_text(&text);
+        term.wait_screen("the draft", |screen| {
+            screen.cursor_line().ends_with("word30")
+        });
+        // What is above the draft, as far as a terminal that cuts keeps
+        // of it at the narrowest.
+        let cut = |line: &str| -> String {
+            let line: String = line.chars().take(24).collect();
+            line.trim_end().to_string()
+        };
+        let above = |screen: &Screen| -> Vec<String> {
+            let all = screen.all();
+            let lines = all.lines().take_while(|line| !line.starts_with("› word1 "));
+            lines.map(cut).collect()
+        };
+        term.settle();
+        let before = above(&term.screen());
+        assert!(before.len() >= 3, "{before:?}");
+        for cols in [41, 24, 77, 60] {
+            term.resize(cols, 40);
+            let screen = term.wait_screen("the draft, drawn again", |screen| {
+                screen.cols == usize::from(cols)
+                    && screen.strips() == [usize::from(cols)]
+                    && screen.strip_row() == Some(screen.lines().len() - 1)
+            });
+            // (Whatever is left of an old drawing starts as the draft
+            // does: nothing above the first of them has changed.)
+            if cols == 60 {
+                assert_eq!(above(&screen), before, "{reflow:?}:\n{}", screen.all());
+            }
+        }
+        term.keys(b"\r");
+        assert_eq!(prompt(&mock, 2), text);
+        term.wait_for("re: word1");
+        at_rest(&term, &dir);
+        end(Front::Own, term, &dir);
+    }
+}
+
+/// A window of a row or two, or of a column or two, and a draft taller
+/// than the window: nothing is drawn outside the window, nothing above
+/// the draft is lost, and when the window is large again so is the
+/// interface, the draft as it was typed.
+fn small_windows(front: Front) {
+    let mock = model();
+    let dir = project(&format!("in-small-{}", front.tag()));
+    let cmd = atelier(&mock, &dir, &dir, &[]);
+    let mut term = start_in(front, cmd, &dir, (60, 20), Reflow::Wraps);
+    say(&mut term, &dir, "say one", "re: say one");
+    let words: Vec<String> = (1..=40).map(|n| format!("word{n}")).collect();
+    let text = words.join(" ");
+    let whole = |screen: &Screen| draft(screen).concat().replace(' ', "") == text.replace(' ', "");
+    term.type_text(&text);
+    term.wait_screen("the draft", whole);
+    term.settle();
+    let before = term.screen().all();
+    let above: Vec<&str> = before
+        .lines()
+        .take_while(|line| !line.starts_with("› word1 "))
+        .collect();
+    assert!(above.contains(&"re: say one"), "{before}");
+
+    // What each window has room for.
+    let sizes: [(u16, u16, bool); 7] = [
+        (60, 3, true),
+        (60, 2, true),
+        (60, 1, false),
+        (9, 4, true),
+        (2, 5, true),
+        (1, 3, true),
+        (60, 1, false),
+    ];
+    for (cols, rows, strip) in sizes {
+        term.resize(cols, rows);
+        let what = format!("a window of {cols} by {rows}");
+        let screen = term.wait_screen(&what, |screen| {
+            let strips: &[usize] = if strip { &[usize::from(cols)] } else { &[] };
+            (screen.cols, screen.rows) == (usize::from(cols), usize::from(rows))
+                && screen.strips() == strips
+                && screen.cursor_shown
+        });
+        // The strip is the last row, and the cursor is on a row of the
+        // draft above it — the one row there is, in a window of one.
+        let lines = screen.lines();
+        assert!(lines.len() <= usize::from(rows), "{what}: {lines:?}");
+        let (row, _) = screen.cursor();
+        match strip {
+            true => assert!(row < screen.strip_row().unwrap(), "{what}: {lines:?}"),
+            false => assert_eq!(row, 0, "{what}: {lines:?}"),
+        }
+        // The keys still go to the draft.
+        term.type_text("x");
+        term.keys(b"\x7f");
+        term.settle();
+        assert!(alive(term.pid()), "{what}");
+    }
+
+    // Large again: the draft whole and the strip under it, last; above
+    // the first place the draft was drawn at, all there was, once. (In
+    // between stay rows of the drawings the terminal moved out of windows
+    // too small for them: they are its own by then, like all it keeps.)
+    term.resize(60, 20);
+    let screen = term.wait_screen("the window as it was", |screen| {
+        let last = screen.lines().len() - 1;
+        screen.cols == 60 && screen.strip_row() == Some(last) && whole(screen)
+    });
+    assert_eq!(screen.strips().last(), Some(&60), "{}", screen.all());
+    let after = screen.all();
+    let kept: Vec<&str> = after.lines().take(above.len()).collect();
+    assert_eq!(kept, above, "{after}");
+    assert_eq!(after.matches("re: say one").count(), 1, "{after}");
+    term.keys(b"\r");
+    assert_eq!(prompt(&mock, 2), text);
+    term.wait_for("re: word1");
+    at_rest(&term, &dir);
+    end(front, term, &dir);
+}
+
+/// Ctrl-Z is a key in raw mode, and atelier does not stop on it: it says
+/// so, the draft stays, and the process goes on running.
+fn ctrl_z(front: Front) {
+    let mock = model();
+    let dir = project(&format!("in-susp-{}", front.tag()));
+    let mut term = start(front, &mock, &dir);
+    term.type_text("a draft");
+    term.wait_line("› a draft");
+    term.keys(b"\x1a");
+    let screen = term.wait_screen("the word about Ctrl-Z", |screen| {
+        screen.count("Ctrl-Z does not suspend atelier") == 1
+    });
+    assert_eq!(screen.cursor_line(), "› a draft");
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", term.pid())).unwrap();
+    let state = stat.rsplit(')').next().unwrap().split_whitespace().next();
+    assert!(matches!(state, Some("S" | "R")), "{stat}");
+    assert!(term.screen().paste_marks);
+    // The next key takes the word away, and the draft is entered as ever.
+    term.type_text("!");
+    let screen = term.wait_line("› a draft!");
+    assert_eq!(screen.count("Ctrl-Z"), 0);
+    term.keys(b"\r");
+    assert_eq!(prompt(&mock, 1), "a draft!");
+    term.wait_for("re: a draft!");
+    at_rest(&term, &dir);
+    end(front, term, &dir);
+}
+
+// ---------------------------------------------------------- in GNU screen
+
+/// Say that a test was skipped for want of GNU screen, where there is
+/// none: whether there is.
+fn gnu_screen() -> bool {
+    let there = screen::available();
+    if !there {
+        eprintln!("skipped: GNU screen is not installed");
+    }
+    there
+}
+
+/// How the status strip starts at `front`.
+fn strip_of(front: Front) -> &'static str {
+    match front {
+        Front::Own => " mock",
+        Front::Remote => " remote",
+    }
+}
+
+/// The front end `front` in a window of GNU screen, up. `files` is a
+/// directory for screen's own files.
+fn in_screen(
+    front: Front,
+    mock: &Mock,
+    dir: &Path,
+    files: &Path,
+    (cols, rows): (u16, u16),
+) -> screen::Session {
+    let mut cmd = atelier(mock, dir, dir, &[]);
+    if front == Front::Own {
+        cmd.arg("--foreground");
+    }
+    let mut session = screen::Session::start(&cmd, files, cols, rows);
+    line_in_screen(&mut session, strip_of(front), ":");
+    session
+}
+
+/// Wait until the last row of the draft — the row over the status strip,
+/// where nothing is listed under the draft — is `row`: the window's rows.
+fn line_in_screen(session: &mut screen::Session, strip: &str, row: &str) -> Vec<String> {
+    session.wait(&format!("the line {row:?}"), |rows| match rows {
+        [.., line, last] => line == row && last.starts_with(strip),
+        _ => false,
+    })
+}
+
+/// Enter `line` in screen and wait for the turn it starts to be over.
+fn say_in_screen(session: &mut screen::Session, dir: &Path, strip: &str, line: &str, reply: &str) {
+    session.line(line);
+    session.wait(reply, |rows| rows.iter().any(|row| row == reply));
+    wait_until("the session to be idle", || {
+        record(dir, dir)
+            .and_then(|owner| owner_status(&owner))
+            .is_some_and(|status| status["busy"] == false)
+    });
+    line_in_screen(session, strip, ":");
+}
+
+/// The rows of the draft in a window of screen whose last row is the
+/// status strip: from the last row that starts with the prompt down to
+/// the strip, without the two columns in front.
+fn screen_draft(rows: &[String], strip: &str) -> Option<Vec<String>> {
+    let (last, above) = rows.split_last()?;
+    if !last.starts_with(strip) {
+        return None;
+    }
+    let first = above
+        .iter()
+        .rposition(|row| row == ":" || row.starts_with(screen::PROMPT))?;
+    let draft = above[first..].iter();
+    Some(draft.map(|row| row.chars().skip(2).collect()).collect())
+}
+
+/// The rows `text` is drawn on as a draft in a window of `cols` columns,
+/// as a hardcopy of screen has them.
+fn drawn_in_screen(text: &str, cols: u16) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let rows = chars.chunks(usize::from(cols) - 3).enumerate();
+    rows.map(|(n, chunk)| {
+        let front = if n == 0 { screen::PROMPT } else { "  " };
+        let row: String = chunk.iter().collect();
+        format!("{front}{row}").trim_end().to_string()
+    })
+    .collect()
+}
+
+/// How many of `rows` are as `wanted` says.
+fn rows_that(rows: &[String], wanted: impl Fn(&str) -> bool) -> usize {
+    rows.iter().filter(|row| wanted(row)).count()
+}
+
+/// The input line in a terminal that is not of atelier's making, GNU
+/// screen: the history, a draft of several lines, what screen pastes
+/// (which it does not mark), completion, Ctrl-L, Ctrl-Z, and leaving.
+#[test]
+fn in_gnu_screen_the_input_line() {
+    if !gnu_screen() {
+        return;
+    }
+    let mock = model();
+    let dir = project("sc-line");
+    let files = project("sc-line-f");
+    std::fs::create_dir(dir.join("shots")).unwrap();
+    for file in ["login.png", "logout.png"] {
+        std::fs::write(dir.join("shots").join(file), "").unwrap();
+    }
+    let mut s = in_screen(Front::Own, &mock, &dir, &files, (80, 24));
+    say_in_screen(&mut s, &dir, " mock", "say one", "re: say one");
+    say_in_screen(&mut s, &dir, " mock", "say two", "re: say two");
+
+    // The history, and the line that was being written.
+    s.type_text("a draft");
+    line_in_screen(&mut s, " mock", ": a draft");
+    s.keys("^[[A");
+    line_in_screen(&mut s, " mock", ": say two");
+    s.keys("^[[A");
+    line_in_screen(&mut s, " mock", ": say one");
+    s.keys("^[[B");
+    line_in_screen(&mut s, " mock", ": say two");
+    s.keys("^[[B");
+    line_in_screen(&mut s, " mock", ": a draft");
+    s.keys("^C");
+    line_in_screen(&mut s, " mock", ":");
+
+    // A draft of several lines: by Ctrl-J, by Alt-Enter, by a backslash
+    // before Enter, and by Shift-Enter as a terminal that tells it apart
+    // sends it (screen passes it on).
+    s.type_text("first");
+    line_in_screen(&mut s, " mock", ": first");
+    s.keys("^J");
+    line_in_screen(&mut s, " mock", "");
+    s.type_text("second");
+    line_in_screen(&mut s, " mock", "  second");
+    s.keys("^[^M");
+    line_in_screen(&mut s, " mock", "");
+    s.type_text("third\\");
+    line_in_screen(&mut s, " mock", "  third\\");
+    s.keys("^M");
+    line_in_screen(&mut s, " mock", "");
+    s.type_text("fourth");
+    line_in_screen(&mut s, " mock", "  fourth");
+    s.keys("^[[13;2u");
+    line_in_screen(&mut s, " mock", "");
+    s.type_text("5");
+    let rows = line_in_screen(&mut s, " mock", "  5");
+    let draft = screen_draft(&rows, " mock").expect("the draft over the strip");
+    assert_eq!(draft, ["first", "second", "third", "fourth", "5"]);
+    assert_eq!(prompts(&mock).len(), 2);
+    s.keys("^M");
+    assert_eq!(prompt(&mock, 3), "first\nsecond\nthird\nfourth\n5");
+    s.wait("the answer", |rows| {
+        rows.iter().any(|row| row == "re: first")
+    });
+    line_in_screen(&mut s, " mock", ":");
+
+    // What screen pastes arrives as if typed, its lines ended as Enter
+    // ends them: it is a paste all the same, and nothing of it is entered.
+    s.paste("alpha\nbeta\ngamma");
+    let rows = line_in_screen(&mut s, " mock", "  gamma");
+    let draft = screen_draft(&rows, " mock").expect("the draft over the strip");
+    assert_eq!(draft, ["alpha", "beta", "gamma"]);
+    assert_eq!(prompts(&mock).len(), 3, "a pasted line was entered");
+    s.keys("^C");
+    line_in_screen(&mut s, " mock", ":");
+
+    // Completion: a command's name, a path, and a list that Esc gives up.
+    s.type_text("/he");
+    s.keys("^I");
+    line_in_screen(&mut s, " mock", ": /help");
+    s.keys("^C");
+    line_in_screen(&mut s, " mock", ":");
+    s.type_text("/image sh");
+    s.keys("^I");
+    line_in_screen(&mut s, " mock", ": /image shots/");
+    s.type_text("l");
+    s.keys("^I");
+    let rows = s.wait("the files", |rows| {
+        rows.iter().any(|row| row == "  login.png   logout.png")
+    });
+    let at = rows.iter().position(|row| row.contains("logout")).unwrap();
+    assert_eq!(rows[at - 1], ": /image shots/log");
+    assert!(rows[at + 1].starts_with(" mock"), "{rows:?}");
+    s.keys("^[");
+    s.wait("the list to be gone", |rows| {
+        rows_that(rows, |row| row.contains("logout")) == 0
+    });
+    s.keys("^C");
+    line_in_screen(&mut s, " mock", ":");
+
+    // Ctrl-L: a clean window, and what is typed into it is drawn once —
+    // screen keeps a window that is cleared whole, so none is.
+    s.keys("^L");
+    s.wait("a clean window", |rows| {
+        rows.len() == 2 && rows[0] == ":" && rows[1].starts_with(" mock")
+    });
+    for (key, row) in [("a", ": a"), ("b", ": ab"), ("c", ": abc")] {
+        s.type_text(key);
+        line_in_screen(&mut s, " mock", row);
+    }
+    let all = s.all();
+    assert_eq!(rows_that(&all, |row| row == ": abc"), 1, "{all:?}");
+    assert_eq!(rows_that(&all, |row| row == ": a" || row == ": ab"), 0);
+    assert_eq!(rows_that(&all, |row| row == "re: say one"), 1, "{all:?}");
+
+    // Ctrl-Z says what it does not do, and the draft stays.
+    s.keys("^Z");
+    s.wait("the word about Ctrl-Z", |rows| {
+        rows_that(rows, |row| row.contains("Ctrl-Z does not suspend atelier")) == 1
+    });
+    // Ctrl-D leaves from an empty line only.
+    s.keys("^D");
+    s.type_text("!");
+    line_in_screen(&mut s, " mock", ": abc!");
+    s.keys("^C");
+    line_in_screen(&mut s, " mock", ":");
+    let owner = record(&dir, &dir).expect("a session");
+    let host = owner["pid"].as_u64().unwrap() as u32;
+    s.keys("^D");
+    wait_until("atelier and its window to be gone", || {
+        !alive(host) && s.gone()
+    });
+}
+
+/// GNU screen's window changes size under a draft of several rows, under
+/// a list of candidates, and down to a row or two: each time the input
+/// area is drawn again where it was, once, and nothing above it is lost.
+fn in_gnu_screen_a_window_that_changes(front: Front) {
+    if !gnu_screen() {
+        return;
+    }
+    let mock = model();
+    let dir = project(&format!("sc-size-{}", front.tag()));
+    let files = project(&format!("sc-size-f{}", front.tag()));
+    let strip = strip_of(front);
+    let mut s = in_screen(front, &mock, &dir, &files, (80, 24));
+    say_in_screen(&mut s, &dir, strip, "say one", "re: say one");
+
+    let words: Vec<String> = (1..=30).map(|n| format!("word{n}")).collect();
+    let text = words.join(" ");
+    s.type_text(&text);
+    for cols in [80, 50, 34, 100, 80] {
+        let what = format!("the draft in {cols} columns");
+        s.resize(cols, 24);
+        let draft = drawn_in_screen(&text, cols);
+        s.wait(&what, |rows| {
+            let Some((last, above)) = rows.split_last() else {
+                return false;
+            };
+            last.starts_with(strip) && above.ends_with(&draft)
+        });
+        // Nothing of an earlier drawing is left, in the window or above.
+        let all = s.all();
+        let once = |wanted: &dyn Fn(&str) -> bool| rows_that(&all, wanted) == 1;
+        assert!(once(&|row| row.starts_with(": word1 ")), "{what}: {all:?}");
+        assert!(once(&|row| row.contains("word30")), "{what}: {all:?}");
+        assert!(once(&|row| row.starts_with(strip)), "{what}: {all:?}");
+        // What was above it is there, once. (While its window is narrower
+        // than it was, screen keeps the rows that left it by the top
+        // where a hardcopy does not show them: they are back with the
+        // width.)
+        let said = rows_that(&all, |row| row == "re: say one");
+        assert!(said == 1 || (said == 0 && cols < 80), "{what}: {all:?}");
+    }
+    s.keys("^C");
+    line_in_screen(&mut s, strip, ":");
+
+    // A list of candidates under the line.
+    s.type_text("/mod");
+    s.keys("^I");
+    for cols in [80, 44, 80] {
+        let what = format!("the candidates in {cols} columns");
+        s.resize(cols, 24);
+        s.wait(&what, |rows| {
+            let Some((last, above)) = rows.split_last() else {
+                return false;
+            };
+            let line = above.iter().rposition(|row| row == ": /mode");
+            let list = line.map_or(&[][..], |at| &above[at + 1..]);
+            last.starts_with(strip) && rows_that(list, |row| row.starts_with("  /models")) == 1
+        });
+        let all = s.all();
+        assert_eq!(
+            rows_that(&all, |row| row == ": /mode"),
+            1,
+            "{what}: {all:?}"
+        );
+        let listed = rows_that(&all, |row| row.starts_with("  /models"));
+        assert_eq!(listed, 1, "{what}: {all:?}");
+        assert_eq!(
+            rows_that(&all, |row| row.starts_with(strip)),
+            1,
+            "{what}: {all:?}"
+        );
+    }
+    s.keys("^[");
+    s.wait("the list to be gone", |rows| {
+        rows_that(rows, |row| row.starts_with("  /models")) == 0
+    });
+    s.keys("^C");
+    line_in_screen(&mut s, strip, ":");
+
+    // Two rows, then one; and the window as it was.
+    s.type_text("say tiny");
+    line_in_screen(&mut s, strip, ": say tiny");
+    s.resize(20, 2);
+    s.wait("the line over the strip", |rows| {
+        rows.len() == 2 && rows[0] == ": say tiny" && rows[1].starts_with(strip)
+    });
+    s.resize(14, 1);
+    s.wait("the line alone", |rows| rows == [": say tiny"]);
+    s.type_text("!");
+    s.wait("what is typed in a window of one row", |rows| {
+        rows == [": say tiny!"]
+    });
+    s.resize(80, 24);
+    s.wait("the line and the strip again", |rows| {
+        screen_draft(rows, strip).is_some_and(|draft| draft == ["say tiny!"])
+    });
+    let all = s.all();
+    assert_eq!(rows_that(&all, |row| row == "re: say one"), 1, "{all:?}");
+    s.keys("^M");
+    assert_eq!(prompt(&mock, 2), "say tiny!");
+    s.wait("the answer", |rows| {
+        rows.iter().any(|row| row == "re: say tiny!")
+    });
+    line_in_screen(&mut s, strip, ":");
+
+    let owner = record(&dir, &dir).expect("a session to end");
+    let host = owner["pid"].as_u64().unwrap() as u32;
+    s.line(match front {
+        Front::Own => "/quit",
+        Front::Remote => "/stop",
+    });
+    wait_until("atelier and its window to be gone", || {
+        !alive(host) && s.gone()
+    });
 }
 
 /// The Manager's dashboard acts on single keys: what is pasted there
