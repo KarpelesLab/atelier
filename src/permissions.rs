@@ -1456,6 +1456,14 @@ fn real_variant(glob: &str) -> Option<String> {
 /// script reads the paths it was granted (all three come to files nobody
 /// named, which their screen is for: see [`screen`]). The media tools send
 /// the file they are given to a model and return what it made of it.
+///
+/// An edit is here only when a CLI backend's own tool makes it
+/// ([`Runs::Elsewhere`]). Atelier's `edit`, `multiedit`, `notebook_edit`
+/// and `apply_patch` change a file without showing what they did not put
+/// there, so a `read` rule does not stop them; what another program's edit
+/// prints of the file afterwards is not atelier's to decide, and such an
+/// edit is held to `read`'s rules whole. (A `write` replaces the file and
+/// has nothing of it to show.)
 fn shown(
     tool: &str,
     args: &Value,
@@ -1463,7 +1471,6 @@ fn shown(
     runs: Runs,
     subject: &Subject,
 ) -> Vec<(Spot, Reach)> {
-    let _ = runs;
     // One path, or a list of them.
     let all = |key: &str| -> Vec<String> {
         match args.get(key) {
@@ -1537,6 +1544,8 @@ fn shown(
                 .collect(),
             Err(_) => Vec::new(),
         },
+        "edit" | "multiedit" | "notebook_edit" if runs == Runs::Elsewhere => files(one()),
+        "apply_patch" if runs == Runs::Elsewhere => files(tools::apply_patch::target_paths(args)),
         _ => Vec::new(),
     }
 }
@@ -3379,6 +3388,75 @@ mod tests {
         assert!(screen.hides_file(Path::new("/srv/notes/other")));
         assert!(!screen.hides_file(Path::new("/srv/notes/today/a.md")));
         assert!(!screen.hides_file(Path::new("/work/proj/src/a.rs")));
+    }
+
+    /// An edit a CLI backend's own tool makes shows of the file what that
+    /// tool likes: it is held to `read`'s rules, which atelier's own edit —
+    /// that shows nothing it did not write — is not.
+    #[test]
+    fn an_edit_made_elsewhere_is_held_to_reads_rules() {
+        let p = policy(
+            &["edit", "multiedit", "notebook_edit", "apply_patch", "write"],
+            &["read(notes/**)"],
+            &["read(secrets/**)", "read(.env*)"],
+        );
+        let root = Path::new(ROOT);
+        let decide = |tool: &str, args: Value, runs: Runs| p.decide_as(tool, &args, root, runs);
+        let patch = |path: &str| json!({"patch": format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n")});
+        for path in [
+            "secrets/key.txt",
+            ".env",
+            "src/.env.local",
+            "src/../secrets/a/b",
+        ] {
+            for (tool, args) in [
+                (
+                    "edit",
+                    json!({"file_path": path, "old_string": "a", "new_string": "b"}),
+                ),
+                ("edit", json!({"path": path, "kind": {"type": "update"}})),
+                ("multiedit", json!({"file_path": path, "edits": []})),
+                (
+                    "notebook_edit",
+                    json!({"notebook_path": path, "new_source": "x"}),
+                ),
+            ] {
+                let verdict = decide(tool, args.clone(), Runs::Elsewhere);
+                assert_eq!(verdict.decision, Deny, "{tool} {path}");
+                assert!(
+                    verdict.by.unwrap().rule.starts_with("read("),
+                    "{tool} {path}"
+                );
+                // Atelier's own, here or in a subagent: the allow rule's.
+                for runs in [Runs::Here, Runs::Child] {
+                    assert_eq!(
+                        decide(tool, args.clone(), runs).decision,
+                        Allow,
+                        "{tool} {path}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            decide("apply_patch", patch("secrets/key.txt"), Runs::Elsewhere).decision,
+            Deny
+        );
+        assert_eq!(
+            decide("apply_patch", patch("secrets/key.txt"), Runs::Here).decision,
+            Allow
+        );
+        assert_eq!(
+            decide("apply_patch", patch("src/a.rs"), Runs::Elsewhere).decision,
+            Allow
+        );
+        // An ask rule of `read` asks, and what no rule names is as ever.
+        let notes = json!({"file_path": "notes/a.md", "old_string": "a", "new_string": "b"});
+        assert_eq!(decide("edit", notes, Runs::Elsewhere).decision, Ask);
+        let open = json!({"file_path": "src/a.rs", "old_string": "a", "new_string": "b"});
+        assert_eq!(decide("edit", open, Runs::Elsewhere).decision, Allow);
+        // A `write` replaces the file: there is nothing of it to show.
+        let write = json!({"file_path": "secrets/key.txt", "content": "x"});
+        assert_eq!(decide("write", write, Runs::Elsewhere).decision, Allow);
     }
 
     /// A media tool sends the file it is given to a model and returns

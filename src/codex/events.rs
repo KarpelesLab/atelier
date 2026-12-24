@@ -359,3 +359,117 @@ impl Turn {
         Some(json!({"decision": if allowed {"accept"} else {"decline"}}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Approval;
+    use crate::permissions::{self, Policy, Runs};
+    use crate::settings::{Permissions, Settings};
+    use std::path::PathBuf;
+
+    /// A [`Ui`] that counts what it is asked and says yes.
+    #[derive(Default)]
+    struct Asker(Vec<String>);
+
+    impl Ui for Asker {
+        fn reasoning(&mut self, _: &str) {}
+        fn content(&mut self, _: &str) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &str, _: bool) {}
+        fn info(&mut self, _: &str) {}
+        fn ask_approval(&mut self, tool: &str, _: &str) -> Approval {
+            self.0.push(tool.to_string());
+            Approval::Once
+        }
+        fn notice(&mut self, _: &str) {}
+    }
+
+    /// A [`ToolHost`] that decides an approval as a session does, under
+    /// rules given here: Codex runs the call, and leaves nothing out.
+    struct RuleHost {
+        policy: Policy,
+        settings: Settings,
+        dir: PathBuf,
+        mode: Mode,
+    }
+
+    impl ToolHost for RuleHost {
+        fn permit(&mut self, req: Request, ui: &mut dyn Ui) -> Result<(), String> {
+            let trust = crate::trust::testing::open(&self.dir);
+            let (policy, settings, dir) = (&self.policy, &mut self.settings, &self.dir);
+            let runs = Runs::Elsewhere;
+            permissions::approve_with_as(
+                policy, settings, dir, self.mode, req, &trust, None, ui, runs,
+            )
+        }
+        fn call(
+            &mut self,
+            name: &str,
+            _: Value,
+            _: &mut dyn Ui,
+        ) -> (crate::tools::ToolOutput, bool) {
+            panic!("unexpected tool call: {name}")
+        }
+    }
+
+    /// Codex asks before it changes a file, and what its change prints of
+    /// the file is its own affair: a change to a file a `read` deny rule
+    /// names is declined — the file itself, or where it is moved to — in
+    /// every mode, and nobody is asked. (Its reads are commands, which ask
+    /// as `bash` when Codex asks at all: see `docs/permissions.md`.)
+    #[test]
+    fn a_change_to_a_file_read_may_not_open_is_declined() {
+        let dir = crate::testdir::dir("codex-read");
+        let rules = Permissions {
+            allow: vec!["edit".to_string(), "bash".to_string()],
+            deny: vec!["read(secrets/**)".to_string(), "read(.env*)".to_string()],
+            ..Default::default()
+        };
+        let at = |path: &str| dir.join(path).display().to_string();
+        let change = |path: &str| json!({"path": at(path), "kind": {"type": "update"}});
+        let moved = |from: &str, to: &str| json!({"path": at(from), "kind": {"type": "update", "move_path": at(to)}});
+        for mode in [Mode::AskEdits, Mode::AutoEdit, Mode::Yolo] {
+            let mut host = RuleHost {
+                policy: Policy::new(&rules, &Default::default(), None),
+                settings: Settings::default(),
+                dir: dir.clone(),
+                mode,
+            };
+            let mut ui = Asker::default();
+            let mut decide = |changes: Value| {
+                let mut turn = Turn::default();
+                let args = json!({ "changes": changes });
+                turn.tools.insert("c1".into(), ("apply_patch".into(), args));
+                let p = json!({"itemId": "c1"});
+                let answer = turn.respond(
+                    "item/fileChange/requestApproval",
+                    &p,
+                    false,
+                    &mut host,
+                    &mut ui,
+                );
+                answer.unwrap()["decision"].as_str().unwrap().to_string()
+            };
+            for changes in [
+                json!([change("secrets/key.txt")]),
+                json!([change(".env")]),
+                json!([change("src/../secrets/./key.txt")]),
+                // One of several, and the other end of a move.
+                json!([change("src/a.rs"), change("deploy/.env.production")]),
+                json!([moved("src/a.rs", "secrets/a.rs")]),
+                json!([moved("secrets/a.rs", "src/a.rs")]),
+            ] {
+                assert_eq!(decide(changes.clone()), "decline", "{changes} in {mode:?}");
+            }
+            // What no rule names is changed under the allow rule.
+            assert_eq!(decide(json!([change("src/a.rs")])), "accept", "{mode:?}");
+            assert_eq!(
+                decide(json!([moved("src/a.rs", "src/b.rs")])),
+                "accept",
+                "{mode:?}"
+            );
+            assert!(ui.0.is_empty(), "{mode:?}: {:?}", ui.0);
+        }
+    }
+}

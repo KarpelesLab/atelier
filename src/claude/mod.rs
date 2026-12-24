@@ -1823,7 +1823,12 @@ mod tests {
             let (policy, dir) = (&self.policy, &self.dir);
             let trust = crate::trust::testing::open(dir);
             let settings = &mut self.settings;
-            permissions::approve_with(policy, settings, dir, self.mode, req, &trust, None, ui)
+            // As a session decides it: claude runs the call, and leaves
+            // nothing out of a search.
+            let runs = permissions::Runs::Elsewhere;
+            permissions::approve_with_as(
+                policy, settings, dir, self.mode, req, &trust, None, ui, runs,
+            )
         }
         fn call(
             &mut self,
@@ -1866,6 +1871,123 @@ mod tests {
                 );
             }
             assert!(ui.asked.is_empty(), "{mode}: {:?}", ui.asked);
+        }
+    }
+
+    /// A `read` deny rule says the model must not see a file. Each of
+    /// claude's own tools that shows what a file holds is refused for one
+    /// — pointed at it by any path, or at a directory the rule reaches
+    /// into, since claude leaves nothing out of a search. The tools that
+    /// show names, and `Write`, are not what the rule is about.
+    #[test]
+    fn a_read_deny_rule_holds_each_of_claudes_tools_that_shows_a_file() {
+        let deny = ["read(secrets/**)", "read(.env*)"];
+        for mode in Mode::ALL {
+            let mut host = RuleHost::new("read-rules", mode, &[], &deny);
+            let mut ui = Asker::new(|| Approval::Once);
+            let dir = host.dir.clone();
+            let at = |path: &str| dir.join(path).display().to_string();
+            for (tool, input) in [
+                ("Read", json!({"file_path": at("secrets/key.txt")})),
+                ("Read", json!({"file_path": "secrets/key.txt"})),
+                ("Read", json!({"file_path": at("src/../secrets/./key.txt")})),
+                ("Read", json!({"file_path": at(".env")})),
+                ("Read", json!({"file_path": at("deploy/.env.production")})),
+                (
+                    "NotebookRead",
+                    json!({"notebook_path": at("secrets/nb.ipynb")}),
+                ),
+                // A search from the rule's directory, from the file, and
+                // from above either.
+                ("Grep", json!({"pattern": "x", "path": at("secrets")})),
+                (
+                    "Grep",
+                    json!({"pattern": "x", "path": at("secrets/key.txt")}),
+                ),
+                ("Grep", json!({"pattern": "x", "path": at(".")})),
+                ("Grep", json!({"pattern": "x"})),
+                ("Grep", json!({"pattern": "x", "path": at("deploy")})),
+                // An edit, whose result quotes the file around the change.
+                (
+                    "Edit",
+                    json!({"file_path": at("secrets/key.txt"), "old_string": "a", "new_string": "b"}),
+                ),
+                ("MultiEdit", json!({"file_path": at(".env"), "edits": []})),
+                (
+                    "NotebookEdit",
+                    json!({"notebook_path": at("secrets/nb.ipynb"), "new_source": "x"}),
+                ),
+            ] {
+                let (behavior, message) = host.answer(tool, input.clone(), &mut ui);
+                assert_eq!(behavior, "deny", "{tool} {input} in {mode}");
+                assert!(
+                    message.starts_with("refused by the permission rule `read("),
+                    "{tool} {input} in {mode}: {message}"
+                );
+            }
+            assert!(ui.asked.is_empty(), "{mode}: {:?}", ui.asked);
+        }
+
+        // Not refused by the rule: what shows names, a search that cannot
+        // come to the files (a rule for a bare name, like `read(.env*)`
+        // above, names files in every directory: no search is clear of
+        // it), and a `Write`, which shows nothing of what it replaces.
+        let deny = ["read(secrets/**)"];
+        let mut host = RuleHost::new("read-rules-open", Mode::Yolo, &[], &deny);
+        let mut ui = Asker::new(|| Approval::Once);
+        let dir = host.dir.clone();
+        let at = |path: &str| dir.join(path).display().to_string();
+        for (tool, input) in [
+            ("Glob", json!({"pattern": "**/*"})),
+            ("Glob", json!({"pattern": "*", "path": at("secrets")})),
+            ("LS", json!({"path": at("secrets")})),
+            ("Grep", json!({"pattern": "x", "path": at("src")})),
+            ("Read", json!({"file_path": at("src/lib.rs")})),
+            (
+                "Write",
+                json!({"file_path": at("secrets/new.txt"), "content": "x"}),
+            ),
+        ] {
+            let (behavior, message) = host.answer(tool, input.clone(), &mut ui);
+            assert_eq!(behavior, "allow", "{tool} {input}: {message}");
+        }
+    }
+
+    /// The same rule as `ask`: claude's tool is put to the user, by the
+    /// name of the rule's tool.
+    #[test]
+    fn a_read_ask_rule_asks_for_each_of_claudes_tools_that_shows_a_file() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        let mut host = RuleHost::new("read-asks", Mode::Yolo, &["read", "grep", "edit"], &[]);
+        let rules = crate::settings::Permissions {
+            allow: list(&["read", "grep", "edit"]),
+            ask: list(&["read(secrets/**)"]),
+            ..Default::default()
+        };
+        host.policy = permissions::Policy::new(&rules, &Default::default(), None);
+        // Asked in every mode but `yolo`, where an ask rule is a yes.
+        for (mode, asks) in [
+            (Mode::AutoEdit, true),
+            (Mode::AskEdits, true),
+            (Mode::Yolo, false),
+        ] {
+            host.mode = mode;
+            let dir = host.dir.clone();
+            let at = |path: &str| dir.join(path).display().to_string();
+            for (tool, input) in [
+                ("Read", json!({"file_path": at("secrets/key.txt")})),
+                ("Grep", json!({"pattern": "x"})),
+                (
+                    "Edit",
+                    json!({"file_path": at("secrets/key.txt"), "old_string": "a", "new_string": "b"}),
+                ),
+            ] {
+                let mut ui = Asker::new(|| Approval::Deny);
+                let (behavior, _) = host.answer(tool, input.clone(), &mut ui);
+                let expected = if asks { "deny" } else { "allow" };
+                assert_eq!(behavior, expected, "{tool} {input} in {mode}");
+                assert_eq!(ui.asked.len(), usize::from(asks), "{tool} in {mode}");
+            }
         }
     }
 
