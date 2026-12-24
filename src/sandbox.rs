@@ -533,7 +533,7 @@ fn run_captured(
     // Where the helper says how the command ended: a file in a directory
     // of this command's own, outside the project — the guest can write
     // there — and outside the temporary directory.
-    let scratch = crate::scratch::Scratch::runtime("sandbox")
+    let scratch = crate::scratch::Scratch::runtime_outside("sandbox", project_root)
         .context("making a directory for the sandboxed command's status")?;
     let status_path = scratch.path().join("status");
     let helper = helper_command(

@@ -211,7 +211,10 @@ that pid is running again.
 
 A runtime directory that cannot be written (an `XDG_RUNTIME_DIR` that is
 another user's, after `su`) sends the relay's and the sandbox's directories
-to the state directory's `tmp/`. Only an account with neither — no usable
+to the state directory's `tmp/`. So does, for the sandbox's status, a
+project that holds the runtime directory (a session started in your home
+directory): the command in the guest can write to its project, and must not
+be the one to say how it ended. Only an account with neither — no usable
 `HOME`, no `XDG_RUNTIME_DIR` — gets a directory in the temporary directory,
 and then exactly one: `$TMPDIR/atelier-<uid>/`, with the same `tmp/` in it.
 atelier uses it only if it is yours and closed to everyone else (mode

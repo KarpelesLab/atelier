@@ -66,6 +66,39 @@ impl Scratch {
         Self::among(bases.chain(in_tmp()), kind)
     }
 
+    /// [`Scratch::runtime`], in a place that is not inside `apart` where
+    /// there is one: for a file that what runs in `apart` must not be able
+    /// to write (a sandboxed command is given its project, and a project
+    /// can be the home directory, with atelier's own directories in it).
+    pub(crate) fn runtime_outside(kind: &str, apart: &Path) -> Result<Scratch> {
+        let bases = runtime_base().into_iter().chain(state_base());
+        Self::among_outside(bases.chain(in_tmp()), kind, apart)
+    }
+
+    /// In the first of `bases` that is not inside `apart`; in the first of
+    /// them when all are.
+    fn among_outside(
+        bases: impl Iterator<Item = PathBuf>,
+        kind: &str,
+        apart: &Path,
+    ) -> Result<Scratch> {
+        let apart = apart.canonicalize().unwrap_or_else(|_| apart.to_path_buf());
+        let inside = |scratch: &Scratch| {
+            let real = scratch.dir.canonicalize();
+            real.is_ok_and(|dir| dir.starts_with(&apart))
+        };
+        let (mut within, mut failed) = (None, None);
+        for base in bases {
+            match Self::in_base(&base, kind) {
+                Ok(scratch) if !inside(&scratch) => return Ok(scratch),
+                // Kept in case there is nowhere else; a later one goes.
+                Ok(scratch) => drop(within.get_or_insert(scratch)),
+                Err(e) => failed = Some(e),
+            }
+        }
+        within.ok_or_else(|| failed.unwrap_or_else(nowhere))
+    }
+
     /// A new directory for what may be large (a staged repository), named
     /// after `kind`.
     pub(crate) fn state(kind: &str) -> Result<Scratch> {
@@ -85,9 +118,7 @@ impl Scratch {
                 Err(e) => failed = Some(e),
             }
         }
-        Err(failed.unwrap_or_else(|| {
-            anyhow!("nowhere to keep a temporary file (set HOME, XDG_RUNTIME_DIR or TMPDIR)")
-        }))
+        Err(failed.unwrap_or_else(nowhere))
     }
 
     fn in_base(base: &Path, kind: &str) -> Result<Scratch> {
@@ -135,6 +166,10 @@ impl Scratch {
         }
         Err(anyhow!("could not make a directory in {}", base.display()))
     }
+}
+
+fn nowhere() -> anyhow::Error {
+    anyhow!("nowhere to keep a temporary file (set HOME, XDG_RUNTIME_DIR or TMPDIR)")
 }
 
 impl Drop for Scratch {
@@ -194,7 +229,7 @@ fn in_tmp() -> Option<PathBuf> {
 
 /// The one directory a user may get in the temporary directory:
 /// `atelier-<uid>`, the temporary directory being everyone's.
-#[cfg(unixlike)]
+#[cfg(all(unixlike, not(test)))]
 fn shared_dir() -> Option<PathBuf> {
     // The user by number, where the system says it; else by name.
     let status = std::fs::read_to_string("/proc/self/status").ok();
@@ -215,9 +250,16 @@ fn shared_dir() -> Option<PathBuf> {
 
 /// Where the temporary directory is each user's own already: `atelier`,
 /// which is also where `serve --listen` keeps its token there (`listen`).
-#[cfg(not(unixlike))]
+#[cfg(all(not(unixlike), not(test)))]
 fn shared_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join("atelier"))
+}
+
+/// In unit tests: what stands for it in the test process's own directory,
+/// so that no test adds a directory to the real one.
+#[cfg(test)]
+fn shared_dir() -> Option<PathBuf> {
+    Some(crate::testdir::root().join("tmp-user"))
 }
 
 /// Whether `base` is in the directory of [`shared_dir`].
@@ -343,6 +385,50 @@ mod tests {
             large
                 .path()
                 .starts_with(crate::state::own_dir(DIR).unwrap())
+        );
+    }
+
+    /// The status file of a sandboxed command is kept where the command
+    /// cannot write: not in its project, when atelier's own directories
+    /// are in it.
+    #[test]
+    fn a_directory_can_be_kept_apart_from_a_project() {
+        let root = crate::testdir::root();
+        // Nothing of ours is in this project: the runtime directory serves.
+        let free = Scratch::runtime_outside("unit-apart", &root.join("no-such-project")).unwrap();
+        assert!(free.path().starts_with(root.join("run")));
+        // The runtime directory is in the project: the state directory.
+        let apart = Scratch::runtime_outside("unit-apart", &root.join("run")).unwrap();
+        assert!(
+            apart
+                .path()
+                .starts_with(crate::state::own_dir(DIR).unwrap())
+        );
+
+        // A home directory that is the project, and what is outside it.
+        let home = root.join("scratch-apart/home");
+        let bases = [
+            home.join("run/tmp"),
+            home.join("state/tmp"),
+            root.join("scratch-apart/elsewhere/tmp"),
+        ];
+        let among =
+            |apart: &Path| Scratch::among_outside(bases.iter().cloned(), "unit", apart).unwrap();
+        let outside = among(&home);
+        assert!(
+            outside.path().starts_with(&bases[2]),
+            "{:?}",
+            outside.path()
+        );
+        // What was tried on the way is gone.
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        assert_eq!((count(&bases[0]), count(&bases[1])), (0, 0));
+        // With nowhere outside, the first place is used, and only that one.
+        let within = among(&root.join("scratch-apart"));
+        assert!(within.path().starts_with(&bases[0]));
+        assert_eq!(
+            (count(&bases[0]), count(&bases[1]), count(&bases[2])),
+            (1, 0, 1)
         );
     }
 
