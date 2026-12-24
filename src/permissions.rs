@@ -1451,11 +1451,11 @@ fn real_variant(glob: &str) -> Option<String> {
 /// shown by another tool either ([`Policy::read_keeps`]).
 ///
 /// `read` itself is not here: its own rules are its subject. `grep` shows
-/// the lines of what it searches. `symbols` quotes the file it is pointed
-/// at, and a `node` script reads the paths it was granted (and both come
-/// to files nobody named, which their screen is for: see [`screen`]). The
-/// media tools send the file they are given to a model and return what it
-/// made of it.
+/// the lines of what it searches, and `semantic_search` the chunks nearest
+/// a question. `symbols` quotes the file it is pointed at, and a `node`
+/// script reads the paths it was granted (all three come to files nobody
+/// named, which their screen is for: see [`screen`]). The media tools send
+/// the file they are given to a model and return what it made of it.
 fn shown(
     tool: &str,
     args: &Value,
@@ -1505,6 +1505,24 @@ fn shown(
         "ocr" | "depth" | "transcribe" | "isolate_voice" => files(one()),
         "image_edit" => files([all("image"), all("mask")].concat()),
         "video_generate" => files([all("first_frame"), all("last_frame")].concat()),
+        // A search of every path it is given, and of the project without
+        // one: what it finds is quoted, and sent to the embedding model.
+        "semantic_search" => {
+            let mut starts = all("paths");
+            if starts.is_empty() {
+                starts.push(".".to_string());
+            }
+            (starts.iter())
+                .map(|path| {
+                    let spot = Spot::of(root, path);
+                    let reach = match spot.written.is_file() {
+                        true => Reach::Itself,
+                        false => Reach::All,
+                    };
+                    (spot, reach)
+                })
+                .collect()
+        }
         // The paths a script asks for by name, each with all that is
         // under it. (What it reads besides is asked about as it runs.)
         "node" => match crate::js::Grants::parse(args, root) {
@@ -3419,6 +3437,40 @@ mod tests {
             decide("speech", json!({"text": "x", "path": "a.pem"})),
             NoRule
         );
+    }
+
+    /// `semantic_search` quotes what it finds and sends it to a model:
+    /// pointed at what `read` may not open it is refused, and from above
+    /// it runs and leaves that out — or is refused whole where nothing
+    /// would leave it out.
+    #[test]
+    fn a_search_by_meaning_is_held_to_reads_rules() {
+        let p = policy(&[], &["read(*.key)"], &["read(vault/**)"]);
+        let root = Path::new(ROOT);
+        let search = |paths: Option<Value>, runs: Runs| {
+            let mut args = json!({"query": "x"});
+            if let Some(paths) = paths {
+                args["paths"] = paths;
+            }
+            p.decide_as("semantic_search", &args, root, runs).decision
+        };
+        for runs in [Runs::Here, Runs::Child] {
+            assert_eq!(search(None, runs), NoRule);
+            assert_eq!(search(Some(json!(["src", "docs"])), runs), NoRule);
+            assert_eq!(search(Some(json!(["vault"])), runs), NoRule);
+            assert_eq!(search(Some(json!(["src", "vault/inner"])), runs), Deny);
+            assert_eq!(search(Some(json!(["id.key"])), runs), Ask);
+        }
+        assert_eq!(search(None, Runs::Elsewhere), Deny);
+        assert_eq!(search(Some(json!(["vault"])), Runs::Elsewhere), Deny);
+        // The screen it runs under is `read`'s rules, the path the user
+        // was asked about open to it.
+        let args = json!({"query": "x", "paths": ["keys/id.key", "src"]});
+        let screen = p
+            .screen("semantic_search", &args, root, Mode::AutoEdit)
+            .unwrap();
+        assert!(screen.hides(&root.join("vault/a")) && screen.hides(&root.join("src/b.key")));
+        assert!(!screen.hides(&root.join("keys/id.key")));
     }
 
     #[test]

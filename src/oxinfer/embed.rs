@@ -17,12 +17,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::call::{self, Target};
 use super::{Kind, Server};
+use crate::permissions::screen::Screen;
 use crate::tools::{Tool, ToolCtx, ToolSpec};
 
 /// A chunk is at most this many lines, and this many bytes.
@@ -132,9 +134,13 @@ fn search(
         .get("top_k")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_TOP, |n| (n as usize).clamp(1, MAX_TOP));
-    let (chunks, files, cut) = collect(ctx, args)?;
+    // What `read` may not open is neither quoted nor sent to the model:
+    // the files the rules name are left out before any is read.
+    let kept = crate::tools::kept(ctx.project_root);
+    let (chunks, files, cut) = collect(ctx, args, kept.clone())?;
     if chunks.is_empty() {
-        bail!("no text files to search there");
+        let none = "no text files to search there".to_string();
+        bail!("{}", crate::tools::with_left_out(none, kept.as_deref()));
     }
 
     let cache_file =
@@ -207,12 +213,16 @@ fn search(
             ));
         }
     }
-    Ok(out)
+    Ok(crate::tools::with_left_out(out, kept.as_deref()))
 }
 
 /// The chunks of the files under `paths`, how many files, and whether
-/// [`MAX_CHUNKS`] cut them short.
-fn collect(ctx: &ToolCtx, args: &Value) -> Result<(Vec<Chunk>, usize, bool)> {
+/// [`MAX_CHUNKS`] cut them short. What `kept` hides is not read.
+fn collect(
+    ctx: &ToolCtx,
+    args: &Value,
+    kept: Option<Arc<Screen>>,
+) -> Result<(Vec<Chunk>, usize, bool)> {
     let paths: Vec<&str> = match args.get("paths").and_then(Value::as_array) {
         Some(list) if !list.is_empty() => list.iter().filter_map(Value::as_str).collect(),
         _ => vec!["."],
@@ -233,8 +243,12 @@ fn collect(ctx: &ToolCtx, args: &Value) -> Result<(Vec<Chunk>, usize, bool)> {
         if !start.exists() {
             bail!("{path} does not exist");
         }
+        // The walk does not ask about where it starts.
+        if let Some(why) = (kept.as_ref()).and_then(|kept| kept.refusal(&start, "a search")) {
+            bail!("{path} is {why}");
+        }
         let walk = ignore::WalkBuilder::new(&start)
-            .filter_entry(crate::tools::spill::keep_in_walk(ctx.project_root))
+            .filter_entry(crate::tools::walk_filter(ctx.project_root, kept.clone()))
             .build();
         for entry in walk.flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -573,6 +587,94 @@ mod tests {
             .is_err()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file `read` may not open is not found by meaning either: it is
+    /// not read, so nothing of it is sent to the embedding model or quoted
+    /// in the result, which says what was left out.
+    #[test]
+    fn what_read_may_not_open_is_neither_embedded_nor_quoted() {
+        use crate::permissions::Mode;
+        use crate::permissions::screen::testing::{Project, policy};
+
+        let (server, seen) = fake::serve(Box::new(|req| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let data: Vec<Value> = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| json!({"index": i, "embedding": fake_vector(t.as_str().unwrap())}))
+                .collect();
+            fake::json(200, json!({"data": data}))
+        }));
+        let project = Project::with(
+            "sem-kept",
+            &[
+                ("src/net.rs", "fn send() {\n    // retry on failure\n}\n"),
+                ("secrets/plan.md", "retry with the token KEPT-BACK\n"),
+                ("keys/a.key", "retry KEPT-BACK-TOO\n"),
+            ],
+        );
+        let root = &project.0;
+        let mut fstate = FileState::new();
+        let ctx = ToolCtx {
+            project_root: root,
+            fstate: &mut fstate,
+            approved: false,
+        };
+        let rules = policy(&["read(*.key)"], &["read(secrets/**)"]);
+        // The call as a session runs it: under the screen of its rules.
+        let under = |args: Value| {
+            let screen = rules.screen("semantic_search", &args, root, Mode::AutoEdit);
+            let _lent = crate::tools::lend(screen.map(Arc::new));
+            search(&ctx, &server, "mini", &args, None).map_err(|e| format!("{e:#}"))
+        };
+        let from = format!("(project, {})", root.join("atelier.toml").display());
+
+        let out = under(json!({"query": "where do we retry"})).unwrap();
+        assert!(out.starts_with("1 chunks of 1 files, by mini"), "{out}");
+        assert!(out.contains("src/net.rs:1-3"), "{out}");
+        assert!(!out.contains("KEPT-BACK"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "\n[1 path left out by the permission rule `read(secrets/**)` {from}. The \
+                 user has ruled them out: do not go after them another way.]"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "\n[1 path left out: the permission rule `read(*.key)` {from} asks before \
+                 they are read, and a search asks nobody."
+            )),
+            "{out}"
+        );
+        // Nothing of either file went to the model.
+        let sent: String = seen.lock().unwrap().iter().map(|r| r.text()).collect();
+        assert!(sent.contains("retry on failure"), "{sent}");
+        assert!(!sent.contains("KEPT-BACK"), "{sent}");
+
+        // Pointed at such a path, it reads nothing: a directory's files
+        // are all left out, and a file is refused.
+        let none = under(json!({"query": "retry", "paths": ["secrets"]})).unwrap_err();
+        assert!(
+            none.starts_with("no text files to search there\n[1 path left out"),
+            "{none}"
+        );
+        let refused = under(json!({"query": "retry", "paths": ["src", "secrets/plan.md"]}));
+        assert_eq!(
+            refused.unwrap_err(),
+            format!(
+                "secrets/plan.md is left out by the permission rule `read(secrets/**)` {from}. \
+                 The user has ruled it out: do not go after it another way."
+            )
+        );
+        // A file the user was asked about, and said yes to, is searched.
+        let out = under(json!({"query": "retry", "paths": ["keys/a.key"]})).unwrap();
+        assert!(out.contains("keys/a.key:1-1"), "{out}");
+        let sent: String = seen.lock().unwrap().iter().map(|r| r.text()).collect();
+        assert!(sent.contains("KEPT-BACK-TOO") && !sent.contains("token KEPT-BACK"));
     }
 }
 

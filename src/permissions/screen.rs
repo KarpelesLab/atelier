@@ -354,6 +354,7 @@ impl Screen {
 const READERS: &[&str] = &[
     "symbols",
     "node",
+    "semantic_search",
     "ocr",
     "depth",
     "transcribe",

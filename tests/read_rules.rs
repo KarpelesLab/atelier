@@ -502,6 +502,17 @@ impl Project {
         }
         runs.remove(0)
     }
+
+    /// `atelier permissions check <args>`: its lines.
+    fn check(&self, args: &[&str]) -> Vec<String> {
+        let mut all = vec!["permissions", "check"];
+        all.extend(args);
+        let out = self.run("http://127.0.0.1:9/v1", &all);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "permissions check failed: {stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout.lines().map(str::to_string).collect()
+    }
 }
 
 impl Drop for Project {
@@ -919,3 +930,46 @@ fn a_script_calling_tools_reads_nothing_read_may_not_open() {
 }
 
 // ----------------------------------------------------- `permissions check`
+
+/// **`permissions check` for the tools `read`'s rules reach**: it answers
+/// for `symbols` and a media tool as a session would.
+#[test]
+fn permissions_check_answers_for_the_tools_a_read_rule_reaches() {
+    let project = Project::fixture("check-tools");
+    project.settings(Rules::Deny, "");
+    for (tool, args) in [
+        (
+            "symbols",
+            r#"{"action": "outline", "path": "secrets/conf.rs"}"#,
+        ),
+        ("ocr", r#"{"path": "secrets/scan.png"}"#),
+        ("transcribe", r#"{"path": "secrets/call.mp3"}"#),
+        (
+            "image_edit",
+            r#"{"image": ["a.png", "secrets/b.png"], "prompt": "x"}"#,
+        ),
+        (
+            "semantic_search",
+            r#"{"query": "x", "paths": ["src", "secrets/plan.md"]}"#,
+        ),
+    ] {
+        let lines = project.check(&["--tool", tool, "--args", args]);
+        assert_eq!(lines[0], "decision: deny", "{tool}: {lines:#?}");
+        assert!(lines[1].contains("read(secrets/**)"), "{tool}: {lines:#?}");
+    }
+    // A search from above is not refused: it says what it would leave out.
+    for (tool, args) in [
+        ("symbols", r#"{"action": "search", "query": "x"}"#),
+        ("semantic_search", r#"{"query": "x"}"#),
+    ] {
+        let lines = project.check(&["--tool", tool, "--args", args]);
+        assert_ne!(lines[0], "decision: deny", "{tool}: {lines:#?}");
+        for rule in ["`read(.env*)`", "`read(secrets/**)`"] {
+            let line = format!("leaves out the paths {rule}");
+            assert!(
+                lines.iter().any(|l| l.contains(&line)),
+                "{tool}: {lines:#?}"
+            );
+        }
+    }
+}
