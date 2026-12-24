@@ -1318,6 +1318,154 @@ fn an_order_is_given_before_the_dashboard_leaves() {
     end(&home);
 }
 
+const DOWN: &[u8] = b"\x1b[B";
+
+/// The lines of the input history kept for `root`, oldest first: the file
+/// `input-history.jsonl` of its state directory, in the state that stands
+/// for the user's beside `home`.
+fn entered(home: &Path, root: &Path) -> Vec<String> {
+    let projects = home.with_extension("state").join("atelier/projects");
+    let state = projects.join(root.to_string_lossy().replace('/', "-"));
+    let text = std::fs::read_to_string(state.join("input-history.jsonl")).unwrap_or_default();
+    let texts = text.lines().map(|line| {
+        let entry: Value = serde_json::from_str(line).expect("a JSON line");
+        entry["text"].as_str().expect("its text").to_string()
+    });
+    texts.collect()
+}
+
+/// The order line of the dashboard has a history: Up and Down go through
+/// the orders given from a dashboard, an order that was brought back can
+/// be edited and given again, and another dashboard has them too. They are
+/// kept with the Manager agent — not with the project the dashboard was
+/// started in, and not with what is typed in the agent's conversation.
+#[test]
+fn the_order_line_goes_through_the_orders_given_before() {
+    let mock = model();
+    let home = project("recall");
+    let given = |manager: &Term, turn: u32, order: &str| {
+        manager.wait_for(&format!("Order given to the Manager agent · turn {turn}"));
+        wait_until(&format!("the order {order:?} to reach the model"), || {
+            mock.prompts().iter().any(|p| p.ends_with(order))
+        });
+        wait_until("the Manager agent to be idle", || {
+            agent_row(&mock, &home)["state"] == "idle"
+        });
+    };
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("not running");
+
+    // Nothing was given yet: Up and Down leave the line as it is.
+    manager.keys(b"o");
+    manager.wait_for("Order for the Manager agent");
+    manager.keys(UP);
+    manager.keys(DOWN);
+    manager.line("first order");
+    given(&manager, 1, "first order");
+    manager.keys(b"o");
+    manager.line("second order");
+    given(&manager, 2, "second order");
+
+    // Up is the last order, Up again the one before: edited, and given.
+    manager.keys(b"o");
+    manager.keys(UP);
+    manager.keys(UP);
+    manager.line(" again");
+    given(&manager, 3, "first order again");
+    // Down comes back towards the newest, and past it to what was being
+    // typed, which Up had set aside.
+    manager.keys(b"o");
+    manager.keys(b"typed");
+    manager.keys(UP);
+    manager.keys(UP);
+    manager.keys(DOWN);
+    manager.keys(DOWN);
+    manager.line(" last");
+    given(&manager, 4, "typed last");
+    // An order that is given up (Esc) is no order, and is not kept.
+    let help = |manager: &Term| manager.text().matches("x close  q quit").count();
+    manager.keys(b"o");
+    manager.keys(b"never sent");
+    manager.wait_for("› never sent");
+    let before = help(&manager);
+    manager.keys(b"\x1b");
+    wait_until("the order line to close", || help(&manager) > before);
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+
+    // Kept with the Manager agent, and nowhere else.
+    let orders = ["first order", "second order", "first order again", "typed last"];
+    assert_eq!(entered(&home, &agent_dir(&home).join("orders")), orders);
+    assert!(entered(&home, &home).is_empty());
+    assert!(entered(&home, &agent_dir(&home)).is_empty());
+
+    // Another dashboard, another process: the orders are there.
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("typed last");
+    manager.keys(b"o");
+    manager.keys(UP);
+    manager.keys(UP);
+    manager.line("!");
+    given(&manager, 5, "first order again!");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    assert!(!mock.prompts().iter().any(|p| p.contains("never sent")));
+    assert_eq!(
+        entered(&home, &agent_dir(&home).join("orders")).last().unwrap(),
+        "first order again!"
+    );
+
+    end(&home);
+}
+
+/// A session that is set to end by itself (`[session] idle_exit`) is shown
+/// with the time it has left, while that time is running: on the top line
+/// for the next one to go, and with the selected session. Looking at the
+/// dashboard is not attaching: the time runs on.
+#[test]
+fn the_dashboard_says_when_a_session_will_end_by_itself() {
+    let mock = model();
+    let home = project("ends");
+    configure(&home, "[session]\nidle_exit = \"3d\"\n");
+    let dir = path(&home);
+    let counting = |mock: &Mock| -> usize {
+        let board = board(mock, &home);
+        let rows = board["sessions"].as_array().cloned().unwrap_or_default();
+        let left = rows.iter().filter_map(|row| row["ends_in"].as_u64());
+        left.filter(|secs| (255_600..=259_200).contains(secs)).count()
+    };
+
+    // A background session in the project, and the Manager agent, which
+    // started it: both idle, with nobody attached.
+    let plan = steps(json!([
+        { "tool": "session_start", "arguments": { "directory": dir } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    wait_until("both to be counting", || counting(&mock) == 2);
+
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("  ·  next idle exit in 2d 23h");
+    // The session that is selected, then the Manager agent.
+    let shown = |manager: &Term| {
+        let line = "Ends in   2d 23h if nobody attaches and nothing starts ([session] idle_exit)";
+        manager.text().matches(line).count()
+    };
+    wait_until("the session's time to be shown", || shown(&manager) > 0);
+    let before = shown(&manager);
+    manager.keys(UP);
+    manager.wait_for("directs your sessions");
+    wait_until("the Manager agent's time to be shown", || {
+        shown(&manager) > before
+    });
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    assert_eq!(counting(&mock), 2);
+
+    close_background(&home, &home);
+    end(&home);
+}
+
 /// What the Manager agent asks the operator is among the things that wait
 /// on the dashboard: counted, found by `w`, answered in its conversation.
 #[test]

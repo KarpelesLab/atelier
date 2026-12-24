@@ -23,7 +23,7 @@ mcp`.
 | w | Jump to the next question or approval |
 | Enter | Open the selected session as a [remote](sessions.md#one-session-one-owner) |
 | m | Send a literal prompt, or steer the turn currently in progress |
-| o | Give the [Manager agent](#the-manager-agent) an order, starting it if it is not running |
+| o | Give the [Manager agent](#the-manager-agent) an order, starting it if it is not running. ↑ and ↓ on its line bring back [the orders given before](#the-order-lines-history) |
 | n | Start a background session in a project directory |
 | h | Browse saved conversations for a directory, then press Enter to resume or f to fork |
 | x then y | Close the selected background session if idle |
@@ -35,6 +35,20 @@ is edited with the [keys of a session's prompt](keys.md#the-managers-prompt-line
 and takes a paste as text. Manager
 keeps the target of a message fixed while you type. If the turn you were
 steering ends, delivery fails. Check the session before resending.
+
+A background session that is [set to end by itself](sessions.md#when-it-ends-by-itself)
+(`[session] idle_exit`) is shown with the time it has left, while that
+time is running: the top line names the soonest (`next idle exit in 7h
+12m`), and the selected session has a line of its own —
+
+```text
+ Ends in   7h 12m if nobody attaches and nothing starts ([session] idle_exit)
+```
+
+— as `atelier manager list` prints it. The dashboard does not attach to a
+session to show it, so looking does not start the time again; opening the
+session with Enter does. A session that is working, has a terminal on it or
+waits for an answer is not counting, and shows no time.
 
 ## The Manager agent
 
@@ -62,6 +76,36 @@ running:
 
 An order given while it is in the middle of a turn is added to that turn,
 as steering a session is: it reads the order at its next step.
+
+### The order line's history
+
+On the dashboard's order line, **↑** and **↓** (or Ctrl-P and Ctrl-N) go
+through the orders given from a dashboard, newest first, as they go through
+what you entered at [a session's prompt](keys.md#history). An order that
+was brought back can be edited before it is sent, and ↓ past the newest
+returns to what you were typing. Esc leaves the line and keeps nothing of
+it.
+
+The history is the Manager agent's, not a project's. It is the same
+whichever directory a dashboard was started in, every dashboard reads and
+appends it, and it is apart from what you type in the Manager agent's own
+conversation, which has [a history of its own](keys.md#where-it-is-kept).
+It is kept as a project's is, in a state directory named after `orders` in
+the [Manager agent's directory](#what-it-is):
+
+```
+~/.local/state/atelier/projects/-home-me-.local-state-atelier-manager-orders/input-history.jsonl
+```
+
+for a user whose home is `/home/me`; `$XDG_STATE_HOME` and
+`ATELIER_STATE_DIR` move it with the rest. The file has the format and the
+limits of [a project's](keys.md#where-it-is-kept): the last 1000 entries,
+one line of JSON each, and removing the file clears it. A line that starts
+with a space is not kept, nor the same order twice in a row.
+
+Orders given with `atelier manager order` or typed in the Manager agent's
+conversation are not in it. The dashboard's other lines — a message for one
+session (**m**), a directory (**n**, **h**) — have no history.
 
 ### Its row on the dashboard
 

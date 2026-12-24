@@ -7,6 +7,15 @@
 //! its conversation), and `o` gives it an order on a prompt line, starting
 //! it the first time. An order is given on a thread of its own, so that a
 //! start does not hold the screen.
+//!
+//! The order line has a history ([`Panel::orders`]): Up and Down go
+//! through the orders given from a dashboard, as they go through what was
+//! entered at a session's prompt. It is the module the prompt uses
+//! ([`super::history`]), kept under a directory of the Manager agent's
+//! own ([`ORDERS`]) — not with the project a dashboard happens to be
+//! started in, and not with what is typed in the agent's conversation,
+//! where a line can be a command. The other lines of the dashboard (a
+//! prompt for one session, a directory) keep none.
 
 use std::io::{self, Write};
 use std::sync::mpsc::{self, TryRecvError};
@@ -15,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use super::config::ScreenGuard;
+use super::history::History;
 use super::input::LineEditor;
 use super::term::{self, Event, Key};
 use super::{RawGuard, client, pad_to, truncate_tail_head};
@@ -25,6 +35,11 @@ const REFRESH: Duration = Duration::from_millis(900);
 const ACCENT: &str = "\x1b[1;36m";
 const ATTENTION: &str = "\x1b[1;33m";
 const SELECTED: &str = "\x1b[1;7m";
+
+/// Where the order line's history is kept: the state of this directory
+/// under the Manager agent's (`manager::agent::home`), which is no
+/// project's and no session's.
+const ORDERS: &str = "orders";
 
 struct Saved {
     path: String,
@@ -68,6 +83,9 @@ struct Panel {
     /// The dashboard closes once that order is given.
     leaving: bool,
     focus: Option<u32>,
+    /// The orders given from a dashboard, for the order line's Up and Down
+    /// (see the module docs).
+    orders: History,
 }
 
 impl Panel {
@@ -153,6 +171,11 @@ impl Panel {
             Some(_) => "Order for the Manager agent",
             None => "Order for the Manager agent · it starts now",
         };
+        // (Once: with nowhere to keep it, the history is this dashboard's.)
+        if let Ok(home) = crate::manager::agent::home() {
+            self.orders.bind(&home.join(ORDERS));
+        }
+        self.orders.reset();
         self.draft = Some(Draft {
             label: label.into(),
             purpose: Purpose::Order,
@@ -235,10 +258,19 @@ impl Panel {
 
     fn edit(&mut self, key: Key) {
         let Some(draft) = &mut self.draft else { return };
+        let order = matches!(draft.purpose, Purpose::Order);
         match key {
             Key::Esc | Key::Ctrl('c' | 'd') => {
                 self.draft = None;
+                self.orders.reset();
                 self.note.clear();
+            }
+            // The orders given before, as at a session's prompt.
+            Key::Up | Key::Ctrl('p') if order => {
+                self.orders.older(&mut draft.input);
+            }
+            Key::Down | Key::Ctrl('n') if order => {
+                self.orders.newer(&mut draft.input);
             }
             Key::Char(c) if !c.is_control() => draft.input.insert(c),
             Key::Backspace => draft.input.backspace(),
@@ -255,6 +287,8 @@ impl Panel {
                 let text = draft.input.text();
                 self.note = match draft.purpose {
                     Purpose::Order => {
+                        // As it is on the line, to be had again.
+                        self.orders.add(draft.input.entry());
                         let (tx, rx) = mpsc::channel();
                         let order = text.trim().to_string();
                         std::thread::spawn(move || {
@@ -401,8 +435,14 @@ impl Panel {
         let everyone = || sessions.iter().chain(&self.agent);
         let waiting = everyone().filter(|e| e.waiting()).count();
         let running = everyone().filter(|e| e.state == "working").count();
+        // The next session to end by itself, where one is set to
+        // (`[session] idle_exit`) and that time is running.
+        let ending = match everyone().filter_map(|e| e.ends_in).min() {
+            Some(secs) => format!("  ·  next idle exit in {}", span(secs)),
+            None => String::new(),
+        };
         let summary = format!(
-            " Atelier Manager    {} sessions  ·  {waiting} waiting  ·  {running} working",
+            " Atelier Manager    {} sessions  ·  {waiting} waiting  ·  {running} working{ending}",
             sessions.len()
         );
         line(0, ACCENT, &summary);
@@ -549,6 +589,18 @@ impl Panel {
                     };
                     line(detail + 4, "", &format!(" {label}   {}", entry.reply));
                 }
+                // (A session that waits for an answer is not counting.)
+                if let Some(secs) = entry.ends_in {
+                    line(
+                        detail + 5,
+                        "",
+                        &format!(
+                            " Ends in   {} if nobody attaches and nothing starts \
+                             ([session] idle_exit)",
+                            span(secs)
+                        ),
+                    );
+                }
             }
         } else if self.on_agent {
             if rows >= 14 {
@@ -612,6 +664,11 @@ impl Panel {
         }
         buf
     }
+}
+
+/// `secs` seconds as a glance reads them (see `own::span`).
+fn span(secs: u64) -> String {
+    crate::own::span(Duration::from_secs(secs))
 }
 
 pub(crate) fn run() -> Result<()> {

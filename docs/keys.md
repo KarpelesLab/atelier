@@ -123,7 +123,8 @@ it the next time you press Up.
   [question](#questions-and-approvals), the key that answers an approval,
   what you type to a running command after
   [Ctrl-T](tools.md#a-command-you-can-type-to), and the prompt line of
-  [Atelier Manager](#the-managers-prompt-line).
+  [Atelier Manager](#the-managers-prompt-line) — whose orders have a
+  history of their own, apart from every project's.
 
 The [Manager agent](manager.md)'s conversation has a history of its own,
 kept with its own state, like any session's.
@@ -248,7 +249,9 @@ The line [Atelier Manager](manager.md) opens for a message (**m**), an
 order (**o**) or a directory (**n**, **h**) is edited with the keys of
 [Moving and editing](#moving-and-editing), without Up and Down. It is one
 line: a paste goes into it whole, its line breaks shown as `⏎` and sent as
-line breaks, and never sends it. It has no history and no completion.
+line breaks, and never sends it. It has no completion, and no history but
+the order line's: there, Up and Down (or Ctrl-P and Ctrl-N) go through
+[the orders given from a dashboard](manager.md#the-order-lines-history).
 Outside that line the dashboard acts on single keys, and a paste presses
 none of them.
 
