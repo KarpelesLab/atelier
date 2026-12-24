@@ -1872,6 +1872,25 @@ impl Session {
         &self.cfg
     }
 
+    /// The models of the Claude backend that can be named without asking
+    /// anybody, each with a line about it: what claude listed if `/models`
+    /// asked the process that runs now, else the aliases every version
+    /// takes. Empty with any other backend — Codex has to be asked, and
+    /// what the configuration names for the others is in
+    /// [`models_data`](Self::models_data).
+    pub fn claude_models_known(&self) -> Vec<(String, String)> {
+        if !self.is_claude() {
+            return Vec::new();
+        }
+        let listed = self.claude.as_ref().and_then(Bridge::listed_models);
+        let known = match listed {
+            Some(listed) if !listed.is_empty() => listed.to_vec(),
+            _ => claude::model_aliases(),
+        };
+        let pair = |m: claude::ModelChoice| (m.value, m.description);
+        known.into_iter().map(pair).collect()
+    }
+
     /// Switch the model used for subsequent requests (for `/model`). Targets the
     /// ChatGPT backend's model when signed in, otherwise the configured model.
     /// With the Claude backend, claude is relaunched with `--model` before the

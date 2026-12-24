@@ -2144,7 +2144,7 @@ fn the_mode_is_a_config_option_too() {
     let created = client.new_session(&dir, json!([]));
     let session = client.session.clone();
     let options = created["configOptions"].as_array().expect("options");
-    assert_eq!(options.len(), 1, "{created}");
+    assert_eq!(options.len(), 2, "{created}");
     let option = &options[0];
     assert_eq!(option["id"], "mode");
     assert_eq!(option["category"], "mode");
@@ -2177,10 +2177,10 @@ fn the_mode_is_a_config_option_too() {
     let boolean = json!({"sessionId": session, "configId": "mode", "type": "boolean",
         "value": true});
     client.err("session/set_config_option", boolean, INVALID_PARAMS);
-    let other = json!({"sessionId": session, "configId": "model", "value": "mock"});
+    let other = json!({"sessionId": session, "configId": "effort", "value": "high"});
     let refused = client.err("session/set_config_option", other, INVALID_PARAMS);
     assert!(
-        refused["message"].as_str().unwrap().contains("'model'"),
+        refused["message"].as_str().unwrap().contains("'effort'"),
         "{refused}"
     );
     let elsewhere = json!({"sessionId": "nope", "configId": "mode", "value": "plan"});
@@ -2201,6 +2201,170 @@ fn the_mode_is_a_config_option_too() {
     );
     let told = client.update("config_option_update");
     assert_eq!(told["configOptions"][0]["currentValue"], "auto-edit");
+    assert_eq!(mock.requests(), 0);
+}
+
+/// The values of the configuration option `id`, in the order given, and
+/// the one in use.
+fn choices(options: &Value, id: &str) -> (Vec<String>, String) {
+    let all = options.as_array().expect("config options");
+    let option = all.iter().find(|o| o["id"] == id);
+    let option = option.unwrap_or_else(|| panic!("no option '{id}' in {options}"));
+    let values = option["options"].as_array().expect("its values").iter();
+    let values = values.map(|o| o["value"].as_str().unwrap().to_string());
+    let current = option["currentValue"].as_str().unwrap().to_string();
+    (values.collect(), current)
+}
+
+/// The model is a configuration option as well: the models the
+/// configuration names — the one in use with each variant, the ones the
+/// roles have — offered without a request to anybody. One of them is
+/// switched to with `session/set_config_option`; `/model` still takes any
+/// model at all, and the option follows it.
+#[test]
+fn the_model_is_a_config_option_among_those_the_configuration_names() {
+    let mock = Mock::scripted(|_, _| answer("done"));
+    let dir = unique_dir("models");
+    let config = dir.join(".no-user-config/atelier");
+    std::fs::create_dir_all(&config).unwrap();
+    let settings = "[models]\nsmall = \"tiny\"\nsummary = \"tiny\"\n\
+                    subagent = \"helper#high\"\n\n[variant.careful]\ntemperature = 0.2\n";
+    std::fs::write(config.join("atelier.toml"), settings).unwrap();
+    let mut client = Client::spawn(&mock, &dir, &[]);
+    client.ok("initialize", json!({"protocolVersion": 1}));
+    let created = client.new_session(&dir, json!([]));
+    let session = client.session.clone();
+
+    let option = &created["configOptions"][1];
+    assert_eq!(option["id"], "model");
+    assert_eq!(option["category"], "model");
+    assert_eq!(option["type"], "select");
+    let (values, current) = choices(&created["configOptions"], "model");
+    assert_eq!(current, "mock");
+    let of_mock = ["mock#low", "mock#medium", "mock#high", "mock#careful"];
+    assert_eq!(
+        values,
+        [&["mock", "tiny", "helper#high"][..], &of_mock].concat()
+    );
+    let about = |value: &str| {
+        let listed = option["options"].as_array().unwrap().iter();
+        let found = listed.clone().find(|o| o["value"] == value).unwrap();
+        found["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(about("tiny"), "Configured for: small, summary");
+    assert_eq!(about("helper#high"), "Configured for: subagent");
+    // Nobody was asked which models there are.
+    assert_eq!(mock.requests(), 0);
+
+    // One of them is switched to, and it is the one the next turn is asked of.
+    let set = |value: Value| json!({"sessionId": session, "configId": "model", "value": value});
+    let answered = client.ok("session/set_config_option", set(json!("tiny")));
+    assert_eq!(answered["configOptions"][0]["id"], "mode");
+    let (values, current) = choices(&answered["configOptions"], "model");
+    assert_eq!(current, "tiny");
+    let of_tiny = ["tiny#low", "tiny#medium", "tiny#high", "tiny#careful"];
+    assert_eq!(
+        values,
+        [&["mock", "tiny", "helper#high"][..], &of_tiny].concat()
+    );
+    let prompt = client.prompt("hello");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent: Value = serde_json::from_str(&mock.body(0)).expect("a JSON request");
+    assert_eq!(sent["model"], "tiny");
+
+    // A variant of it is a model of the list too.
+    let answered = client.ok("session/set_config_option", set(json!("tiny#careful")));
+    assert_eq!(
+        choices(&answered["configOptions"], "model").1,
+        "tiny#careful"
+    );
+    let prompt = client.prompt("again");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent: Value = serde_json::from_str(&mock.body(1)).expect("a JSON request");
+    assert_eq!(sent["model"], "tiny");
+    assert_eq!(sent["temperature"], 0.2);
+
+    // What is not offered is refused, and nothing changes.
+    let refused = client.err(
+        "session/set_config_option",
+        set(json!("nope")),
+        INVALID_PARAMS,
+    );
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.contains("/model nope"), "{refused}");
+    client.err("session/set_config_option", set(json!(7)), INVALID_PARAMS);
+
+    // `/model` takes anything, and the option is told what it took.
+    let prompt = client.prompt("/model some/other-model");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let told = client.update("config_option_update");
+    let (values, current) = choices(&told["configOptions"], "model");
+    assert_eq!(current, "some/other-model");
+    assert!(values.contains(&current), "{values:?}");
+    assert!(values.contains(&"mock".to_string()), "{values:?}");
+    assert_eq!(told["configOptions"][0]["id"], "mode");
+
+    // Back to the one the session started with.
+    let answered = client.ok("session/set_config_option", set(json!("mock")));
+    assert_eq!(choices(&answered["configOptions"], "model").1, "mock");
+    let prompt = client.prompt("and again");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent: Value = serde_json::from_str(&mock.body(2)).expect("a JSON request");
+    assert_eq!(sent["model"], "mock");
+    assert_eq!(mock.requests(), 3);
+}
+
+/// With the Claude backend the models offered are the aliases claude
+/// always takes — claude is not started to be asked — and with the Codex
+/// backend, whose models only it can list, the model is no option.
+#[test]
+fn a_cli_backend_offers_the_models_known_without_starting_it() {
+    let mock = Mock::scripted(|_, _| answer("unused"));
+    let open = |name: &str, backend: &str| {
+        let dir = unique_dir(name);
+        let config = dir.join(".no-user-config/atelier");
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = format!("[defaults]\nbackend = \"{backend}\"\n");
+        std::fs::write(config.join("atelier.toml"), settings).unwrap();
+        let mut client = Client::spawn(&mock, &dir, &[]);
+        client.ok("initialize", json!({"protocolVersion": 1}));
+        let created = client.new_session(&dir, json!([]));
+        (client, created, dir)
+    };
+
+    // The model the environment names for the tests (`ATELIER_MODEL`) is
+    // the one chosen, which claude has no alias for: it is listed while it
+    // is the one in use.
+    let (mut client, created, _dir) = open("claude-models", "claude");
+    let (values, current) = choices(&created["configOptions"], "model");
+    assert_eq!(values, ["default", "opus", "sonnet", "haiku", "mock"]);
+    assert_eq!(current, "mock");
+    let session = client.session.clone();
+    let set = json!({"sessionId": session, "configId": "model", "value": "opus"});
+    let answered = client.ok("session/set_config_option", set);
+    let (values, current) = choices(&answered["configOptions"], "model");
+    assert_eq!(values, ["default", "opus", "sonnet", "haiku"]);
+    assert_eq!(current, "opus");
+    // So is any other that `/model` names.
+    let prompt = client.prompt("/model claude-custom-1");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let told = client.update("config_option_update");
+    let (values, current) = choices(&told["configOptions"], "model");
+    assert_eq!(current, "claude-custom-1");
+    assert_eq!(
+        values,
+        ["default", "opus", "sonnet", "haiku", "claude-custom-1"]
+    );
+    client.leave();
+
+    let (client, created, _dir) = open("codex-models", "codex");
+    let options = created["configOptions"].as_array().expect("options");
+    assert_eq!(options.len(), 1, "{created}");
+    assert_eq!(options[0]["id"], "mode");
+    client.leave();
     assert_eq!(mock.requests(), 0);
 }
 

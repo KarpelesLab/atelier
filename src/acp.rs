@@ -192,6 +192,8 @@ enum Job {
     /// `session/set_mode`, or `session/set_config_option` for the mode
     /// (`option`): one change, answered as each of them is.
     SetMode { id: Id, mode: Mode, option: bool },
+    /// `session/set_config_option` for the model: one of those offered.
+    SetModel { id: Id, model: String },
     /// `session/close`: what the session was doing has been stopped.
     Close { id: Id },
     /// stdin ended: the client is gone.
@@ -667,21 +669,34 @@ impl Shared {
                     ..Accepted::default()
                 })
             }
-            // The mode is the one option there is (see `config_options`).
+            // The options there are: the mode and the model (see
+            // `config_options`).
             "session/set_config_option" => {
                 session_named(&state, params)?;
-                match params["configId"].as_str() {
-                    Some("mode") => {}
+                let id = id.clone();
+                let job = match params["configId"].as_str() {
+                    Some("mode") => {
+                        let mode = mode_named(&params["value"], "value")?;
+                        let option = true;
+                        Job::SetMode { id, mode, option }
+                    }
+                    // Which models there are is the session's to say: the
+                    // value is checked where the change is made.
+                    Some("model") => match params["value"].as_str() {
+                        Some(model) => {
+                            let model = model.to_string();
+                            Job::SetModel { id, model }
+                        }
+                        None => return Err(Failure::params("\"value\" must be a string")),
+                    },
                     Some(other) => {
-                        let why = format!("no config option '{other}' (there is: mode)");
+                        let why = format!("no config option '{other}' (there are: mode, model)");
                         return Err(Failure::params(why));
                     }
                     None => return Err(Failure::params("\"configId\" must be a string")),
-                }
-                let mode = mode_named(&params["value"], "value")?;
-                let (id, option) = (id.clone(), true);
+                };
                 Ok(Accepted {
-                    job: Some(Job::SetMode { id, mode, option }),
+                    job: Some(job),
                     ..Accepted::default()
                 })
             }
@@ -965,27 +980,155 @@ fn modes(current: Mode) -> Value {
     json!({ "currentModeId": current.name(), "availableModes": available })
 }
 
-/// The session's configuration options, which is the protocol's newer way
-/// to offer the same modes: one option, a choice among them. Both are
-/// given, and each is told when the other changes the mode.
+/// The session's configuration options: the mode, then the model if the
+/// session has one to offer ([`model_option`]).
 ///
-/// The model is not one of them: `/model` takes any `provider/model#variant`
-/// the providers serve, and which those are is only known by asking each
-/// over the network, which opening a session does not wait for.
-fn config_options(current: Mode) -> Value {
+/// The mode as an option is the protocol's newer way to offer the same
+/// modes: a choice among them. Both are given, and each is told when the
+/// other changes the mode.
+fn config_options(current: &Current) -> Value {
+    let mode = current.session.mode();
     let options: Vec<Value> = Mode::ALL
         .iter()
         .map(|&m| json!({ "value": m.name(), "name": mode_title(m), "description": m.summary() }))
         .collect();
-    json!([{
+    let mut all = vec![json!({
         "id": "mode",
         "name": "Mode",
         "description": "How much runs without asking",
         "category": "mode",
         "type": "select",
-        "currentValue": current.name(),
+        "currentValue": mode.name(),
         "options": options,
-    }])
+    })];
+    all.extend(model_option(&current.session, &current.started_with));
+    Value::from(all)
+}
+
+/// The model as a configuration option: the one in use, among those that
+/// can be named without asking anybody — opening a session does not wait
+/// for the network, nor for a CLI to start.
+///
+/// - With an OpenAI-compatible endpoint: the model the session `started`
+///   with, the models `[models]` gives the other roles, the one in use,
+///   and that one with each known variant and with none.
+/// - Signed in with ChatGPT: the one in use and its variants. The models
+///   of the configuration are on its providers, which is elsewhere.
+/// - With the Claude backend: what claude listed if `/models` has asked
+///   it, else the aliases it always takes, and the one in use.
+/// - With the Codex backend there is no such option: which models it has
+///   is known by asking it only (`/models`).
+///
+/// `/model` takes any model, listed here or not: one that is not is added
+/// to the list for as long as it is the one in use.
+fn model_option(session: &Session, started: &(String, String)) -> Option<Value> {
+    let data = session.models_data(false);
+    let backend = data["backend"].as_str().unwrap_or_default();
+    let mut choices: Vec<(String, String)> = Vec::new();
+    let mut add = |value: &str, about: String| {
+        if !choices.iter().any(|(listed, _)| listed == value) {
+            choices.push((value.to_string(), about));
+        }
+    };
+    let current = match backend {
+        "codex" => return None,
+        "claude" => {
+            for (value, about) in session.claude_models_known() {
+                add(&value, about);
+            }
+            let chosen = match &session.config().backend {
+                crate::config::Backend::Claude { model, .. } => model.clone(),
+                _ => None,
+            };
+            chosen.unwrap_or_else(|| "default".to_string())
+        }
+        _ => {
+            let current = data["current"]["model"].as_str().unwrap_or_default();
+            if backend == "openai" {
+                if started.0 == backend {
+                    add(
+                        &started.1,
+                        "The model this session started with".to_string(),
+                    );
+                }
+                // Each model a role has of its own, with the roles it serves.
+                let roles = data["roles"].as_array().map_or(&[][..], Vec::as_slice);
+                let own = roles
+                    .iter()
+                    .filter(|r| r["own"] == true && r["role"] != "main");
+                let mut served: Vec<(&str, Vec<&str>)> = Vec::new();
+                for role in own {
+                    let (Some(model), Some(name)) = (role["model"].as_str(), role["role"].as_str())
+                    else {
+                        continue;
+                    };
+                    match served.iter_mut().find(|(listed, _)| *listed == model) {
+                        Some((_, names)) => names.push(name),
+                        None => served.push((model, vec![name])),
+                    }
+                }
+                for (model, names) in served {
+                    add(model, format!("Configured for: {}", names.join(", ")));
+                }
+            }
+            // The one in use as each variant addresses it, which is how it
+            // is addressed now unless `/model` gave it a suffix of its own.
+            let cfg = session.config();
+            add(
+                &cfg.with_variant(current, None),
+                "Without a variant".to_string(),
+            );
+            let mut variants = cfg.variant_names();
+            let rank = |name: &str| ["low", "medium", "high"].iter().position(|v| *v == name);
+            variants.sort_by_key(|name| (rank(name).unwrap_or(usize::MAX), *name));
+            for variant in variants {
+                let about = format!("With the variant '{variant}'");
+                add(&cfg.with_variant(current, Some(variant)), about);
+            }
+            current.to_string()
+        }
+    };
+    add(&current, String::new());
+    let options: Vec<Value> = choices
+        .into_iter()
+        .map(|(value, about)| {
+            let mut option = json!({ "value": value, "name": value });
+            if !about.is_empty() {
+                option["description"] = Value::from(about);
+            }
+            option
+        })
+        .collect();
+    Some(json!({
+        "id": "model",
+        "name": "Model",
+        "description": "The model that answers",
+        "category": "model",
+        "type": "select",
+        "currentValue": current,
+        "options": options,
+    }))
+}
+
+/// The backend and the main model of a session, as [`model_option`] wants
+/// them of the session's start.
+fn model_of(session: &Session) -> (String, String) {
+    let data = session.models_data(false);
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    (text(&data["backend"]), text(&data["current"]["model"]))
+}
+
+/// Tell the client the configuration options when they are not the ones it
+/// has: after a command that changed the mode or the model (`/mode`,
+/// `/model`, `/effort`, `/login`), or one that made more models known
+/// (`/models` with the Claude backend).
+fn tell_options(shared: &Shared, current: &mut Current) {
+    let options = config_options(current);
+    if options != current.options {
+        current.options = options.clone();
+        let update = json!({ "sessionUpdate": "config_option_update", "configOptions": options });
+        shared.update(&current.id, update);
+    }
 }
 
 /// The process's session, once a request opened it.
@@ -1000,6 +1143,11 @@ struct Current {
     /// The mode the directory's session started in: the one a later
     /// session in it starts in too (see [`Agent::seat`]).
     started_in: Mode,
+    /// The backend and the main model it started with (see [`model_of`]):
+    /// a model to go back to after `/model` named another.
+    started_with: (String, String),
+    /// The configuration options as last told (see [`tell_options`]).
+    options: Value,
     /// The MCP servers clients have named for the sessions here, by name:
     /// connected once.
     servers: Vec<String>,
@@ -1034,6 +1182,7 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
                 }) => self.open_session(&id, &cwd, servers, saved),
                 Ok(Job::Prompt { id, seq, prompt }) => self.prompt(&id, seq, &prompt),
                 Ok(Job::SetMode { id, mode, option }) => self.set_mode(&id, mode, option),
+                Ok(Job::SetModel { id, model }) => self.set_model(&id, &model),
                 Ok(Job::Close { id }) => {
                     // What it was doing was stopped when the request was
                     // accepted; the prompts it had were answered before
@@ -1063,21 +1212,51 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
             return;
         };
         current.session.set_mode(mode);
+        let options = config_options(current);
+        current.options = options.clone();
         let update = match option {
             true => {
-                let result = json!({ "configOptions": config_options(mode) });
+                let result = json!({ "configOptions": options });
                 self.shared.wire.respond(id, result);
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode.name() })
             }
             false => {
                 self.shared.wire.respond(id, json!({}));
-                json!({
-                    "sessionUpdate": "config_option_update",
-                    "configOptions": config_options(mode),
-                })
+                json!({ "sessionUpdate": "config_option_update", "configOptions": options })
             }
         };
         self.shared.update(&current.id, update);
+    }
+
+    /// `session/set_config_option` for the model: switch to one of the
+    /// models offered, as `/model` does, and answer with every option. A
+    /// model that is not among them is refused — `/model` takes any.
+    fn set_model(&mut self, id: &Id, model: &str) {
+        // Accepted only with a session open (`session_named`).
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        let offered = model_option(&current.session, &current.started_with);
+        let listed = |option: &Value| {
+            let values = option["options"].as_array().map_or(&[][..], Vec::as_slice);
+            values.iter().any(|o| o["value"] == model)
+        };
+        let Some(option) = offered.filter(listed) else {
+            let why = format!(
+                "\"value\": '{model}' is not one of the models offered \
+                 (the prompt `/model {model}` switches to any model)"
+            );
+            self.shared.wire.fail(id, Failure::params(why));
+            return;
+        };
+        if option["currentValue"] != model {
+            current.session.set_model(model);
+        }
+        let options = config_options(current);
+        current.options = options.clone();
+        self.shared
+            .wire
+            .respond(id, json!({ "configOptions": options }));
     }
 
     /// `session/new`, `session/load`, `session/resume`: open the session in
@@ -1142,7 +1321,8 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
             current.title = info.map(|(title, _)| title);
         }
         let mode = current.session.mode();
-        let mut result = json!({ "modes": modes(mode), "configOptions": config_options(mode) });
+        current.options = config_options(&current);
+        let mut result = json!({ "modes": modes(mode), "configOptions": current.options });
         if saved.is_none() {
             result["sessionId"] = Value::from(current.id.clone());
         }
@@ -1195,6 +1375,8 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
         drop(state);
         let current = Current {
             started_in: session.mode(),
+            started_with: model_of(&session),
+            options: Value::Null,
             session,
             id: String::new(),
             root,
@@ -1258,12 +1440,8 @@ impl<F: FnMut() -> anyhow::Result<Session>> Agent<F> {
             let update =
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": now.name() });
             shared.update(&current.id, update);
-            let update = json!({
-                "sessionUpdate": "config_option_update",
-                "configOptions": config_options(now),
-            });
-            shared.update(&current.id, update);
         }
+        tell_options(&shared, current);
         advertise(&shared, current);
         record(&shared, current);
         let (used, _) = current.session.usage();

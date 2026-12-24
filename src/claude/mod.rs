@@ -587,6 +587,12 @@ impl Bridge {
         }
     }
 
+    /// The models claude said it offers, if this process was asked
+    /// ([`models`](Self::models)): known without asking again.
+    pub fn listed_models(&self) -> Option<&[ModelChoice]> {
+        self.models.as_deref()
+    }
+
     /// The models claude offers (`/models`), from its answer to an
     /// `initialize` request — asked once per process; whatever else arrives
     /// meanwhile is rendered as [`pump`](Self::pump) would.
@@ -961,6 +967,16 @@ fn display_name(name: String) -> String {
     name
 }
 
+/// The models every recent claude takes by alias: what can be offered of
+/// its models without asking it.
+pub fn model_aliases() -> Vec<ModelChoice> {
+    let choice = |&(value, description): &(&str, &str)| ModelChoice {
+        value: value.to_string(),
+        description: description.to_string(),
+    };
+    MODEL_ALIASES.iter().map(choice).collect()
+}
+
 /// What `/models` prints under the Claude backend: the models claude offers
 /// (or, when it couldn't be asked, the aliases every version takes), the one
 /// chosen marked `*` — `chosen` is what `--model` was given, `None` for
@@ -972,13 +988,7 @@ pub fn model_listing(
 ) -> Vec<String> {
     let fallback: Vec<ModelChoice>;
     let offered = if offered.is_empty() {
-        fallback = MODEL_ALIASES
-            .iter()
-            .map(|(value, description)| ModelChoice {
-                value: value.to_string(),
-                description: description.to_string(),
-            })
-            .collect();
+        fallback = model_aliases();
         &fallback[..]
     } else {
         offered

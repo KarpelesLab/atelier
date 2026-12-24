@@ -36,7 +36,7 @@ starts the process with.
 > schema by the test suite (`tests/acp.rs`), which plays the editor's part.
 > It has been run against the protocol's own TypeScript client library
 > ([below](#tried-against)), with a model behind it — before the saved
-> sessions, `session/close` and the configuration option were added, which
+> sessions, `session/close` and the configuration options were added, which
 > only the test suite has exercised. **It has not been run in an editor
 > yet**: how Zed or another client lays out what it is sent, and when it
 > lists, loads and closes sessions, is untested. Reports are welcome.
@@ -89,7 +89,7 @@ protocol messages to stdout.
 | `session/prompt` | A turn of the conversation, or a slash command. The response is the [stop reason](#stop-reasons): `end_turn`, `cancelled`, `max_turn_requests`, `max_tokens`, `refusal` |
 | `session/cancel` | Interrupts the running turn (and prompts still queued behind it); they end as `cancelled` |
 | `$/cancel_request` | For a `session/prompt` request: cancels that prompt alone |
-| `session/set_mode`, `session/set_config_option` | Switch the permission mode, the older way and the newer ([below](#permissions-and-modes)) |
+| `session/set_mode`, `session/set_config_option` | Switch the permission mode, the older way and the newer ([below](#permissions-and-modes)); the second also switches [the model](#the-model) |
 | `session/update` | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update`, `usage_update`, `notice`; and `user_message_chunk`, in the conversation `session/load` sends |
 | `session/request_permission` | atelier's approval prompt |
 | `fs/read_text_file`, `fs/write_text_file` | Used by `read`, `write`, `edit`, `multiedit` when the client offers them |
@@ -343,16 +343,44 @@ has, and a client may use either:
 - as **session modes**: `modes` in the answer that opens a session,
   `session/set_mode` to switch, `current_mode_update` when it changed;
 - as a **configuration option**: `configOptions` in the same answer holds
-  one option, `mode` (category `mode`, a `select` among the five),
-  `session/set_config_option` sets it and answers with the option as it
-  then is, `config_option_update` says when it changed.
+  the option `mode` first (category `mode`, a `select` among the five),
+  `session/set_config_option` sets it and answers with every option as it
+  then is, `config_option_update` says when one changed.
 
 The two are kept in step: a switch made one way is told the other way, and
 a switch made with `/mode` is told both ways. A switch sent while a turn
-runs takes effect, and is answered, when that turn ends. `mode` is the only
-option: the model is not one, because `/model` takes any
-`provider/model#variant` the providers serve, and which those are is known
-only by asking each of them — use `/model`.
+runs takes effect, and is answered, when that turn ends.
+
+### The model
+
+The second configuration option is `model` (category `model`, a `select`):
+the model in use, among the models atelier can name **without asking
+anybody** — opening a session waits neither for a provider to list its
+models nor for a CLI to start. Which those are depends on the backend:
+
+| Backend | The models offered |
+|---------|--------------------|
+| An OpenAI-compatible endpoint | The model the session started with; the models [`[models]`](configuration.md#models--a-model-per-role) gives the other roles (`small`, `subagent`, `review`, `summary`), each as addressed there; and the model in use with every [variant](configuration.md#variantname--reasoning-effort-and-sampling) — `low`, `medium`, `high`, then the `[variant.*]` tables — and with none |
+| Signed in with [ChatGPT](chatgpt.md) | The model in use, with every variant and with none. The configuration's other models are on its providers, which ChatGPT is not |
+| [Claude](claude.md) | The aliases claude always takes (`default`, `opus`, `sonnet`, `haiku`), or what claude itself listed once `/models` has asked it; and the model in use if it is none of those |
+| [Codex](codex.md) | No `model` option: only codex can say which models it has, and it is not started to be asked. `/models` lists them, `/model` switches |
+
+Each value is a [model address](configuration.md#addressing-a-model), the
+text `/model` takes; its `name` is the same text. Choosing a variant of the
+model in use is how the reasoning effort is set from the option
+(`/effort` does the same from the prompt).
+
+`session/set_config_option` with `configId: "model"` switches to one of the
+values offered and answers with every option; any other value is refused
+(`-32602`). The switch is `/model`'s: from the next request on, and with
+the Claude backend claude restarts with it before the next message.
+
+**`/model <anything>` keeps working**, sent as a prompt: it takes any
+`provider/model#variant` the providers serve, offered here or not. The
+option follows it — `config_option_update` gives the list again, with that
+model in it for as long as it is the one in use — and likewise follows
+`/effort`, `/login` and `/logout`. A provider's own list of models is
+never among the values: `/models` shows it.
 
 ### Stop reasons
 
@@ -445,7 +473,8 @@ the capability, a paragraph in the answer.
 |---|---|
 | `additionalDirectories` on the requests that open a session | Not advertised; ignored if sent. A session's tools, its permission rules and its sandbox are confined to one directory; a path outside it is approved call by call |
 | `systemPrompt` on the same | Not advertised; ignored if sent. atelier builds its system prompt for every request from the instruction files, the memory notes and the tools, and has no place for a client's addition: put the text in an [instruction file](configuration.md#instruction-files) |
-| A model or a reasoning level as configuration options | `/model` and `/effort` are slash commands: see [Permissions and modes](#permissions-and-modes) |
+| Every model a provider serves as a value of the `model` option; the model as an option with the Codex backend | The option holds what is known without a request: see [The model](#the-model). `/models` lists the rest, `/model` takes any of them |
+| A reasoning level as a configuration option of its own (`thought_level`) | The variants of the model in use are values of the `model` option; `/effort` is the slash command |
 | A `session/set_mode` or `session/set_config_option` that takes effect in the middle of a turn | It waits for the turn to end |
 | `terminal/*` | Never used: see [Files through the editor](#files-through-the-editor) |
 | Typing to a running command | No mechanism in ACP: commands are not interactive (`atelier serve` has [one](protocol.md#typing-to-a-command)) |
@@ -465,7 +494,7 @@ the capability, a paragraph in the answer.
 | `-32700` | A line that is not JSON (answered with a `null` id) |
 | `-32600` | Not a JSON-RPC message; a request before `initialize`; a second `initialize`; a `session/delete` of a session that is open |
 | `-32601` | A method atelier does not implement |
-| `-32602` | Malformed or unsupported parameters: a relative `cwd`, an unknown mode or configuration option, an `audio` block, an `sse` server, a cursor that was not given |
+| `-32602` | Malformed or unsupported parameters: a relative `cwd`, an unknown mode or configuration option, a model that is not among those offered, an `audio` block, an `sse` server, a cursor that was not given |
 | `-32603` | The turn failed (the model's endpoint): the message says how. A session could not be opened: its directory is another atelier's, or the saved conversation is another backend's |
 | `-32002` | A `sessionId` that is not open on this connection, or, for `session/load` and `session/resume`, not saved in that directory (`data.sessionId` repeats it) |
 | `1001` | A session asked for in a directory that has one on this connection (`data.sessionId` is that session's) |
