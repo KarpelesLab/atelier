@@ -40,6 +40,16 @@
 //! note where it stood rather than failing the load or vanishing silently: a
 //! missing include is something the model — and the user — should see.
 //!
+//! # Files the permission rules keep back
+//!
+//! All of this is read with no call of the model's for the permission rules
+//! to decide, and put in front of the model. So the loading holds itself to
+//! `read`'s rules, as the project's and the user's files have them
+//! ([`screen::ambient`]): a file a deny or an ask rule of `read` names — an
+//! import, a file the settings name, a directory's own file — is not
+//! opened, and a note where it would have stood names the rule. Nobody is
+//! asked while instructions load, so an ask rule keeps its files out too.
+//!
 //! # Budget
 //!
 //! The whole block is capped at [`BUDGET_BYTES`]. It is cut exactly there and
@@ -61,9 +71,11 @@
 //!   `FileState` reports each directory once per session).
 
 use super::{ContextItem, ContextProvider};
+use crate::permissions::screen::{self, Screen};
 use crate::settings::Settings;
 use globset::GlobBuilder;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Candidate instruction files, in precedence order. The first one that
 /// exists in a directory wins for that directory.
@@ -182,9 +194,30 @@ struct Loader {
     home: Option<PathBuf>,
     /// The files the settings name.
     extra: InstructionFiles,
+    /// What `read`'s permission rules keep from being loaded (see the
+    /// module docs): set for one loading ([`Loader::at`]).
+    kept: Option<Arc<Screen>>,
 }
 
 impl Loader {
+    /// This loader for one loading in the project at `root`, held to the
+    /// permission rules as they are now.
+    fn at(&self, root: &Path) -> Self {
+        Self {
+            kept: screen::ambient(root).map(Arc::new),
+            ..self.clone()
+        }
+    }
+
+    /// [`read_text`], for a file the permission rules do not keep back.
+    fn read(&self, path: &Path, max_bytes: Option<u64>) -> Result<String, String> {
+        let kept = self.kept.as_ref();
+        match kept.and_then(|kept| kept.refusal(path, "the loading of instructions")) {
+            Some(why) => Err(why),
+            None => read_text(path, max_bytes),
+        }
+    }
+
     /// The locations for this process, from `XDG_CONFIG_HOME` and `HOME`.
     fn from_env(extra: InstructionFiles) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -195,6 +228,7 @@ impl Loader {
             global: config.map(|c| c.join("atelier").join("AGENTS.md")),
             home,
             extra,
+            kept: None,
         }
     }
 
@@ -349,7 +383,7 @@ impl Loader {
                 continue;
             }
             let content = match source {
-                Source::File { path, own } => match read_text(path, None) {
+                Source::File { path, own } => match self.read(path, None) {
                     Ok(text) => self.expand(path, &text, &mut Trail::new(path, *own)),
                     Err(why) => format!("[skipped: {why}]"),
                 },
@@ -431,7 +465,7 @@ impl Loader {
         if !trail.own && !key.starts_with(import_area(&trail.stack[0])) {
             return Err("outside the project".to_string());
         }
-        let text = read_text(&path, Some(BUDGET_BYTES as u64))?;
+        let text = self.read(&path, Some(BUDGET_BYTES as u64))?;
         trail.stack.push(key);
         let content = self.expand(&path, &text, trail);
         trail.stack.pop();
@@ -597,7 +631,8 @@ impl ContextProvider for InstructionsProvider {
     }
 
     fn gather(&self, root: &Path) -> Option<ContextItem> {
-        let body = self.loader.render(&self.loader.applicable(root))?;
+        let loader = self.loader.at(root);
+        let body = loader.render(&loader.applicable(root))?;
         Some(ContextItem::new("project instructions", body, 250).standing())
     }
 }
@@ -610,7 +645,8 @@ impl ContextProvider for InstructionsProvider {
 /// [`InstructionsProvider`]'s, or not this project's at all.
 pub fn nested_instructions(root: &Path, dirs: &[PathBuf]) -> Option<String> {
     // Only the directories' own files are rendered: no settings needed.
-    nested(&Loader::from_env(InstructionFiles::default()), root, dirs)
+    let loader = Loader::from_env(InstructionFiles::default()).at(root);
+    nested(&loader, root, dirs)
 }
 
 /// The instruction files a session at `root` loads up front, least specific
@@ -641,7 +677,8 @@ const REVIEW_SECTION_BYTES: usize = 8 * 1024;
 /// (standing context); this lifts the part addressed to it into its
 /// instructions, where it is not one rule among fifty.
 pub fn review_section(root: &Path) -> Option<String> {
-    review_sections(&Loader::from_env(InstructionFiles::load(root)), root)
+    let loader = Loader::from_env(InstructionFiles::load(root)).at(root);
+    review_sections(&loader, root)
 }
 
 fn review_sections(loader: &Loader, root: &Path) -> Option<String> {
@@ -650,7 +687,7 @@ fn review_sections(loader: &Loader, root: &Path) -> Option<String> {
         let Source::File { path, own } = source else {
             continue;
         };
-        let Ok(text) = read_text(&path, None) else {
+        let Ok(text) = loader.read(&path, None) else {
             continue;
         };
         let text = loader.expand(&path, &text, &mut Trail::new(&path, own));
@@ -926,8 +963,94 @@ mod tests {
                     user: list(user),
                     project: list(project),
                 },
+                kept: None,
             },
         }
+    }
+
+    /// Instructions are loaded with nobody asked and no call to decide: a
+    /// file `read` may not open is not loaded — as an import, as a file
+    /// the settings name, as a directory's own, by a symlink — and a note
+    /// names the rule where it would have stood.
+    #[test]
+    fn a_file_the_permission_rules_keep_back_is_not_loaded() {
+        let dir = temp_dir("kept");
+        let root = dir.join("project");
+        write(
+            &root.join("atelier.toml"),
+            "[permissions]\ndeny = [\"read(secrets/**)\", \"read(.env*)\"]\n\
+             ask = [\"read(*.pem)\"]\n",
+        );
+        write(
+            &root.join("AGENTS.md"),
+            "ROOT rules\n@secrets/key.md\n@docs/open.md\n@door.md\n@ca.pem\n",
+        );
+        write(&root.join("secrets/key.md"), "KEPT-BACK key");
+        write(&root.join("secrets/rules.md"), "KEPT-BACK rules");
+        write(&root.join("secrets/AGENTS.md"), "KEPT-BACK nested");
+        write(&root.join("ca.pem"), "KEPT-BACK pem");
+        write(
+            &root.join("docs/open.md"),
+            "OPEN docs\n@../secrets/key.md\n",
+        );
+        write(&root.join("docs/AGENTS.md"), "DOCS rules");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("secrets/key.md"), root.join("door.md")).unwrap();
+
+        let provider = with_files(&dir, &[], &["secrets/rules.md", "docs/open.md"]);
+        let b = body(&provider, &root);
+        assert!(!b.contains("KEPT-BACK"), "{b}");
+        assert!(b.contains("ROOT rules") && b.contains("OPEN docs"), "{b}");
+        let from = format!("(project, {})", root.join("atelier.toml").display());
+        let denied = format!(
+            "left out by the permission rule `read(secrets/**)` {from}. The user has ruled it \
+             out: do not go after it another way."
+        );
+        // The import, the import of an import, and the file the settings
+        // name.
+        assert!(
+            b.contains(&format!("[import @secrets/key.md skipped: {denied}]")),
+            "{b}"
+        );
+        assert!(
+            b.contains(&format!("[import @../secrets/key.md skipped: {denied}]")),
+            "{b}"
+        );
+        assert!(b.contains(&format!("[skipped: {denied}]")), "{b}");
+        #[cfg(unix)]
+        assert!(
+            b.contains(&format!("[import @door.md skipped: {denied}]")),
+            "{b}"
+        );
+        // Nobody is asked while instructions load.
+        assert!(
+            b.contains(&format!(
+                "[import @ca.pem skipped: left out: the permission rule `read(*.pem)` {from} \
+                 asks before it is read, and the loading of instructions asks nobody. Read it \
+                 with `read` and the user is asked.]"
+            )),
+            "{b}"
+        );
+
+        // A directory's own file, which comes with a tool result.
+        let note = nested_instructions(&root, &[root.join("secrets"), root.join("docs")]);
+        let note = note.unwrap();
+        assert!(
+            note.contains("DOCS rules") && !note.contains("KEPT-BACK"),
+            "{note}"
+        );
+        assert!(note.contains(&format!("[skipped: {denied}]")), "{note}");
+        // And what a reviewer is handed of them.
+        write(&root.join("secrets/rules.md"), "# Review\nKEPT-BACK review");
+        write(&root.join("docs/open.md"), "# Review\nOPEN review");
+        let loader = provider.loader.at(&root);
+        let review = review_sections(&loader, &root).unwrap();
+        assert!(
+            review.contains("OPEN review") && !review.contains("KEPT-BACK"),
+            "{review}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

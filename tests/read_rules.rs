@@ -49,6 +49,8 @@ const CALL: &str = "zq-call-48151623";
 const TODO: &str = "zq-todo-48151623";
 /// `secrets/nb.ipynb`.
 const CELL: &str = "zq-cell-48151623";
+/// `secrets/AGENTS.md`.
+const NESTED: &str = "zq-nested-48151623";
 /// `secrets/doc.pdf`, as its text.
 const PAGE: &str = "ZQPAGE48151623";
 /// A file no rule names: it has to stay visible.
@@ -950,6 +952,60 @@ fn the_todo_list_of_a_turn_quotes_nothing_read_may_not_open() {
         seen.contains("left out by the permission rule `read(secrets/**)`"),
         "{seen}"
     );
+}
+
+/// **An instruction file's `@import`** puts a file into the system prompt.
+#[test]
+fn an_instruction_file_imports_nothing_read_may_not_open() {
+    let project = Project::fixture("import");
+    project.write("AGENTS.md", "Project rules.\n\n@secrets/key.txt\n\n@.env\n");
+    let script = || calls(Vec::new());
+    project.shown(script());
+    let run = project.kept(&script);
+    // The import says why it is not there, and the file is loaded as ever.
+    let seen = run.seen();
+    assert!(seen.contains("import @secrets/key.txt skipped"), "{seen}");
+    assert!(seen.contains("`read(secrets/**)`"), "{seen}");
+    assert!(seen.contains("Project rules."), "{seen}");
+}
+
+/// **An instruction file named in the settings** (`[instructions] files`)
+/// is read like any other, and is not when a rule names it.
+#[test]
+fn an_instruction_file_read_may_not_open_is_not_loaded() {
+    let project = Project::fixture("instructions");
+    project.write("secrets/rules.md", &format!("House rules: {NESTED}\n"));
+    let more = "[instructions]\nfiles = [\"secrets/rules.md\"]\n";
+    let script = || calls(Vec::new());
+    let run = project.turn_with(Rules::None, more, script());
+    assert!(run.seen().contains(NESTED), "this is no way in");
+    for rules in [Rules::Deny, Rules::Ask] {
+        let run = project.turn_with(rules, more, script());
+        assert!(run.leaks().is_empty(), "{rules:?}: {:#?}", run.leaks());
+    }
+}
+
+/// **A directory's own instruction file** comes with the first result of a
+/// call that reads or writes under it — a `write` of a new file there is
+/// enough, and `read`'s rules do not hold a `write`.
+#[test]
+fn a_directorys_instruction_file_read_may_not_open_does_not_come_with_a_result() {
+    let project = Project::fixture("nested");
+    project.write("secrets/AGENTS.md", &format!("In here: {NESTED}\n"));
+    project.write("src/AGENTS.md", &format!("In src: {OPEN}\n"));
+    let script = || {
+        calls(vec![
+            ("ls", json!({"path": "secrets"})),
+            ("write", json!({"path": "secrets/new.txt", "content": "x"})),
+        ])
+    };
+    let run = project.turn(Rules::None, script());
+    assert!(run.seen().contains(NESTED), "this is no way in");
+    project.kept(&script);
+    // A directory no rule names still brings its file.
+    let open = || calls(vec![("read", json!({"path": "src/lib.rs"}))]);
+    let run = project.turn(Rules::Deny, open());
+    assert!(run.seen().contains("In src:"), "{:#?}", run.calls());
 }
 
 // ----------------------------------------------------- `permissions check`
