@@ -2121,9 +2121,11 @@ fn the_manager_agent_s_conversation_has_a_history_of_its_own() {
     idle();
     let host = record(&dir, &agent).unwrap()["pid"].as_u64().unwrap() as u32;
 
-    // Its conversation: Enter on its row.
+    // Its conversation: Enter on its row — once its details are those of
+    // an agent that is running. (One that is not "directs your sessions for
+    // you" too, and Enter does nothing there.)
     term.keys(UP);
-    term.wait_for("directs your sessions");
+    term.wait_for("directs your sessions · o to give it an order");
     term.keys(b"\r");
     term.wait_for("remote control of the session");
     term.wait_screen("its prompt", |screen| {

@@ -759,6 +759,11 @@ fn read_line(r: &mut Renderer, session: &mut Session, turn: u32) -> Result<Idle>
             // typed, here or at a remote, nor behind a screen of this
             // terminal's (a remote at one of its own says it is typing).
             let typing = !r.editor.is_empty() || r.screen.is_some() || remote::typing();
+            // A session that agreed to close while this loop waited starts
+            // nothing more of its own: it ends at the next look.
+            if r.front == Front::Managed && remote::closing() {
+                continue;
+            }
             if let Some(prompt) = session.idle_tick(typing, &mut TuiUi { r: &mut *r }) {
                 return Ok(Idle::Start(prompt));
             }
