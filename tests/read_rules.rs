@@ -1165,6 +1165,36 @@ fn a_background_subagent_is_shown_nothing_read_may_not_open() {
 
 // ----------------------------------------------------- `permissions check`
 
+/// **`bash` is not held by a `read` rule**: `cat .env` is a command, and
+/// `permissions check` says so wherever a `read` deny rule stands beside a
+/// `bash` that runs on the host.
+#[test]
+fn permissions_check_says_that_a_read_rule_does_not_hold_bash() {
+    let project = Project::fixture("check");
+    project.settings(Rules::Deny, "");
+    let lines = project.check(&["--", "cat", ".env"]);
+    let note = lines
+        .iter()
+        .find(|line| line.contains("`read` deny rule"))
+        .unwrap_or_else(|| panic!("no note about `read` rules in {lines:#?}"));
+    assert!(note.contains("bash"), "{note}");
+    assert!(note.contains("sandbox"), "{note}");
+    // Another tool's check does not repeat it, and without a `read` deny
+    // rule there is nothing to say.
+    let lines = project.check(&["--tool", "read", "--args", r#"{"path": ".env"}"#]);
+    assert_eq!(lines[0], "decision: deny", "{lines:#?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("`read` deny rule")),
+        "{lines:#?}"
+    );
+    project.settings(Rules::None, "");
+    let lines = project.check(&["--", "cat", ".env"]);
+    assert!(
+        !lines.iter().any(|line| line.contains("`read` deny rule")),
+        "{lines:#?}"
+    );
+}
+
 /// **`permissions check` for the tools `read`'s rules reach**: it answers
 /// for `symbols` and a media tool as a session would.
 #[test]

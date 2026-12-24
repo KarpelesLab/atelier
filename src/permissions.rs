@@ -1263,6 +1263,44 @@ impl Policy {
         });
         out
     }
+
+    /// What `permissions check` says of a `bash` command that may run while
+    /// a deny rule of `read` is in force: the rule does not hold a
+    /// command, and what does. `None` without such a rule.
+    ///
+    /// A command reads the files it likes — `cat`, an interpreter, a build
+    /// — and no pattern over its text tells every command that would. What
+    /// it can reach is the sandbox's to say: in the guest, the project and
+    /// nothing else of the host (`docs/sandbox.md`).
+    fn commands_read(&self, args: &Value, root: &Path) -> Option<String> {
+        let rules: Vec<String> = (self.deny.iter())
+            .filter(|e| e.rule.names("read"))
+            .filter(|e| !e.rule.pattern.as_deref().is_some_and(json_pattern))
+            .map(|e| format!("`{}`", e.rule.text))
+            .collect();
+        if rules.is_empty() {
+            return None;
+        }
+        let rules = rules.join(", ");
+        let on_host = args.get("sandbox") == Some(&Value::Bool(false));
+        let sandboxed = matches!(crate::sandbox::state(root), crate::sandbox::State::Ready(_));
+        let docs = "docs/permissions.md, \"What a `read` rule covers\"";
+        Some(match sandboxed && !on_host {
+            false => format!(
+                "a `read` deny rule does not hold `bash`: this command runs on the host, \
+                 outside the sandbox, where it can read the files {rules} name{} like any \
+                 file of yours, and no `bash` rule tells every command that would. In the \
+                 sandbox a command has the project and nothing else of your files ({docs})",
+                if rules.contains(", ") { "" } else { "s" }
+            ),
+            true => format!(
+                "a `read` deny rule does not hold `bash`: in the sandbox this command has \
+                 the project, with the files {rules} name{} in it, and nothing else of your \
+                 files ({docs})",
+                if rules.contains(", ") { "" } else { "s" }
+            ),
+        })
+    }
 }
 
 /// The rule "always" saves for one simple command: its first word, or first
@@ -2453,6 +2491,13 @@ fn explain(policy: &Policy, mode: Mode, req: &Request, args: &Value, root: &Path
                 .rules()
                 .map(|rule| format!("  leaves out the paths {rule} names")),
         );
+    }
+    // What a rule of `read` does not keep a command from.
+    if tool == "bash"
+        && matches!(ruling, Ruling::Run | Ruling::Ask)
+        && let Some(note) = policy.commands_read(args, root)
+    {
+        out.push(format!("  {note}"));
     }
     // What plan mode holds against a command the rules cover, and what it
     // takes on the user's word.
@@ -5557,6 +5602,92 @@ mod tests {
         assert_eq!(plan("kubectl get pods"), PlanBash::Runs);
         assert!(matches!(plan("make all"), PlanBash::Writes(_)));
         assert!(matches!(plan("kubectl delete pod x"), PlanBash::Writes(_)));
+    }
+
+    /// A deny rule of `read` does not keep a command from the file, and
+    /// `permissions check` says so for a command that may run — and what
+    /// the sandbox changes — where there is such a rule.
+    #[test]
+    fn check_says_that_a_read_deny_rule_does_not_hold_a_command() {
+        let root = Path::new(ROOT);
+        let run = |p: &Policy, tool: &str, args: Value| {
+            let arguments = args.to_string();
+            let req = Request {
+                tool,
+                arguments: &arguments,
+                needs_approval: tool == "bash",
+                mutates: tool == "bash",
+                hook_allowed: false,
+                hooks: None,
+            };
+            explain(p, Mode::AskEdits, &req, &args, root)
+        };
+        let note = |lines: &[String]| -> Option<String> {
+            let mut notes = lines.iter().filter(|l| l.contains("`read` deny rule"));
+            let note = notes.next().cloned();
+            assert_eq!(notes.count(), 0, "said once: {lines:#?}");
+            note
+        };
+        let p = policy(
+            &["bash(cat *)"],
+            &[],
+            &["read(.env*)", "read(secrets/**)", "grep(*.pem)"],
+        );
+        let cat = json!({"command": "cat .env"});
+        let docs = "(docs/permissions.md, \"What a `read` rule covers\")";
+        // On the host: allowed by a rule, or asked about.
+        let host = format!(
+            "  a `read` deny rule does not hold `bash`: this command runs on the host, outside \
+             the sandbox, where it can read the files `read(.env*)`, `read(secrets/**)` name \
+             like any file of yours, and no `bash` rule tells every command that would. In the \
+             sandbox a command has the project and nothing else of your files {docs}"
+        );
+        let lines = run(&p, "bash", cat.clone());
+        assert_eq!(lines[0], "decision: allow");
+        assert_eq!(note(&lines), Some(host.clone()));
+        let lines = run(&p, "bash", json!({"command": "make"}));
+        assert_eq!(lines[0], "decision: ask");
+        assert_eq!(note(&lines), Some(host.clone()));
+        // In the sandbox: the project is still the command's to read.
+        {
+            let _reset =
+                crate::sandbox::testing::set(crate::sandbox::State::Ready(crate::sandbox::Setup {
+                    rootfs: PathBuf::from("/nonexistent/rootfs"),
+                    image: false,
+                    memory_mb: 64,
+                    interp: false,
+                    network: Vec::new(),
+                    helper: None,
+                    notes: Vec::new(),
+                }));
+            assert_eq!(
+                note(&run(&p, "bash", cat.clone())),
+                Some(format!(
+                    "  a `read` deny rule does not hold `bash`: in the sandbox this command has \
+                     the project, with the files `read(.env*)`, `read(secrets/**)` name in it, \
+                     and nothing else of your files {docs}"
+                ))
+            );
+            // Asked to run on the host, it is a command on the host.
+            let out = json!({"command": "cat .env", "sandbox": false});
+            assert_eq!(note(&run(&p, "bash", out)), Some(host.clone()));
+        }
+        // One rule names its files.
+        let one = policy(&[], &[], &["read(.env*)"]);
+        let said = note(&run(&one, "bash", cat.clone())).unwrap();
+        assert!(
+            said.contains("the files `read(.env*)` names like any file"),
+            "{said}"
+        );
+        // Nothing to say: a command that does not run, another tool, and
+        // no deny rule of `read` (an ask rule, or another tool's deny).
+        let refused = policy(&[], &[], &["read(.env*)", "bash(cat *)"]);
+        let lines = run(&refused, "bash", cat.clone());
+        assert_eq!((lines[0].as_str(), note(&lines)), ("decision: deny", None));
+        assert_eq!(note(&run(&p, "read", json!({"path": ".env"}))), None);
+        assert_eq!(note(&run(&p, "grep", json!({"pattern": "x"}))), None);
+        let asks = policy(&[], &["read(.env*)"], &["grep(*.pem)", "write(.env*)"]);
+        assert_eq!(note(&run(&asks, "bash", cat)), None);
     }
 
     #[test]
