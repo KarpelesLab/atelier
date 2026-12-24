@@ -40,9 +40,14 @@
 //! test's sessions and of its coordinator are bound in a directory beside
 //! the project ([`dir`] with `.run` for an extension). So the process's
 //! directory is named after the pid alone, and [`dir`] cuts its label to
-//! [`LABEL`] bytes: with `TMPDIR=/tmp` the longest path the tests bind,
+//! [`LABEL`] bytes. With `TMPDIR=/tmp` the longest such path there can be,
 //! `/tmp/atelier-tests/<pid>/<label>-<n>.run/atelier/session-<pid>.sock`,
-//! is 77 bytes, which leaves a `TMPDIR` 23 bytes longer its room.
+//! is 77 bytes, and the longest a run binds is 67: a `TMPDIR` some twenty
+//! bytes longer (CI's is 25 bytes) still fits. Past a hundred bytes the
+//! program binds through a handle on the directory (`coord::short_socket`),
+//! which is how the relay sockets of the Claude and Codex backends, deep in
+//! a test's runtime directory, are reached; what a test connects to by
+//! itself has to fit as it is.
 //!
 //! This one file is the unit tests' module too (`crate::testdir`, see
 //! `src/lib.rs`), so the library's tests and the tests in `tests/` share

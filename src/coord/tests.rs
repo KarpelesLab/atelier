@@ -21,7 +21,8 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let dir = crate::testdir::root().join(format!("atl-coord-{name}-{}", std::process::id()));
+        // Short: the coordinator's socket is bound in it, by its path.
+        let dir = crate::testdir::root().join(format!("coord-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }

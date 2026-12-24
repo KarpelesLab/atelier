@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn missing_query_errors() {
-        let root = crate::testdir::root();
+        let root = crate::testdir::root().to_path_buf();
         let mut fstate = crate::tools::FileState::new();
         let mut ctx = ToolCtx {
             project_root: &root,

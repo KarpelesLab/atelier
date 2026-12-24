@@ -4239,8 +4239,7 @@ mod tests {
         pub(super) fn start(name: &str) -> Self {
             // scratch_session(name) clears its project before each test.
             // Keep the live coordinator socket outside that directory.
-            let dir =
-                crate::testdir::root().join(format!("atl-peers-{name}-{}", std::process::id()));
+            let dir = crate::testdir::root().join(format!("peers-{name}"));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = coord::daemon::Config {
                 dir: dir.clone(),

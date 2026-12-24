@@ -88,13 +88,12 @@ fn run(role: &str, tmpdir: &Path) -> (Output, PathBuf) {
 fn waiting(tmpdir: &Path) -> (Child, PathBuf, BufReader<ChildStdout>) {
     let mut child = spawn("wait", tmpdir);
     let mut said = BufReader::new(child.stdout.take().unwrap());
-    loop {
-        let mut line = String::new();
+    let mut line = String::new();
+    while !line.contains("root=") {
+        line.clear();
         assert_ne!(said.read_line(&mut line).unwrap(), 0, "the child ended");
-        if line.contains("root=") {
-            return (child, root_of(&line), said);
-        }
     }
+    (child, root_of(&line), said)
 }
 
 /// Everything in `dir`, by name.
