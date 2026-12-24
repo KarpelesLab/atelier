@@ -45,6 +45,8 @@ const KEY: &str = "zq-key-48151623";
 const CODE: &str = "zq-code-48151623";
 /// `secrets/conf.rs`: an argument of a call.
 const CALL: &str = "zq-call-48151623";
+/// `secrets/notes.rs`: a `TODO` comment.
+const TODO: &str = "zq-todo-48151623";
 /// `secrets/nb.ipynb`.
 const CELL: &str = "zq-cell-48151623";
 /// `secrets/doc.pdf`, as its text.
@@ -927,6 +929,27 @@ fn a_script_calling_tools_reads_nothing_read_may_not_open() {
     };
     project.shown(script());
     project.kept(&script);
+}
+
+// ------------------------------------------------- what is gathered unasked
+
+/// **The open-TODOs list** is gathered before a turn with no tool call,
+/// and quotes the lines it finds.
+#[test]
+fn the_todo_list_of_a_turn_quotes_nothing_read_may_not_open() {
+    let project = Project::fixture("todos");
+    project.write("secrets/notes.rs", &format!("// TODO: rotate {TODO}\n"));
+    project.write("src/notes.rs", "// TODO: say hello twice\n");
+    let script = || calls(Vec::new());
+    project.shown(script());
+    let run = project.kept(&script);
+    // The rest of the list is as ever, and says what was left out.
+    let seen = run.seen();
+    assert!(seen.contains("say hello twice"), "{seen}");
+    assert!(
+        seen.contains("left out by the permission rule `read(secrets/**)`"),
+        "{seen}"
+    );
 }
 
 // ----------------------------------------------------- `permissions check`
