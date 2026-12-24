@@ -692,7 +692,9 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
         "/mcp" => dispatch_mcp(session, &args, ui),
         "/permissions" => {
             let rules = session.trust.permissions(&session.settings.permissions);
-            let policy = crate::permissions::Policy::load(&rules);
+            // With the project's `[plan] reads`, as a call is decided.
+            let reads = session.trust.plan_reads(&session.settings.plan.reads);
+            let policy = crate::permissions::Policy::load(&rules).vouching(&reads);
             for line in policy.listing(&session.root) {
                 ui.info(&line);
             }

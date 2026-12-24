@@ -728,7 +728,13 @@ rule:     none — `web_fetch` asks by default
 ```
 
 `/permissions` in a session lists the rules in force, by source, and says
-whether the [approval reviewer](#the-approval-reviewer) is on.
+whether the [approval reviewer](#the-approval-reviewer) is on. Where
+[`[plan] reads`](#commands-you-vouch-for-plan-reads) has entries in force it
+lists them too, each with the file it is from, as `permissions check` does:
+
+```
+plan mode: taken to only read, besides what atelier knows to ([plan] reads): `kubectl get *` (user), `terraform show *` (project)
+```
 
 ## The approval reviewer
 

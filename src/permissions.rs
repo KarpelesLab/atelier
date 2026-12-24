@@ -1257,6 +1257,14 @@ impl Policy {
             }
         }
         out.extend(self.problems.iter().map(|p| format!("  ! {p}")));
+        // What plan mode takes on the user's word: not rules, and in force
+        // like them.
+        if !self.reads.is_empty() {
+            out.push(format!(
+                "plan mode: taken to only read, besides what atelier knows to ([plan] reads): {}",
+                self.reads_listed()
+            ));
+        }
         out.push(match self.reviewer() {
             Some(setup) => setup.describe(root),
             None => "approval reviewer: off".to_string(),
@@ -5602,6 +5610,31 @@ mod tests {
         assert_eq!(plan("kubectl get pods"), PlanBash::Runs);
         assert!(matches!(plan("make all"), PlanBash::Writes(_)));
         assert!(matches!(plan("kubectl delete pod x"), PlanBash::Writes(_)));
+    }
+
+    /// `/permissions` says what `[plan] reads` has in force, as `permissions
+    /// check` does: the user's entries and the project's, each with where
+    /// it is from.
+    #[test]
+    fn the_listing_says_what_plan_mode_takes_on_the_users_word() {
+        let root = Path::new(ROOT);
+        let mut p = policy(&["bash(kubectl *)"], &[], &[]);
+        assert!(!p.listing(root).join("\n").contains("[plan] reads"));
+        p.vouch(&["kubectl get *".to_string()], Source::User);
+        let p = p.vouching(&["terraform show *".to_string(), "*".to_string()]);
+        let lines = p.listing(root);
+        let at = |needle: &str| {
+            let found = lines.iter().position(|line| line.starts_with(needle));
+            found.unwrap_or_else(|| panic!("no line starts with {needle:?}: {lines:#?}"))
+        };
+        assert_eq!(
+            lines[at("plan mode:")],
+            "plan mode: taken to only read, besides what atelier knows to ([plan] reads): \
+             `kubectl get *` (user), `terraform show *` (project)"
+        );
+        // After the rules and what is wrong with them, before the reviewer.
+        assert!(at("  ! ignored `[plan] reads` entry `*`") < at("plan mode:"));
+        assert!(at("plan mode:") < at("approval reviewer:"));
     }
 
     /// A deny rule of `read` does not keep a command from the file, and
