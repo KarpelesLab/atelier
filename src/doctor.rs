@@ -901,7 +901,7 @@ mod tests {
     /// session reports it — and is not counted among the usable ones.
     #[test]
     fn an_agent_whose_effort_names_no_variant_is_reported() {
-        let base = std::env::temp_dir().join(format!("atl-doctor-effort-{}", std::process::id()));
+        let base = crate::testdir::root().join(format!("atl-doctor-effort-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         struct Cleared(std::path::PathBuf);
         impl Drop for Cleared {

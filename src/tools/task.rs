@@ -278,7 +278,7 @@ mod tests {
     /// description or among the names a call may give.
     #[test]
     fn an_agent_whose_effort_names_no_variant_is_not_offered() {
-        let base = std::env::temp_dir().join(format!("atl-task-effort-{}", std::process::id()));
+        let base = crate::testdir::root().join(format!("atl-task-effort-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         struct Cleared(PathBuf);
         impl Drop for Cleared {

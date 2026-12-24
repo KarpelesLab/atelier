@@ -1238,7 +1238,7 @@ mod imp {
         #[test]
         fn an_owner_looks_for_a_coordinator_as_soon_as_there_is_somewhere_to_find_one() {
             let home = Gone(
-                std::env::temp_dir().join(format!("atelier-own-place-{}", std::process::id())),
+                crate::testdir::root().join(format!("atelier-own-place-{}", std::process::id())),
             );
             let _ = std::fs::remove_dir_all(&home.0);
             let dir = home.0.join("atelier");

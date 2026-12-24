@@ -528,7 +528,7 @@ mod tests {
     /// anything else is no version.
     #[test]
     fn the_installed_program_is_asked_its_version() {
-        let dir = std::env::temp_dir().join(format!("atelier-version-{}", std::process::id()));
+        let dir = crate::testdir::root().join(format!("atelier-version-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = |name: &str, body: &str| {
             use std::os::unix::fs::PermissionsExt;

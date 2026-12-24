@@ -59,7 +59,7 @@ fn spawn(role: &str, tmpdir: &Path) -> Child {
         .args(["--exact", "child", "--nocapture", "--test-threads=1"])
         .env(ROLE, role)
         .env("TMPDIR", tmpdir)
-        .env_remove("ATELIER_TESTS_KEEP")
+        .env_remove("ATELIER_TEST_KEEP")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -164,7 +164,7 @@ fn the_next_process_removes_what_a_killed_one_left() {
     assert_eq!(entries(&parent), ["someone-elses"]);
 }
 
-/// `ATELIER_TESTS_KEEP=1` leaves the directory to be looked at; the next
+/// `ATELIER_TEST_KEEP=1` leaves the directory to be looked at; the next
 /// run takes it away.
 #[cfg(target_os = "linux")]
 #[test]
@@ -174,7 +174,7 @@ fn a_kept_directory_stays_until_the_next_run() {
         .args(["--exact", "child", "--nocapture", "--test-threads=1"])
         .env(ROLE, "pass")
         .env("TMPDIR", &tmpdir)
-        .env("ATELIER_TESTS_KEEP", "1")
+        .env("ATELIER_TEST_KEEP", "1")
         .output()
         .unwrap();
     assert!(child.status.success(), "{child:?}");

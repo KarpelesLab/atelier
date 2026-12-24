@@ -445,7 +445,9 @@ fn end_ateliers_in(dir: &Path) {
     while left.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    remove_left_by(&left);
+    // (What a killed atelier had no chance to remove — the directory of the
+    // socket a Claude or Codex CLI calls tools through — is in the
+    // directory of its sockets, beside the project, and goes with it.)
     // What a killed atelier had started in a process group of its own — a
     // command of the `bash` tool waiting for a file, a stand-in CLI — and
     // which would wait for good in a test that failed before the file.
@@ -476,24 +478,6 @@ fn left_in(dir: &Path) -> Vec<u32> {
         }
     }
     found
-}
-
-/// Remove what the ateliers `pids`, killed, had no chance to remove from
-/// the temp directory: the directory of the socket a Claude or Codex CLI
-/// calls tools through, `atelier-<the session's pid>-<a token>`.
-fn remove_left_by(pids: &[u32]) {
-    let theirs: Vec<String> = pids.iter().map(|pid| format!("atelier-{pid}-")).collect();
-    for entry in std::fs::read_dir(std::env::temp_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if theirs.iter().any(|prefix| name.starts_with(prefix)) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 // ------------------------------------------------- a process on pipes
@@ -614,7 +598,6 @@ impl Drop for Piped {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        remove_left_by(&[self.child.id()]);
     }
 }
 
@@ -806,7 +789,6 @@ impl Drop for Term {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        remove_left_by(&[self.child.id()]);
     }
 }
 

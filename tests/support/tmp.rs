@@ -31,8 +31,10 @@
 //!   start is not its owner. Where there is no `/proc` to read that from, a
 //!   directory is taken away once it is a day old.
 //!
-//! `ATELIER_TESTS_KEEP=1` leaves a process's directory in place when it
-//! exits, to look at what a failed test left; the next run removes it.
+//! `ATELIER_TEST_KEEP=1` leaves a process's directory in place when it
+//! exits, to look at what a failed test left; the next run removes it. (It
+//! is also what keeps the guards some tests have, which remove a test's
+//! directories as the test ends, from doing so.)
 //!
 //! # Names are short
 //!
@@ -77,7 +79,7 @@ const PARENT: &str = "atelier-tests";
 const OWNER: &str = ".owner";
 
 /// Leaves a process's directory in place when it exits.
-const KEEP: &str = "ATELIER_TESTS_KEEP";
+const KEEP: &str = "ATELIER_TEST_KEEP";
 
 /// The most bytes of its label a directory of [`dir`] is named with.
 pub const LABEL: usize = 12;
@@ -284,7 +286,7 @@ fn at_exit(root: &Path) {
                 return;
             };
             // Not in a process forked from the one that made it.
-            if *pid != std::process::id() || std::env::var_os(KEEP).is_some_and(|v| v == "1") {
+            if *pid != std::process::id() || std::env::var_os(KEEP).is_some() {
                 return;
             }
             remove(root);

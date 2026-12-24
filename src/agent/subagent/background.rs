@@ -914,7 +914,7 @@ mod tests {
     /// refusal for want of somebody to ask, an allow lets the call run.
     #[test]
     fn in_a_worktree_the_rules_hold_for_the_file_there_and_for_the_projects() {
-        let base = std::env::temp_dir().join(format!("atl-bg-place-{}", std::process::id()));
+        let base = crate::testdir::root().join(format!("atl-bg-place-{}", std::process::id()));
         let (project, worktree) = (base.join("project"), base.join("state/worktrees/agent-1"));
         let (p, w) = (project.display(), worktree.display());
         let decide = |allow: &[&str], ask: &[&str], deny: &[&str], tool: &str, path: &str| {
