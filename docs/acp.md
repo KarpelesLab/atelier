@@ -347,13 +347,24 @@ only by asking each of them — use `/model`.
 | `end_turn` | The turn ended, or the prompt was a slash command that ran |
 | `cancelled` | `session/cancel`, `$/cancel_request` or `session/close` stopped it |
 | `max_turn_requests` | `--max-turns` was reached |
-| `max_tokens` | The model stopped at its output limit in the middle of the turn's last answer (`finish_reason` `length`). The answer is kept as far as it got, marked as cut for the model. Not with the Claude or the Codex backend, whose answers atelier does not keep |
-| `refusal` | A `user_prompt` [hook](hooks.md) blocked the prompt. It is not part of the conversation, which is what the protocol means by this reason; the hook's reason is a `notice`, or a paragraph of the answer for a client that shows no notices |
+| `max_tokens` | The model stopped at its output limit in the middle of the turn's last answer. The answer is kept as far as it got, marked as cut for the model |
+| `refusal` | Either of two things. A `user_prompt` [hook](hooks.md) blocked the prompt: it is not part of the conversation, which is what the protocol means by this reason; the hook's reason is a `notice`, or a paragraph of the answer for a client that shows no notices. Or the provider's content filter stopped the turn's last answer, or the model gave a refusal for an answer: **that turn stays in the conversation**, prompt and answer, and the next prompt is sent with it |
 
-A provider's content filter ending an answer is not told apart from the end
-of a turn (and that turn stays in the conversation). Any other failure —
-the model's endpoint, a budget that is used up — is the request's error
-(`-32603`), with the reason as its message.
+The reason is the one the model's provider gave for the answer the turn
+ended on, carried as data — nothing in the text of an answer changes it.
+The finish reason `length` (also `max_tokens`, `max_output_tokens`) is
+`max_tokens`; `content_filter`, and an answer the model sent as a refusal,
+are `refusal`; anything else is `end_turn`. With the [Claude
+backend](claude.md) it is the `stop_reason` claude reports for the turn.
+The [Codex backend](codex.md) says only that a turn completed: `end_turn`.
+
+The protocol describes `refusal` as a turn whose prompt will not be in the
+next request. That holds for a prompt a hook blocked and not for an answer
+the provider or the model cut: atelier does not take a turn out of a
+conversation on its own.
+
+Any other failure — the model's endpoint, a budget that is used up — is
+the request's error (`-32603`), with the reason as its message.
 
 ### Files through the editor
 
@@ -429,7 +440,7 @@ the capability, a paragraph in the answer.
 | The `sse` MCP transport | Not advertised; refused. atelier's MCP client speaks stdio and [Streamable HTTP](mcp.md#the-streamable-http-transport-in-detail) |
 | Compaction updates (`compaction_update`, `compaction_summary_chunk`) | Not sent. Compaction reports as text, and a loaded conversation gives the summary as a message |
 | `messageId` on live chunks | Only the messages `session/load` replays carry one |
-| The stop reason `refusal` for a provider's content filter | See [Stop reasons](#stop-reasons) |
+| Taking a refused turn out of the conversation | A turn that ends as `refusal` because of the provider's filter or the model stays in it: see [Stop reasons](#stop-reasons) |
 | Giving up the first session's directory before the client goes | See [Closing a session](#closing-a-session) |
 | What the schema marks unstable (`session/fork`, `session/archive`, …) and the methods newer than schema 1.31.0 (`session/options`, `session/set_title`) | Not implemented: `-32601` |
 

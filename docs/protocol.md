@@ -1081,6 +1081,7 @@ stops at a prompt, the model learns that nobody could answer it.
 |-------|---------|
 | `status` | `completed`, `interrupted` (`turn/interrupt`), `max_turns` (the `max_turns` cap ran out), or `error` |
 | `error` | What went wrong, for `error` and `max_turns` |
+| `stop_reason` | Why the turn ended, when the session knows: see below. Absent when it does not |
 | `steps` | Model requests the turn took |
 | `duration_ms` | Wall time |
 | `usage.context_tokens` | Context size of the last request |
@@ -1090,6 +1091,34 @@ stops at a prompt, the model learns that nobody could answer it.
 By the time the client reads `turn/ended` the session is idle: the next
 `turn/start` can follow immediately. A turn that ends in `error` or
 `max_turns` leaves the conversation intact; another turn can continue it.
+
+`status` says how the turn went; `stop_reason` says what ended it. A
+`completed` turn is not always a whole answer: the model may have run into
+its output limit, or the provider may have stopped it.
+
+| `stop_reason` | `status` | What ended the turn |
+|---------------|----------|---------------------|
+| `end_turn` | `completed` | The model finished its answer |
+| `max_tokens` | `completed` | The model's output limit cut the turn's last answer short. What there was of it is in the conversation, marked as cut for the model |
+| `refusal` | `completed` | The provider's content filter stopped the turn's last answer, or the model gave a refusal for an answer. The prompt and what was answered stay in the conversation |
+| `refusal` | `error` | A `user_prompt` [hook](hooks.md) blocked the prompt, which is not in the conversation; `error` has the hook's reason |
+| `max_turn_requests` | `max_turns` | The `max_turns` cap ran out |
+| `cancelled` | `interrupted` | `turn/interrupt` |
+| absent | `error` | Anything else that failed: `error` says what |
+
+The reason is the one the model's provider gave for the answer the turn
+ended on — the finish reason `length` (also `max_tokens`,
+`max_output_tokens`) is `max_tokens`; `content_filter`, and an answer sent
+as a refusal, are `refusal`; anything else is `end_turn` — and never
+something read from the answer's text. With the [Claude backend](claude.md)
+it is the `stop_reason` claude reports for the turn, under the same names.
+The [Codex backend](codex.md) says only that a turn completed, which is
+`end_turn`. A turn that ends as `max_tokens`, or as `refusal` with the
+status `completed`, also sends an `event/notice` saying so, for the user.
+
+The names are the [Agent Client Protocol](acp.md#stop-reasons)'s. The
+field was added after the first release of the protocol: a client must not
+count on it being there.
 
 ### `event/file_change`
 

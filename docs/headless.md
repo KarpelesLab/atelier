@@ -106,6 +106,7 @@ The last event of each prompt in `stream-json`, and the whole output in
 | `is_error` | `true` for every subtype but `success` |
 | `result` | The final answer: the text the model wrote after its last tool call (what it says before calling a tool is commentary; the `text` events carry all of it). When the agent was sent back to work after answering (a `turn_end` hook, a goal), the answer it ended on. May be empty or partial when `is_error` |
 | `error` | Present when `is_error`: what went wrong |
+| `stop_reason` | Why the prompt's last turn ended, when the session knows ([below](#why-a-turn-ended)); absent when it does not |
 | `structured` | Present with `--output-schema`, on success: the answer as a JSON value |
 | `num_steps` | Model requests the prompt took: one per batch of tool calls, plus the final answer |
 | `duration_ms` | Wall-clock time of the prompt |
@@ -114,6 +115,32 @@ The last event of each prompt in `stream-json`, and the whole output in
 | `approvals` | Present when a tool call needed approval since the previous `result`: what was decided about each, in order — the fields of the [`approval`](#events-stream-json) events, without `type`. In `json` this is where they are; in `stream-json` they have also been sent as events |
 
 Usage numbers are 0 when the endpoint doesn't report usage.
+
+### Why a turn ended
+
+`subtype` says how the prompt went; `stop_reason` says what ended its last
+turn. A `success` is not always a whole answer: check `stop_reason` when
+that matters.
+
+| `stop_reason` | What ended the turn |
+|---------------|---------------------|
+| `end_turn` | The model finished its answer |
+| `max_tokens` | The model's output limit cut the last answer short: `result` is what there was of it |
+| `refusal` | The provider's content filter stopped the last answer, or the model gave a refusal for an answer (`subtype` is then `success`, and `result` what was written). Also a prompt that a `user_prompt` [hook](hooks.md) blocked (`subtype` `error`, with the hook's reason in `error`) |
+| `max_turn_requests` | `--max-turns` ran out (`subtype` `max_turns`) |
+
+It is absent when the prompt failed for any other reason, and when it
+ended before a turn started (`input_error`). The reason is the finish
+reason the model's provider gave for that answer, carried as it is — never
+something read from the text: `length` (also `max_tokens`,
+`max_output_tokens`) is `max_tokens`; `content_filter`, and an answer sent
+as a refusal, are `refusal`; anything else is `end_turn`. With `--goal`,
+`--output-schema` or a `turn_end` hook sending the agent back to work, it
+is the reason of the turn the prompt ended on.
+
+A turn that ends as `max_tokens`, or as `refusal` with an answer, is also
+said in a line: a `notice` event in `stream-json`, standard error
+otherwise.
 
 ### Background agents at the end of a run
 
@@ -465,6 +492,8 @@ The initial model label is `ATELIER_MODEL` or `codex`. The result's
 rounds as a fallback on capped turns and a minimum of one per started
 turn. Output token counts cover the prompt. Atelier checks
 `--output-schema` itself and asks Codex to judge `--goal` in the thread.
+Codex says that a turn completed and not why the model stopped, so
+`stop_reason` is `end_turn` for every turn that did.
 
 ## With the Claude backend
 
@@ -477,6 +506,8 @@ When [Claude Code](claude.md) is selected, the same flags apply with a few diffe
   actual model when it starts, at the first prompt.
 - `num_steps` counts the assistant messages claude reported, and
   `usage.context_tokens` its input tokens at the last one.
+- `stop_reason` is the one claude reports for the turn (`end_turn`,
+  `max_tokens`, `refusal`), absent when it reports none.
 - `--output-schema` works the same way (prompt, extract, validate, retry);
   claude's own `--json-schema` is not used.
 - `--goal` applies, but the judge is claude itself, asked in the
