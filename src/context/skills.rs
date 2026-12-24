@@ -45,7 +45,12 @@ impl ContextProvider for SkillsProvider {
     }
 
     fn gather(&self, root: &Path) -> Option<ContextItem> {
+        // A description is quoted from the skill's `SKILL.md` with no call
+        // for the permission rules to decide: not when `read` may not open
+        // that file.
+        let kept = crate::permissions::screen::ambient(root);
         let skills = crate::skills::discover(root, &self.global).skills;
+        let skills = crate::tools::skill::open(skills, kept.as_ref());
         if skills.is_empty() {
             return None;
         }
@@ -73,6 +78,7 @@ impl ContextProvider for SkillsProvider {
                 skills.len() - shown
             ));
         }
+        let body = crate::tools::with_left_out(body, kept.as_ref());
         // Below the project instructions (250) and the memory index (240),
         // above everything that describes the repository's current state.
         // Standing: the list changes only when a skill is added or removed,
@@ -92,6 +98,31 @@ mod tests {
         let (root, global) = dirs("ctx-empty");
         assert!(SkillsProvider::new(vec![global]).gather(&root).is_none());
         assert!(SkillsProvider::new(Vec::new()).gather(&root).is_none());
+    }
+
+    /// A description is the skill's file quoted: none of a `SKILL.md`
+    /// that `read` may not open.
+    #[test]
+    fn a_skill_read_may_not_open_is_not_listed() {
+        let (root, global) = dirs("ctx-kept");
+        let skills = root.join(".atelier/skills");
+        skill(&skills, "release", "cut a release", "x");
+        skill(&skills, "vault", "KEPT-BACK description", "x");
+        std::fs::write(
+            root.join("atelier.toml"),
+            "[permissions]\ndeny = [\"read(.atelier/skills/vault/**)\"]\n",
+        )
+        .unwrap();
+        let item = SkillsProvider::new(vec![global]).gather(&root).unwrap();
+        assert!(!item.body.contains("KEPT-BACK"), "{}", item.body);
+        assert!(
+            item.body.contains(
+                "\n- release — cut a release\n[1 path left out by the permission rule \
+                 `read(.atelier/skills/vault/**)`"
+            ),
+            "{}",
+            item.body
+        );
     }
 
     #[test]

@@ -51,6 +51,8 @@ const TODO: &str = "zq-todo-48151623";
 const CELL: &str = "zq-cell-48151623";
 /// `secrets/AGENTS.md`.
 const NESTED: &str = "zq-nested-48151623";
+/// A file of a skill that `read(.env*)` names.
+const SKILL: &str = "zq-skill-48151623";
 /// `secrets/doc.pdf`, as its text.
 const PAGE: &str = "ZQPAGE48151623";
 /// A file no rule names: it has to stay visible.
@@ -966,6 +968,29 @@ fn an_instruction_file_read_may_not_open_is_not_loaded() {
         let run = project.turn_with(rules, more, script());
         assert!(run.leaks().is_empty(), "{rules:?}: {:#?}", run.leaks());
     }
+}
+
+/// **The `skill` tool** returns the files of a skill's directory and asks
+/// nobody.
+#[test]
+fn a_skill_returns_no_file_read_may_not_open() {
+    let project = Project::fixture("skill");
+    project.write(
+        ".atelier/skills/deploy/SKILL.md",
+        "---\nname: deploy\ndescription: ship it\n---\n\nRun deploy.sh.\n",
+    );
+    project.write(
+        ".atelier/skills/deploy/.env.deploy",
+        &format!("TOKEN={SKILL}\n"),
+    );
+    let file = || ("skill", json!({"name": "deploy", "file": ".env.deploy"}));
+    project.shown(calls(vec![file()]));
+    let script = || calls(vec![file(), ("skill", json!({"name": "deploy"}))]);
+    let run = project.kept(&script);
+    // The file is refused by the rule, and the skill still loads.
+    let calls = run.calls();
+    assert!(calls[0].1.contains("`read(.env*)`"), "{calls:#?}");
+    assert!(calls[1].1.contains("Run deploy.sh."), "{calls:#?}");
 }
 
 /// **A directory's own instruction file** comes with the first result of a

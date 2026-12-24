@@ -356,11 +356,13 @@ impl Screen {
 /// at, and most come to other files on their own (see the module docs).
 /// The media tools come to none, and ask all the same before opening the
 /// one they were given: a tool is not always run by a session that decided
-/// the call.
+/// the call. `skill` returns files of a skill's directory, which no rule
+/// of its own decides.
 const READERS: &[&str] = &[
     "symbols",
     "node",
     "semantic_search",
+    "skill",
     "ocr",
     "depth",
     "transcribe",

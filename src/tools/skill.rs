@@ -13,14 +13,41 @@
 //! one of the skill's *own* files, confined to the skill's directory
 //! (resolved, so neither `..` nor a symlink leads out of it). Nothing else
 //! outside the project becomes readable through it.
+//!
+//! Nor is it a way around a rule that keeps a file from being read: a file
+//! of a skill that a deny or an ask rule of `read` names — `SKILL.md`
+//! itself, or one asked for with `file` — is not returned, and the error
+//! names the rule. An ask rule too: this tool asks nobody.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{Tool, ToolCtx, ToolSpec};
-use crate::skills;
+use crate::permissions::screen::Screen;
+use crate::skills::{self, Skill};
+
+/// `skills` without those whose `SKILL.md` — where the description shown
+/// of a skill is from — `kept` holds back, each counted for its note.
+pub(crate) fn open(skills: Vec<Skill>, kept: Option<&Screen>) -> Vec<Skill> {
+    let hidden = |skill: &Skill| kept.is_some_and(|kept| kept.hides_file(&instructions(skill)));
+    skills.into_iter().filter(|skill| !hidden(skill)).collect()
+}
+
+/// The file a skill's name, description and instructions are in.
+fn instructions(skill: &Skill) -> PathBuf {
+    skill.dir.join("SKILL.md")
+}
+
+/// An error when `kept` holds back the file at `path`, saying by which
+/// rule; `named` is how the caller spelled the file.
+fn held(kept: Option<&Screen>, path: &Path, named: &str) -> Result<()> {
+    match kept.and_then(|kept| kept.refusal(path, "this tool")) {
+        Some(why) => bail!("{named} is {why}"),
+        None => Ok(()),
+    }
+}
 
 pub struct SkillTool {
     /// The user-global skill directories, fixed when the tool is built so
@@ -78,16 +105,18 @@ impl Tool for SkillTool {
 
     fn call(&self, ctx: &mut ToolCtx, args: Value) -> Result<String> {
         let found = skills::discover(ctx.project_root, &self.global);
+        let kept = super::kept(ctx.project_root);
+        let kept = kept.as_deref();
         let Some(name) = args.get("name").and_then(Value::as_str) else {
             if found.skills.is_empty() {
                 return Ok("no skills are installed".to_string());
             }
-            return Ok(found
-                .skills
+            let list = open(found.skills, kept)
                 .iter()
                 .map(|s| format!("- {} — {}", s.name, s.description))
                 .collect::<Vec<_>>()
-                .join("\n"));
+                .join("\n");
+            return Ok(super::with_left_out(list, kept));
         };
         let skill = found
             .skills
@@ -106,8 +135,10 @@ impl Tool for SkillTool {
             })?;
 
         if let Some(file) = args.get("file").and_then(Value::as_str) {
+            held(kept, &skill.dir.join(file), &format!("{file:?}"))?;
             return skill.read(file);
         }
+        held(kept, &instructions(skill), &format!("the skill {name:?}"))?;
 
         let mut out = format!(
             "skill: {}\ndirectory: {}\n",
@@ -204,6 +235,65 @@ mod tests {
             json!({"name": "pdf", "file": "../pdf/../../project"}),
         );
         assert!(escape.is_err());
+    }
+
+    /// The tool never asks, and is no way around a rule of `read`: what
+    /// such a rule names of a skill's files is not returned.
+    #[test]
+    fn returns_no_file_read_may_not_open() {
+        let (root, global) = dirs("tool-kept");
+        let rules = "[permissions]\ndeny = [\"read(.env*)\", \"read(.atelier/skills/vault/**)\"]\n\
+                     ask = [\"read(*.pem)\"]\n";
+        std::fs::write(root.join("atelier.toml"), rules).unwrap();
+        let skills = root.join(".atelier/skills");
+        let dir = skill(&skills, "deploy", "ship it", "Run deploy.sh.");
+        std::fs::write(dir.join(".env.deploy"), "KEPT-BACK env").unwrap();
+        std::fs::write(dir.join("ca.pem"), "KEPT-BACK pem").unwrap();
+        std::fs::write(dir.join("deploy.sh"), "echo open").unwrap();
+        skill(&skills, "vault", "KEPT-BACK description", "KEPT-BACK body");
+        let tool = SkillTool::new(vec![global]);
+        let from = format!("(project, {})", root.join("atelier.toml").display());
+
+        // A file of a skill, by any spelling of its path.
+        for file in [".env.deploy", "./.env.deploy", "../deploy/.env.deploy"] {
+            let err = call(&tool, &root, json!({"name": "deploy", "file": file})).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{file:?} is left out by the permission rule `read(.env*)` {from}. The user \
+                     has ruled it out: do not go after it another way."
+                )
+            );
+        }
+        let err = call(&tool, &root, json!({"name": "deploy", "file": "ca.pem"})).unwrap_err();
+        let err = err.to_string();
+        assert!(
+            err.contains("`read(*.pem)`") && err.contains("this tool asks nobody"),
+            "{err}"
+        );
+        // The rest of the skill is as ever.
+        let file = call(&tool, &root, json!({"name": "deploy", "file": "deploy.sh"}));
+        assert_eq!(file.unwrap(), "echo open");
+        let body = call(&tool, &root, json!({"name": "deploy"})).unwrap();
+        assert!(body.ends_with("Run deploy.sh."), "{body}");
+
+        // A skill whose instructions a rule names: not loaded, not listed.
+        let err = call(&tool, &root, json!({"name": "vault"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("the skill \"vault\" is left out by the permission rule"),
+            "{err}"
+        );
+        assert!(!err.contains("KEPT-BACK"), "{err}");
+        assert_eq!(
+            call(&tool, &root, json!({})).unwrap(),
+            format!(
+                "- deploy — ship it\n[1 path left out by the permission rule \
+                 `read(.atelier/skills/vault/**)` {from}. The user has ruled them out: do not \
+                 go after them another way.]"
+            )
+        );
     }
 
     #[test]

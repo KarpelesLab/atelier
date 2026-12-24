@@ -47,7 +47,7 @@ mod notebook;
 pub(crate) mod pty;
 mod read;
 pub(crate) use read::MAX_IMAGE_BYTES;
-mod skill;
+pub(crate) mod skill;
 pub mod spill;
 mod symbols;
 pub mod task;
