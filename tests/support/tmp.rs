@@ -36,18 +36,27 @@
 //!
 //! # Names are short
 //!
-//! A Unix socket's path holds about a hundred bytes, and the sockets of a
-//! test's sessions and of its coordinator are bound in a directory beside
-//! the project ([`dir`] with `.run` for an extension). So the process's
-//! directory is named after the pid alone, and [`dir`] cuts its label to
-//! [`LABEL`] bytes. With `TMPDIR=/tmp` the longest such path there can be,
-//! `/tmp/atelier-tests/<pid>/<label>-<n>.run/atelier/session-<pid>.sock`,
-//! is 77 bytes, and the longest a run binds is 67: a `TMPDIR` some twenty
-//! bytes longer (CI's is 25 bytes) still fits. Past a hundred bytes the
-//! program binds through a handle on the directory (`coord::short_socket`),
-//! which is how the relay sockets of the Claude and Codex backends, deep in
-//! a test's runtime directory, are reached; what a test connects to by
-//! itself has to fit as it is.
+//! A Unix socket's address holds 107 bytes of path, and a test's sessions
+//! and its coordinator bind theirs in a directory beside the project
+//! ([`dir`] with `.run` for an extension), which the test then connects to
+//! by that path. So the process's directory is named after the pid alone,
+//! and [`dir`] cuts its label to [`LABEL`] bytes. The longest such path,
+//!
+//! ```text
+//! $TMPDIR/atelier-tests/<pid>/<label>-<n>.run/session-<pid>.sock
+//! ```
+//!
+//! is `$TMPDIR` and 64 bytes at most (pids of seven digits, a hundred
+//! directories and more in one process). A run of the whole suite under a
+//! `TMPDIR` as long as CI's (`/home/runner/work/_temp/t`, 25 bytes) binds
+//! nothing longer than 88 bytes, which is 67 under `/tmp`; any `TMPDIR` of
+//! up to 43 bytes keeps it within the address.
+//!
+//! Past 100 bytes the program itself binds and connects through a handle on
+//! the socket's directory (`coord::short_socket`); that is how the relay
+//! socket of a Claude or Codex backend, four directories deeper
+//! (`….run/atelier/tmp/relay-<pid>-<random>/mcp.sock`), is reached under
+//! CI's `TMPDIR`. No test connects to that one by its path.
 //!
 //! This one file is the unit tests' module too (`crate::testdir`, see
 //! `src/lib.rs`), so the library's tests and the tests in `tests/` share

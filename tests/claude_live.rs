@@ -31,7 +31,12 @@ fn run_with(dir: &PathBuf, prompt: &str, approve_all: bool) -> Output {
         .env_remove("ATELIER_CLAUDE_BUILTINS")
         .env_remove("ATELIER_APPROVE")
         // No coordinator daemon left behind by the test run.
-        .env("ATELIER_NO_COORDINATOR", "1");
+        .env("ATELIER_NO_COORDINATOR", "1")
+        // What atelier keeps for the project, and the socket of the relay
+        // claude connects to: beside the project, in the test's directory
+        // (the home stays the real one, where claude is signed in).
+        .env("ATELIER_STATE_DIR", dir.with_extension("state"))
+        .env("ATELIER_COORDINATOR_DIR", dir.with_extension("run"));
     if approve_all {
         cmd.env("ATELIER_APPROVE", "all");
     }
