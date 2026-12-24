@@ -784,7 +784,10 @@ fn the_shell_says_what_it_is_doing_and_ends_it() {
     has(&err, "STEPS: ");
     let (code, out, err) = agent_command(&mock, &home, &["stop"]);
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
-    has(&err, &format!("the Manager agent (pid {pid}) was not closed"));
+    has(
+        &err,
+        &format!("the Manager agent (pid {pid}) was not closed"),
+    );
     has(&err, "It was left as it is");
     has(&err, "`atelier manager agent stop --force`");
     assert!(alive(pid));
@@ -1005,7 +1008,10 @@ fn news_starts_no_more_turns_than_the_operator_s_cap() {
     has(&woken(&mock)[1], two);
     has(&woken(&mock)[1], "last reply, its start: done: hold");
     assert_eq!(
-        manager.text().matches("news is waiting and starts no turn").count(),
+        manager
+            .text()
+            .matches("news is waiting and starts no turn")
+            .count(),
         1,
         "{}",
         manager.text()
@@ -1394,7 +1400,12 @@ fn the_order_line_goes_through_the_orders_given_before() {
     assert_eq!(manager.exit(), 0);
 
     // Kept with the Manager agent, and nowhere else.
-    let orders = ["first order", "second order", "first order again", "typed last"];
+    let orders = [
+        "first order",
+        "second order",
+        "first order again",
+        "typed last",
+    ];
     assert_eq!(entered(&home, &agent_dir(&home).join("orders")), orders);
     assert!(entered(&home, &home).is_empty());
     assert!(entered(&home, &agent_dir(&home)).is_empty());
@@ -1411,7 +1422,9 @@ fn the_order_line_goes_through_the_orders_given_before() {
     assert_eq!(manager.exit(), 0);
     assert!(!mock.prompts().iter().any(|p| p.contains("never sent")));
     assert_eq!(
-        entered(&home, &agent_dir(&home).join("orders")).last().unwrap(),
+        entered(&home, &agent_dir(&home).join("orders"))
+            .last()
+            .unwrap(),
         "first order again!"
     );
 
@@ -1432,7 +1445,8 @@ fn the_dashboard_says_when_a_session_will_end_by_itself() {
         let board = board(mock, &home);
         let rows = board["sessions"].as_array().cloned().unwrap_or_default();
         let left = rows.iter().filter_map(|row| row["ends_in"].as_u64());
-        left.filter(|secs| (255_600..=259_200).contains(secs)).count()
+        left.filter(|secs| (255_600..=259_200).contains(secs))
+            .count()
     };
 
     // A background session in the project, and the Manager agent, which
@@ -1852,7 +1866,13 @@ fn a_codex_that_refuses_the_role_s_settings_is_opened_without_them() {
     // The second time: the same thread, less the three settings.
     let mut less = first.clone();
     for table in ["tools", "agents", "skills"] {
-        assert!(less["config"].as_object_mut().unwrap().remove(table).is_some());
+        assert!(
+            less["config"]
+                .as_object_mut()
+                .unwrap()
+                .remove(table)
+                .is_some()
+        );
     }
     assert_eq!(second, less);
     assert_eq!(second["sandbox"], "read-only", "{second}");
@@ -2005,12 +2025,12 @@ fn live_order_on_a_signed_in_cli() {
             waited < LIVE_PATIENCE,
             "the Manager agent's turn was not over after {waited:?}"
         );
-        if let Some(status) = record(&home, &home).and_then(|owner| owner_status(&owner)) {
-            if status["pending"]["kind"] == "approval" && asked.is_none() {
-                let what = status["pending"]["title"].as_str().unwrap_or_default();
-                eprintln!("  the session asks leave to run `{what}` ({waited:.0?})");
-                asked = Some(what.to_string());
-            }
+        let session = record(&home, &home).and_then(|owner| owner_status(&owner));
+        let pending = session.map(|status| status["pending"].clone());
+        if let Some(pending) = pending.filter(|p| p["kind"] == "approval" && asked.is_none()) {
+            let what = pending["title"].as_str().unwrap_or_default();
+            eprintln!("  the session asks leave to run `{what}` ({waited:.0?})");
+            asked = Some(what.to_string());
         }
         let own = agent(&home).and_then(|owner| owner_status(&owner));
         let own = own.expect("the Manager agent to be running and answering");
@@ -2065,7 +2085,11 @@ fn live_order_on_a_signed_in_cli() {
     };
     eprintln!("  spent: {}", spent(&stats["total"]));
     for row in stats["by_model"].as_array().into_iter().flatten() {
-        eprintln!("    {}: {}", row["model"].as_str().unwrap_or("?"), spent(row));
+        eprintln!(
+            "    {}: {}",
+            row["model"].as_str().unwrap_or("?"),
+            spent(row)
+        );
     }
 
     // The agent is closed as a shell closes it.

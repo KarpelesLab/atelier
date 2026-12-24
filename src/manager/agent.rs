@@ -646,6 +646,7 @@ pub(crate) const EXIT_WORKING: u8 = 4;
 pub(crate) const EXIT_ASKING: u8 = 5;
 
 /// How long a Manager agent that said it will end has to show it.
+#[cfg(tui)]
 const GONE: Duration = Duration::from_secs(10);
 
 const AGENT_USAGE: &str = "\
@@ -718,9 +719,7 @@ fn doing(live: &Live, status: &Value) -> String {
 /// nothing. The exit status is the state.
 fn look() -> Result<u8> {
     let Some(live) = find()? else {
-        eprintln!(
-            "atelier: the Manager agent is not running. `atelier manager order` starts it."
-        );
+        eprintln!("atelier: the Manager agent is not running. `atelier manager order` starts it.");
         return Ok(EXIT_NOT_RUNNING);
     };
     let Some(status) = live.status.as_ref() else {
@@ -927,7 +926,10 @@ mod tests {
     #[test]
     fn the_cap_on_news_is_what_the_operator_s_file_says_now() {
         let set = cap_of(Ok(Some(3)));
-        assert_eq!((set.turns, set.set_by.as_str()), (3, "[manager] wake_max = 3"));
+        assert_eq!(
+            (set.turns, set.set_by.as_str()),
+            (3, "[manager] wake_max = 3")
+        );
         assert_eq!(cap_of(Ok(Some(0))).turns, 0);
         let unset = cap_of(Ok(None));
         assert_eq!(unset.turns, DEFAULT_WAKE_MAX);
