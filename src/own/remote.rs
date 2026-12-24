@@ -108,6 +108,19 @@ pub fn inbox() -> Vec<Inbound> {
     hub().map_or_else(Vec::new, |hub| hub.inbox())
 }
 
+/// A message a remote sent to the turn is in the front end's queue.
+pub fn steer_placed() {
+    if let Some(hub) = hub() {
+        hub.steer_placed();
+    }
+}
+
+/// Whether every message a remote was told is queued for the turn is in
+/// the front end's queue (see [`Hub::steers_placed`]).
+pub fn steers_placed() -> bool {
+    hub().is_none_or(|hub| hub.steers_placed())
+}
+
 pub fn respond(remote: u64, id: &Id, result: Value) {
     if let Some(hub) = hub() {
         hub.respond(remote, id, result);

@@ -475,6 +475,10 @@ struct State {
     replay: Replay,
     /// Steering messages accepted and not yet delivered.
     queued: usize,
+    /// Those of them the front end has not put in its queue yet: answered
+    /// for here, and still on their way to the turn (see
+    /// [`Hub::steers_placed`]).
+    unplaced: usize,
     /// While a command runs on a terminal.
     command: Option<Keys>,
     /// The remotes whose user has a line under way (`session/typing`). One
@@ -914,6 +918,7 @@ impl Hub {
                     return Err(Failure::new(code::NO_TURN, "that turn has ended"));
                 }
                 state.queued += 1;
+                state.unplaced += 1;
                 state.inbox.push_back(Inbound::Steer { remote: from, text });
                 Ok(Accepted::Reply(
                     json!({ "turn": turn, "queued": state.queued }),
@@ -1697,6 +1702,21 @@ impl Hub {
         lock(&self.state).inbox.drain(..).collect()
     }
 
+    /// The front end put a message a remote sent to the turn
+    /// ([`Inbound::Steer`]) in its queue.
+    pub(super) fn steer_placed(&self) {
+        let mut state = lock(&self.state);
+        state.unplaced = state.unplaced.saturating_sub(1);
+    }
+
+    /// Whether every message answered as queued for a turn is in the front
+    /// end's queue. Between the answer and the front end's next look at
+    /// [`inbox`](Self::inbox) it is not, and a turn that took its queue then
+    /// would leave behind a message its sender was told it had.
+    pub(super) fn steers_placed(&self) -> bool {
+        lock(&self.state).unplaced == 0
+    }
+
     fn remote(&self, id: u64) -> Option<Arc<Remote>> {
         lock(&self.state).remotes.get(&id).cloned()
     }
@@ -2347,5 +2367,56 @@ mod tests {
         assert!(lock(&hub.state).missed.is_empty());
         assert_eq!(read(&mut program)["params"]["text"], "three");
         assert_eq!(hub.inbox().len(), 2);
+    }
+
+    /// A message a remote sends to a turn is answered for at once, and is
+    /// on its way until the front end says it has it in its queue — taking
+    /// it out of the inbox is not that yet. A turn that takes its queue
+    /// waits for that.
+    #[test]
+    fn a_steered_message_is_on_its_way_until_the_front_end_has_queued_it() {
+        let mut hub = hub();
+        let owner = Arc::get_mut(&mut hub).unwrap();
+        owner.record.kind = super::super::Kind::Managed;
+        owner.socket = Some(PathBuf::from("test-socket"));
+        owner.serve_remotes();
+        let (server, client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(ANSWER)).unwrap();
+        let mut client = BufReader::new(client);
+        let served = Arc::clone(&hub);
+        std::thread::spawn(move || served.connection(server));
+        // The answer to a request, past what the session says meanwhile.
+        let mut call = |id: u64, method: &str, params: Value| {
+            let request = json!({"id": id, "method": method, "params": params});
+            writeln!(client.get_mut(), "{request}").unwrap();
+            loop {
+                let mut line = String::new();
+                client.read_line(&mut line).unwrap();
+                let heard: Value = serde_json::from_str(&line).unwrap();
+                if heard["id"] == id {
+                    return heard;
+                }
+            }
+        };
+        call(1, "initialize", json!({"terminal": true}));
+        assert!(hub.steers_placed());
+
+        let turn = hub.begin_turn("hold", None, None);
+        for (id, text) in [(2, "one"), (3, "two")] {
+            let queued = call(id, "turn/steer", json!({ "text": text }));
+            assert_eq!(queued["result"]["turn"], turn, "{queued}");
+            assert!(!hub.steers_placed());
+        }
+        // Out of the inbox, and in nobody's queue yet.
+        let steered = |inbound: &Inbound| matches!(inbound, Inbound::Steer { .. });
+        assert_eq!(hub.inbox().into_iter().filter(steered).count(), 2);
+        assert!(!hub.steers_placed());
+        hub.steer_placed();
+        assert!(!hub.steers_placed());
+        hub.steer_placed();
+        assert!(hub.steers_placed());
+        // One more than was sent changes nothing.
+        hub.steer_placed();
+        assert!(hub.steers_placed());
     }
 }

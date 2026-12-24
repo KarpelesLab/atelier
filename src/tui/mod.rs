@@ -956,6 +956,7 @@ fn run_turn(
                 stop,
                 console,
                 cwd,
+                unplaced: false,
             };
             let outcome = lent.send(input, &mut ui).map_err(|e| format!("{e:#}"));
             // The receiver only disappears if the pump failed; nothing to do.
@@ -1229,14 +1230,48 @@ struct ChanUi {
     /// The project root, for the paths of the file changes remotes are
     /// told of.
     cwd: std::path::PathBuf,
+    /// Messages remotes sent to the turn were waited for once and did not
+    /// reach the queue in time: they are not waited for again.
+    unplaced: bool,
 }
 
 /// How often a worker waiting on its user looks at what the remotes said.
 const ANSWER_POLL: Duration = Duration::from_millis(20);
+/// How long a turn that takes its queue waits for the messages remotes
+/// sent to it, and how often it looks. The loop that puts them in the
+/// queue looks every [`KEY_POLL`], so the wait ends within that; the limit
+/// is for a loop that is not looking.
+const STEER_WAIT: Duration = Duration::from_secs(1);
+const STEER_POLL: Duration = Duration::from_millis(2);
 
 impl ChanUi {
     fn send(&self, ev: UiEvent) {
         let _ = self.tx.send(ev);
+    }
+
+    /// Wait for the messages remotes sent to the turn to be in the queue.
+    /// A remote is told that its message is queued as soon as the session
+    /// has it, and the interface's loop puts it in the queue a moment
+    /// later; a turn that took its queue in between would go on without a
+    /// message its sender was told it had. If the loop does not look in
+    /// time the turn goes on: the message is delivered at the next step, or
+    /// starts the next turn, as one that came later would.
+    fn await_steers(&mut self) {
+        if remote::steers_placed() {
+            self.unplaced = false;
+            return;
+        }
+        if self.unplaced {
+            return;
+        }
+        let since = Instant::now();
+        while since.elapsed() < STEER_WAIT {
+            std::thread::sleep(STEER_POLL);
+            if remote::steers_placed() {
+                return;
+            }
+        }
+        self.unplaced = true;
     }
 }
 
@@ -1364,6 +1399,7 @@ impl Ui for ChanUi {
         self.send(UiEvent::Subconscious(text.to_string()));
     }
     fn take_queued(&mut self) -> Vec<String> {
+        self.await_steers();
         take_leading_prompts(&mut lock(&self.queue))
     }
     fn queued_delivered(&mut self, text: &str) {
@@ -1762,6 +1798,7 @@ impl Renderer {
             text: line,
             steered: Some(remote),
         });
+        remote::steer_placed();
     }
 
     /// Preserve the line REPL's single-line prompt for pipe clients.
