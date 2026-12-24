@@ -307,7 +307,8 @@ fn history_file(dir: &Path) -> Vec<String> {
 }
 
 /// The rows of the draft as the screen shows them: from the row of the
-/// prompt down to the cursor's, without the two columns in front.
+/// prompt down to the status strip under it, without the two columns in
+/// front.
 fn draft(screen: &Screen) -> Vec<String> {
     let mut lines = screen.lines();
     // (A row with nothing on it yet is one, if the cursor is there.)
@@ -316,7 +317,8 @@ fn draft(screen: &Screen) -> Vec<String> {
     }
     let first = lines.iter().rposition(|line| line.starts_with('›'));
     let first = first.expect("a prompt on the screen");
-    lines[first..]
+    let end = screen.strip_row().filter(|strip| *strip > first);
+    lines[first..end.unwrap_or(lines.len())]
         .iter()
         .map(|line| line.chars().skip(2).collect())
         .collect()
@@ -666,7 +668,10 @@ fn completion(front: Front) {
     assert_eq!(screen.cursor_line(), "› /mode");
     let listed = screen.lines();
     let at = screen.find("› /mode").unwrap();
-    let names: Vec<&str> = listed[at + 1..]
+    // (Under them, last, the status strip.)
+    let strip = screen.strip_row().unwrap();
+    assert_eq!(strip, listed.len() - 1, "{listed:?}");
+    let names: Vec<&str> = listed[at + 1..strip]
         .iter()
         .map(|row| row.split_whitespace().next().unwrap_or(""))
         .collect();
@@ -803,8 +808,9 @@ fn editing_keys(front: Front) {
     term.type_text(" done");
     term.wait_line("› ! done");
 
-    // Ctrl-L: a clean screen, the draft as it was, and what was on the
-    // screen above it, where the terminal keeps what scrolled away.
+    // Ctrl-L: a clean screen, the draft as it was at its top with the
+    // status strip under it, and what was on the screen above it, where
+    // the terminal keeps what scrolled away.
     term.settle();
     let before = term.screen();
     assert!(before.find("re: say one").is_some());
@@ -812,7 +818,8 @@ fn editing_keys(front: Front) {
     let screen = term.wait_screen("a clean screen", |screen| {
         screen.lines().len() == 2 && screen.cursor_line() == "› ! done"
     });
-    assert_eq!(screen.cursor(), (1, 8));
+    assert_eq!(screen.cursor(), (0, 8));
+    assert_eq!(screen.strip_row(), Some(1));
     assert_eq!(screen.reversed().len(), 1, "{:?}", screen.reversed());
     assert!(screen.scrolled().iter().any(|line| line == "re: say one"));
     assert_eq!(
@@ -854,8 +861,8 @@ fn resized(front: Front, reflow: Reflow, name: &str) {
         });
         let all = screen.all();
         let lines: Vec<&str> = all.lines().collect();
-        // What was said is above, once; the strip, once; then the draft,
-        // each row within the window and nothing after it.
+        // What was said is above, once; then the draft, each row within
+        // the window; then the strip, once, and nothing after it.
         assert_eq!(all.matches("re: say one").count(), 1, "{what}:\n{all}");
         assert_eq!(all.matches("› say one").count(), 1, "{what}:\n{all}");
         assert_eq!(all.matches("word1 ").count(), 1, "{what}:\n{all}");
@@ -863,7 +870,9 @@ fn resized(front: Front, reflow: Reflow, name: &str) {
         let first = lines.iter().position(|line| line.starts_with("› word1 "));
         let first = first.unwrap_or_else(|| panic!("{what}: no draft in\n{all}"));
         let rows = draft(&screen);
-        assert_eq!(lines.len(), first + rows.len(), "{what}:\n{all}");
+        assert_eq!(lines.len(), first + rows.len() + 1, "{what}:\n{all}");
+        let strip = screen.strip_row().map(|row| screen.scrolled().len() + row);
+        assert_eq!(strip, Some(lines.len() - 1), "{what}:\n{all}");
         assert_eq!(
             rows.len(),
             text.len().div_ceil(cols - 3),
@@ -902,7 +911,7 @@ fn resized(front: Front, reflow: Reflow, name: &str) {
                 .iter()
                 .position(|line| line.starts_with("› word1"))
                 .unwrap();
-            assert_eq!(after[..above - 1], before[..above - 1]);
+            assert_eq!(after[..above], before[..above]);
         }
     }
 
@@ -933,6 +942,7 @@ fn resized(front: Front, reflow: Reflow, name: &str) {
 
     // A window too small for the draft shows the rows around the cursor,
     // in half of what the strip leaves, and says that there is more.
+    // The strip is under them.
     term.type_text(&text);
     term.wait_screen("the draft again", |screen| same(&draft(screen), &text));
     term.resize(30, 8);
@@ -940,10 +950,11 @@ fn resized(front: Front, reflow: Reflow, name: &str) {
         screen.cols == 30 && screen.strips() == [30] && screen.find("↑ ").is_some()
     });
     let lines = screen.lines();
-    let strip = lines.len() - 4;
-    assert!(lines[strip + 1].starts_with("↑ "), "{lines:?}");
-    assert!(lines[strip + 3].ends_with("word30"), "{lines:?}");
-    assert_eq!(screen.cursor_line(), lines[strip + 3]);
+    let top = lines.len() - 4;
+    assert_eq!(screen.strip_row(), Some(top + 3), "{lines:?}");
+    assert!(lines[top].starts_with("↑ "), "{lines:?}");
+    assert!(lines[top + 2].ends_with("word30"), "{lines:?}");
+    assert_eq!(screen.cursor_line(), lines[top + 2]);
     term.keys(b"\r");
     assert_eq!(prompt(&mock, 3), text);
     term.wait_for("re: word1");

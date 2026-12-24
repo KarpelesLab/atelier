@@ -22,9 +22,9 @@
 //! ## Design & invariant
 //!
 //! The bottom of the screen holds a *live region* — an optional in-progress
-//! output line, a reverse-video status strip, the input line in its rows, and
-//! under it what the input line shows for the moment (the candidates of a
-//! completion, a search through the history) — which is the
+//! output line, the input line in its rows, under it what the input line
+//! shows for the moment (the candidates of a completion, a search through
+//! the history), and last a reverse-video status strip — which is the
 //! **only** thing ever redrawn. Every complete line of model output, reasoning,
 //! tool activity, and the user's own submitted prompts is *committed* to the
 //! scrollback above the live region exactly once and never touched again.
@@ -48,15 +48,18 @@
 //!   and **never stops its background agents** (see `src/claude`). Ctrl-D on
 //!   an empty line exits between turns — twice, if claude has background
 //!   work running.
-//! - **Terminal height must be ≥ 3 rows.** The live region is at least the
-//!   strip and one row of input, with a row of output above them at times; on
-//!   a 1–2 row terminal the accounting degrades (no crash, but the strip may
-//!   be clipped).
-//! - **A window that gets narrower** is redrawn right on a terminal that
-//!   wraps its lines again, as most do, and on one that cuts them off, as long
-//!   as [`term::rewraps`] tells which it is — and as long as the live region,
-//!   wrapped again, still fits the window: rows of it that the terminal
-//!   scrolled out of the window stay in the scrollback.
+//! - **A window of very few rows** shows less: the live region never has more
+//!   rows than the window, so below three rows the output line in progress is
+//!   not shown until it is complete, and in a window of one row there is no
+//!   status strip — only the input line.
+//! - **A window that changes size** is redrawn right whether the terminal
+//!   wraps its lines again or cuts them off, without atelier being told which
+//!   it is (see [`Drawn`]) — as long as the live region still fits the window
+//!   once the terminal is done with it: rows of it that the terminal scrolled
+//!   out of the window stay in the scrollback. A terminal that does not say
+//!   where its cursor is, in the one case where that is needed (a draft of
+//!   several rows, or an output line in progress, above the cursor), may be
+//!   left with rows of the old region above the new one.
 //! - Columns are counted as terminals count them ([`input::char_width`]: two
 //!   for CJK and most emoji, none for combining marks), from tables of
 //!   atelier's own: a character the terminal draws at another width than the
@@ -825,6 +828,7 @@ enum KeyAction {
 /// | Ctrl-D | On an empty line: leave |
 /// | Ctrl-C | Clear the draft (Ctrl-Y puts it back) |
 /// | Ctrl-L | A clean screen: what is on it scrolls away, and stays in the scrollback |
+/// | Ctrl-Z | Nothing but a note that says so: atelier is not suspended from its keyboard |
 ///
 /// And the keys that edit a line anywhere ([`LineEditor::key`]): by
 /// character, by word, to the ends of the line, cutting and putting back.
@@ -849,6 +853,10 @@ fn edit_key(r: &mut Renderer, k: Key) -> KeyAction {
             editor.down(line::cols());
         }
         Key::Ctrl('l') => r.clean = true,
+        // The terminal is in raw mode, where Ctrl-Z is a key like any
+        // other, and atelier does not stop itself on it (see
+        // `docs/keys.md`): said, rather than nothing happening.
+        Key::Ctrl('z') => r.aids.say(NO_SUSPEND),
         k => {
             editor.key(k);
         }
@@ -1667,9 +1675,11 @@ impl Renderer {
         out.write_all(&command.last_line)?;
         out.flush()?;
         drop(out);
-        // The command gets what is typed as a terminal sends it: a paste
-        // is marked only if the command itself asks its terminal for that.
-        term::paste_marks(false);
+        // The command gets what is typed as a terminal sends it to a
+        // program that asked it for nothing: a paste is marked, and a key
+        // told apart from another, only if the command itself asks its
+        // terminal for that.
+        term::keyboard(false);
         command.attached = true;
         command.wants_input = false;
         self.send_command(CommandInput::Attach);
@@ -1690,7 +1700,7 @@ impl Renderer {
             out.flush()?;
         }
         // The keys are atelier's again, and so is what is pasted.
-        term::paste_marks(true);
+        term::keyboard(true);
         self.send_command(CommandInput::Detach);
         Ok(())
     }
@@ -1992,12 +2002,16 @@ impl Renderer {
     /// append-only invariant; see the module docs.
     ///
     /// The region, top to bottom: the output line in progress, if there is
-    /// one; the status strip; the draft, in as many rows as it takes up to
-    /// half of what the window has left ([`INPUT_ROWS`] at most), the rows
-    /// around the cursor when it is taller; and under it what the input
-    /// line has to show for the moment — the candidates of a completion,
-    /// a search through the history ([`line::panel`]). The cursor is left
-    /// where typing goes: in the draft, or in the search.
+    /// one; the draft, in as many rows as it takes up to half of what the
+    /// window has left ([`INPUT_ROWS`] at most), the rows around the cursor
+    /// when it is taller; under it what the input line has to show for the
+    /// moment — the candidates of a completion, a search through the
+    /// history ([`line::panel`]); and last the status strip. The cursor is
+    /// left where typing goes: in the draft, or in the search.
+    ///
+    /// Never more rows than the window has: in a window too short for all
+    /// of it the output line in progress goes first (below three rows),
+    /// then the strip (below two). And never a row wider than the window.
     fn refresh(&mut self) -> io::Result<()> {
         if self.front == Front::Repl {
             return io::stdout().flush();
@@ -2015,7 +2029,10 @@ impl Renderer {
         }
         let (width, height) = term::size().unwrap_or((80, 24));
         let (width, height) = (width.max(1), height.max(1));
-        let cols = usize::from(width);
+        let (cols, room) = (usize::from(width), usize::from(height));
+        // The keys this terminal can tell apart are told apart from here
+        // on: asked on the screen the live region is on.
+        term::extend_keys();
         let mut out = io::stdout().lock();
         write!(out, "{}", term::HIDE_CURSOR)?;
         self.leave_live(&mut out)?;
@@ -2023,34 +2040,33 @@ impl Renderer {
         // terminal's scrollback, where it stays — and the live region is
         // drawn at the top of a clean screen.
         if std::mem::take(&mut self.clean) {
-            let down = "\n".repeat(usize::from(height));
+            let down = "\n".repeat(room);
             write!(out, "{down}{}", term::move_to(0, 0))?;
         }
 
-        // --- Draw the live region (top to bottom) ---
-        // The columns each row takes, for the next refresh to find its way
-        // back up whatever became of the window.
-        let mut rows: Vec<u16> = Vec::new();
-
-        // 1. The in-progress output fragment, if any (dim when reasoning).
-        if !self.pending.is_empty() {
-            let shown = truncate_tail(&self.pending, cols);
-            let style = if self.pending_dim { term::DIM } else { "" };
-            write!(out, "{style}{shown}{}\r\n", term::RESET)?;
-            rows.push(input::text_width(&shown) as u16);
-        }
-
-        // 2. The status strip: a reverse-video bar padded to full width.
-        let bar = pad_to(&self.status_line(), cols);
-        write!(out, "{}{bar}{}\r\n", term::REVERSE, term::RESET)?;
-        rows.push(width);
-
-        // 3. The draft, wrapped, and what goes under it.
-        let room = usize::from(height).saturating_sub(rows.len());
+        // --- What the window has room for ---
+        let strip = room >= 2;
+        let fragment = !self.pending.is_empty() && room >= 3;
+        let room = room - usize::from(strip) - usize::from(fragment);
         let layout = self
             .editor
             .layout(line::text_cols(cols), (room / 2).clamp(1, INPUT_ROWS));
         let panel = line::panel(self, cols, room.saturating_sub(layout.rows.len()));
+
+        // --- The rows, top to bottom: each as it is written, and as the
+        // plain text it shows (for the next refresh to find its way back
+        // up, whatever became of the window: see `Drawn`). ---
+        let mut rows: Vec<(String, String)> = Vec::new();
+
+        // 1. The in-progress output fragment, if any (dim when reasoning).
+        if fragment {
+            let shown = truncate_tail(&self.pending, cols.saturating_sub(1).max(1));
+            let shown = input::clip(&shown, cols).to_string();
+            let style = if self.pending_dim { term::DIM } else { "" };
+            rows.push((format!("{style}{shown}{}", term::RESET), shown));
+        }
+
+        // 2. The draft, wrapped.
         let top = rows.len();
         let last = layout.rows.len() - 1;
         for (n, row) in layout.rows.iter().enumerate() {
@@ -2064,28 +2080,61 @@ impl Renderer {
                 (false, true) => "↓ ",
                 (false, false) => "  ",
             };
-            let end = if n > 0 { "\r\n" } else { "" };
-            write!(out, "{end}{gutter}{}", row.text)?;
-            rows.push((PROMPT_COLS + row.width) as u16);
+            let text = format!("{gutter}{}", row.text);
+            let text = input::clip(&text, cols).to_string();
+            rows.push((text.clone(), text));
         }
+
+        // 3. What the input line shows under it.
         for row in &panel.rows {
-            write!(out, "\r\n")?;
+            let (mut written, mut plain) = (String::new(), String::new());
             for (text, tone) in row {
                 let style = match tone {
                     complete::Tone::Plain => "",
                     complete::Tone::Dim => term::DIM,
                     complete::Tone::Chosen => term::REVERSE,
                 };
-                write!(out, "{style}{text}{}", term::RESET)?;
+                let text = input::clip(text, cols - input::text_width(&plain));
+                written.push_str(&format!("{style}{text}{}", term::RESET));
+                plain.push_str(text);
             }
-            rows.push(complete::row_width(row) as u16);
+            rows.push((written, plain));
         }
 
-        // Park the cursor where typing goes.
+        // Where typing goes.
         let (row, col) = match panel.cursor {
             Some((row, col)) => (top + layout.rows.len() + row, col),
             None => (top + layout.cursor.0, PROMPT_COLS + layout.cursor.1),
         };
+        let col = col.min(cols - 1);
+
+        // 4. The status strip: a reverse-video bar padded to full width.
+        if strip {
+            let bar = pad_to(&self.status_line(), cols);
+            rows.push((format!("{}{bar}{}", term::REVERSE, term::RESET), bar));
+        }
+
+        // --- Draw them. The rows above the cursor's fill the window's
+        // width and run on into the next, so that to the terminal all
+        // there is from the region's first column to the cursor is one
+        // line (see `Drawn`); the others end where their text does. ---
+        let mut line = String::new();
+        for (n, (written, plain)) in rows.iter().enumerate() {
+            write!(out, "{written}")?;
+            if n < row {
+                let fill = " ".repeat(cols - input::text_width(plain));
+                write!(out, "{fill}")?;
+                line.push_str(plain);
+                line.push_str(&fill);
+            } else if n + 1 < rows.len() {
+                write!(out, "\r\n")?;
+            }
+            if n == row {
+                line.push_str(plain);
+            }
+        }
+
+        // Park the cursor where typing goes.
         write!(
             out,
             "{}{}{}",
@@ -2095,7 +2144,7 @@ impl Renderer {
         )?;
         self.drawn = Some(Drawn {
             width,
-            rows,
+            line,
             cursor: (row as u16, col as u16),
         });
         out.flush()
@@ -2105,40 +2154,131 @@ impl Renderer {
 /// The most rows the draft takes on the screen; a longer one scrolls.
 const INPUT_ROWS: usize = 12;
 
-/// The live region as it was last drawn.
+/// What Ctrl-Z is answered with.
+const NO_SUSPEND: &str = "Ctrl-Z does not suspend atelier · Ctrl-D on an empty line leaves it";
+
+/// What a terminal does with the lines on its screen when its window
+/// changes width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reflow {
+    /// Wraps them again at the new width, the cursor staying with its
+    /// character: most terminals.
+    Wraps,
+    /// Leaves each row where it is, cut off at the new edge: xterm, the
+    /// Linux console.
+    Cuts,
+}
+
+/// Which of the two this terminal was last seen to do ([`Drawn::above`]).
+static REFLOW: Mutex<Option<Reflow>> = Mutex::new(None);
+
+/// The live region as it was last drawn: what the next refresh needs to
+/// find its top again, whatever the window became in between.
+///
+/// The top is so many rows above the cursor, and the cursor is the one
+/// thing whose place is known after the window changed size. How many
+/// rows depends on the terminal. One that *cuts* its rows leaves them
+/// where they were: as many as were drawn. One that *wraps* its lines
+/// again moved the cursor with its character, and the rows above the
+/// cursor became more rows, or fewer. Atelier does not guess which kind
+/// the terminal is: it draws so that the two agree wherever they can, and
+/// where they cannot, the terminal itself tells.
+///
+/// - With the cursor on the region's first row — a draft of one row, and
+///   no output line in progress — nothing is above it, in either kind.
+/// - The rows above the cursor's are drawn as wide as the window, each
+///   running on into the next: to the terminal, all there is from the
+///   region's first column to the cursor is *one line*. A terminal that
+///   wraps again wraps that line as a whole, so where it put the cursor is
+///   plain arithmetic ([`Drawn::wrapped`]) — and, unlike in one that cuts,
+///   it is in another *column* than before. The terminal is asked where
+///   its cursor is ([`term::cursor`]), and the column says which kind it
+///   is.
+/// - Where the column cannot tell (both kinds leave the cursor in the
+///   same one), what the terminal was last seen to do is what it is taken
+///   to do; and with nothing seen yet — or on a terminal that does not
+///   answer — the top is taken to be at the nearer of the two places.
+///   That never reaches above the region, into the scrollback; at worst
+///   the rows of the old region above it stay there.
 struct Drawn {
     /// How wide the window was.
     width: u16,
-    /// The columns each of its rows took, top to bottom.
-    rows: Vec<u16>,
-    /// Where the cursor was left: the row among them, and the column.
+    /// What the terminal has as one line: the text from the region's
+    /// first column to the end of the cursor's row, the rows above that
+    /// one filled to the window's width.
+    line: String,
+    /// Where the cursor was left: the row of the region, and the column.
     cursor: (u16, u16),
 }
 
 impl Drawn {
-    /// How many rows above the cursor the region starts, now that the
-    /// window is `width` columns wide. In a window that got narrower the
-    /// terminal has wrapped the rows that no longer fit — the status strip
-    /// always, being as wide as the window was — and the cursor went down
-    /// with them ([`term::rewraps`] says whether the terminal is one that
-    /// does).
-    fn above(&self, width: u16) -> u16 {
-        let (row, col) = self.cursor;
-        if width >= self.width || !term::rewraps() {
-            return row;
+    /// Where a terminal that wraps its lines again has the cursor now that
+    /// the window is `width` columns wide: how many rows under the
+    /// region's first, and the column. Where terminals differ — a cursor
+    /// past the last column of a full row — it is the place that is the
+    /// fewer rows down.
+    fn wrapped(&self, width: u16) -> (u16, u16) {
+        let width = usize::from(width.max(1));
+        // The cursor's place in the line, in columns.
+        let at = usize::from(self.cursor.0) * usize::from(self.width) + usize::from(self.cursor.1);
+        let (mut row, mut col, mut done) = (0usize, 0usize, 0usize);
+        let mut cells = self.line.chars().map(input::char_width).filter(|w| *w > 0);
+        loop {
+            // The next character's columns; past the line's end, a blank's.
+            let next = cells.next();
+            let cell = next.unwrap_or(1);
+            let fits = col + cell <= width;
+            if done >= at {
+                let (row, col) = match (fits, next) {
+                    (true, _) => (row, col),
+                    // The character at the cursor went to the next row.
+                    (false, Some(_)) => (row + 1, 0),
+                    // Past the end of a full row is still that row.
+                    (false, None) => (row, width - 1),
+                };
+                return (row as u16, col as u16);
+            }
+            // A character that does not fit goes to the next row whole.
+            if !fits {
+                (row, col) = (row + 1, 0);
+            }
+            col += cell;
+            done += cell;
         }
-        let width = width.max(1);
-        let row = usize::from(row).min(self.rows.len());
-        let wrapped: u16 = self.rows[..row]
-            .iter()
-            .map(|w| (*w).max(1).div_ceil(width))
-            .sum();
-        // A cursor past the end of its row's text stays with the last
-        // character of it. (Where terminals differ, this is the count
-        // that walks up too little rather than into the scrollback.)
-        let at_end = self.rows.get(row).is_some_and(|w| col >= *w);
-        let within = if at_end { col.saturating_sub(1) } else { col };
-        wrapped + within / width
+    }
+
+    /// How many rows above the cursor the region starts, now that the
+    /// window is `width` columns wide. `seen` asks the terminal where its
+    /// cursor is, and `known` is what it was last seen to do with a window
+    /// that changes width.
+    fn above(
+        &self,
+        width: u16,
+        known: &mut Option<Reflow>,
+        seen: impl FnOnce() -> Option<(u16, u16)>,
+    ) -> u16 {
+        let (cut, cut_col) = (self.cursor.0, self.cursor.1.min(width.max(1) - 1));
+        if width == self.width {
+            return cut;
+        }
+        let (wrapped, wrapped_col) = self.wrapped(width);
+        if wrapped == cut {
+            return cut;
+        }
+        if wrapped_col != cut_col {
+            match seen() {
+                Some((_, col)) if col == wrapped_col => *known = Some(Reflow::Wraps),
+                Some((_, col)) if col == cut_col => *known = Some(Reflow::Cuts),
+                // In neither place: a terminal that does something else.
+                Some(_) => return wrapped.min(cut),
+                None => {}
+            }
+        }
+        match known {
+            Some(Reflow::Wraps) => wrapped,
+            Some(Reflow::Cuts) => cut,
+            None => wrapped.min(cut),
+        }
     }
 }
 
@@ -2151,7 +2291,11 @@ impl Renderer {
         // Walk to the top-left of the previously drawn live region and wipe
         // it (nothing above it is ever touched).
         let up = match self.drawn.take() {
-            Some(drawn) => drawn.above(term::size().map_or(drawn.width, |(w, _)| w)),
+            Some(drawn) => {
+                let width = term::size().map_or(drawn.width, |(w, _)| w);
+                let mut known = REFLOW.lock().unwrap_or_else(|p| p.into_inner());
+                drawn.above(width, &mut known, || term::cursor(term::ANSWER_WAIT))
+            }
             None => 0,
         };
         write!(

@@ -12,6 +12,13 @@
 //! with the lines on the screen when the window gets narrower, and the
 //! emulator can be either kind ([`Reflow`]): the kind that wraps them
 //! again, as most do, and the kind that cuts them off.
+//!
+//! They differ too in what they answer when asked what they are and where
+//! their cursor is, in whether they mark what is pasted, and in whether
+//! they can tell Shift-Enter from Enter and how: the emulator can be each
+//! of those as well ([`Kind`]). It keeps what it was sent that a terminal
+//! of its kind would not have understood ([`Screen::strange`]): a test's
+//! proof that the program asked before it wrote.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -41,8 +48,83 @@ pub enum Reflow {
     /// Wraps them again at the new width, the cursor staying with its
     /// character: most terminals, and tmux.
     Wraps,
-    /// Cuts them off at the new edge: xterm, the Linux console, GNU screen.
+    /// Cuts them off at the new edge: xterm, the Linux console. (Not GNU
+    /// screen, which wraps them again: `tests/screen.rs` runs in a real
+    /// one.)
     Cuts,
+}
+
+/// How the terminal reports a key held with a modifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    /// As terminals always did: Shift-Enter is Enter.
+    Plain,
+    /// By kitty's keyboard protocol, once asked to (`CSI > flags u`).
+    Kitty,
+    /// By xterm's `modifyOtherKeys`, once asked to (`CSI > 4 ; level m`).
+    Other,
+}
+
+/// The kind of terminal the emulator is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub reflow: Reflow,
+    /// Whether it answers what it is asked: what it is, where its cursor
+    /// is. One that does not is a pipe with a window size.
+    pub answers: bool,
+    /// Whether it marks what is pasted, and says it knows that mode.
+    pub marks: bool,
+    pub keys: Keys,
+    /// The Linux console: it says so, and it misreads what is asked of
+    /// other terminals.
+    pub console: bool,
+}
+
+impl Kind {
+    /// A terminal of today that does `reflow`: it answers, marks what is
+    /// pasted, and reports keys as terminals always did.
+    pub fn of(reflow: Reflow) -> Kind {
+        Kind {
+            reflow,
+            answers: true,
+            marks: true,
+            keys: Keys::Plain,
+            console: false,
+        }
+    }
+
+    pub fn keys(self, keys: Keys) -> Kind {
+        Kind { keys, ..self }
+    }
+
+    /// One that does not mark what is pasted (GNU screen before 5).
+    pub fn unmarked(self) -> Kind {
+        Kind {
+            marks: false,
+            ..self
+        }
+    }
+
+    /// One that answers nothing.
+    pub fn mute(self) -> Kind {
+        Kind {
+            answers: false,
+            marks: false,
+            ..self
+        }
+    }
+
+    /// The Linux console: it cuts, marks nothing, and has neither way of
+    /// telling keys apart.
+    pub fn console() -> Kind {
+        Kind {
+            reflow: Reflow::Cuts,
+            answers: true,
+            marks: false,
+            keys: Keys::Plain,
+            console: true,
+        }
+    }
 }
 
 // ------------------------------------------------------------ the screen
@@ -106,6 +188,7 @@ struct Main {
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
+    kind: Kind,
     reflow: Reflow,
     /// Every row there is, those that scrolled off the top first: the
     /// window shows `rows` of them from `top` on (those past the end are
@@ -127,14 +210,28 @@ pub struct Screen {
     main: Option<Box<Main>>,
     /// An escape sequence, or a character, that has not all arrived.
     partial: Vec<u8>,
+    /// What it has to say to the program, not yet sent.
+    answers: Vec<u8>,
+    /// Kitty's keyboard flags as the program pushed them: the main
+    /// screen's, and the alternate one's.
+    key_flags: [Vec<u8>; 2],
+    /// The level `modifyOtherKeys` is at.
+    other_keys: u8,
+    /// What it was sent that a terminal of its kind does not understand.
+    strange: Vec<String>,
 }
 
 impl Screen {
     pub fn new(cols: usize, rows: usize, reflow: Reflow) -> Screen {
+        Screen::of(cols, rows, Kind::of(reflow))
+    }
+
+    pub fn of(cols: usize, rows: usize, kind: Kind) -> Screen {
         Screen {
             cols,
             rows,
-            reflow,
+            kind,
+            reflow: kind.reflow,
             lines: Vec::new(),
             top: 0,
             row: 0,
@@ -146,7 +243,118 @@ impl Screen {
             paste_marks: false,
             main: None,
             partial: Vec::new(),
+            answers: Vec::new(),
+            key_flags: [Vec::new(), Vec::new()],
+            other_keys: 0,
+            strange: Vec::new(),
         }
+    }
+
+    /// Kitty's keyboard flags in effect on the screen that is up: 0 when
+    /// the program asked for none, or gave back what it asked for.
+    pub fn key_flags(&self) -> u8 {
+        let stack = &self.key_flags[usize::from(self.main.is_some())];
+        stack.last().copied().unwrap_or(0)
+    }
+
+    /// How many times the program asked for flags and has not given them
+    /// back: on the main screen, and on the alternate one.
+    pub fn key_stacks(&self) -> (usize, usize) {
+        (self.key_flags[0].len(), self.key_flags[1].len())
+    }
+
+    /// The level `modifyOtherKeys` is at.
+    pub fn other_keys(&self) -> u8 {
+        self.other_keys
+    }
+
+    /// What the program wrote that a terminal of this kind would have
+    /// shown as garbage, or taken for something else.
+    pub fn strange(&self) -> &[String] {
+        &self.strange
+    }
+
+    /// What the terminal has to send the program, taken from it.
+    fn take_answers(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.answers)
+    }
+
+    /// A question, or a setting of the keyboard: whether `params` and
+    /// `last` were one, which is then dealt with.
+    fn asked(&mut self, params: &str, last: u8) -> bool {
+        let kind = self.kind;
+        let whole = format!("CSI {params}{}", last as char);
+        let say = |screen: &mut Screen, answer: String| {
+            if kind.answers {
+                screen.answers.extend_from_slice(answer.as_bytes());
+            }
+        };
+        match (last, params) {
+            // What are you?
+            (b'c', "" | "0") => {
+                let what = if kind.console { "6" } else { "62;22" };
+                say(self, format!("\x1b[?{what}c"));
+            }
+            // Where is your cursor?
+            (b'n', "6") => {
+                let answer = format!("\x1b[{};{}R", self.row + 1, self.col + 1);
+                say(self, answer);
+            }
+            // Kitty's keyboard protocol: asked about by anyone, used only
+            // on a terminal that has it.
+            (b'u', "?") => {
+                if kind.keys == Keys::Kitty {
+                    let answer = format!("\x1b[?{}u", self.key_flags());
+                    say(self, answer);
+                }
+            }
+            (b'u', p) if p.starts_with(['>', '<', '=']) => {
+                if kind.keys != Keys::Kitty {
+                    self.strange.push(whole);
+                    return true;
+                }
+                let n: u8 = p[1..].split(';').next().unwrap().parse().unwrap_or(0);
+                let stack = &mut self.key_flags[usize::from(self.main.is_some())];
+                match p.as_bytes()[0] {
+                    b'>' => stack.push(n),
+                    b'<' => stack.truncate(stack.len().saturating_sub(usize::from(n.max(1)))),
+                    _ => match stack.last_mut() {
+                        Some(top) => *top = n,
+                        None => stack.push(n),
+                    },
+                }
+            }
+            // xterm's modifyOtherKeys: the Linux console takes the
+            // question for a setting of its own.
+            (b'm', "?4") => match kind.keys {
+                _ if kind.console => self.strange.push(whole),
+                Keys::Other => {
+                    let answer = format!("\x1b[>4;{}m", self.other_keys);
+                    say(self, answer);
+                }
+                _ => {}
+            },
+            (b'm', p) if p.starts_with('>') => {
+                if kind.keys != Keys::Other {
+                    self.strange.push(whole);
+                    return true;
+                }
+                let level = p.strip_prefix(">4;").and_then(|n| n.parse().ok());
+                self.other_keys = level.unwrap_or(0);
+            }
+            // Do you know the mode that marks pastes? (The Linux console
+            // prints the end of the question.)
+            (b'p', "?2004$") => match kind.marks {
+                _ if kind.console => self.strange.push(whole),
+                true => {
+                    let state = if self.paste_marks { 1 } else { 2 };
+                    say(self, format!("\x1b[?2004;{state}$y"));
+                }
+                false => {}
+            },
+            _ => return false,
+        }
+        true
     }
 
     /// The rows of the window, top to bottom, without what trails them.
@@ -253,6 +461,15 @@ impl Screen {
         found
     }
 
+    /// The row of the window the status strip is on — the last one that
+    /// has anything in reverse video — if it is there.
+    pub fn strip_row(&self) -> Option<usize> {
+        (0..self.rows).rev().find(|row| {
+            let row = self.lines.get(self.top + row);
+            row.is_some_and(|row| row.cells.iter().any(|cell| cell.reverse))
+        })
+    }
+
     /// How many columns are in reverse video in each row of the window
     /// that has any: the status strip, as wide as it was drawn.
     pub fn strips(&self) -> Vec<usize> {
@@ -348,6 +565,9 @@ impl Screen {
     }
 
     fn csi(&mut self, params: &str, last: u8) {
+        if self.asked(params, last) {
+            return;
+        }
         let private = params.starts_with('?');
         let numbers: Vec<usize> = params
             .trim_start_matches('?')
@@ -407,7 +627,7 @@ impl Screen {
                 let on = last == b'h';
                 match numbers[0] {
                     25 => self.cursor_shown = on,
-                    2004 => self.paste_marks = on,
+                    2004 => self.paste_marks = on && self.kind.marks,
                     1049 if on && self.main.is_none() => {
                         self.main = Some(Box::new(Main {
                             lines: std::mem::take(&mut self.lines),
@@ -596,8 +816,15 @@ pub struct Term {
 }
 
 impl Term {
-    /// Start `cmd` on a terminal of `cols` by `rows`.
-    pub fn spawn(mut cmd: Command, cols: u16, rows: u16, reflow: Reflow) -> Term {
+    /// Start `cmd` on a terminal of `cols` by `rows` that does `reflow`
+    /// and is otherwise a terminal of today ([`Kind::of`]).
+    pub fn spawn(cmd: Command, cols: u16, rows: u16, reflow: Reflow) -> Term {
+        Term::spawn_on(cmd, cols, rows, Kind::of(reflow))
+    }
+
+    /// Start `cmd` on a terminal of `cols` by `rows`, of this `kind`. The
+    /// program is told nothing of the kind: it has the terminal to ask.
+    pub fn spawn_on(mut cmd: Command, cols: u16, rows: u16, kind: Kind) -> Term {
         const O_RDWR: i32 = 2;
         const O_NOCTTY: i32 = 0o400;
         // SAFETY: plain calls into the C library std links, on a
@@ -622,12 +849,6 @@ impl Term {
                 .open(&slave)
                 .expect("open the terminal")
         };
-        // What the program takes the terminal for (see `term::rewraps`).
-        cmd.env_remove("TMUX").env_remove("STY");
-        match reflow {
-            Reflow::Wraps => cmd.env_remove("XTERM_VERSION"),
-            Reflow::Cuts => cmd.env("XTERM_VERSION", "XTerm(390)"),
-        };
         let child = cmd
             .stdin(end())
             .stdout(end())
@@ -635,20 +856,28 @@ impl Term {
             .spawn()
             .expect("spawn the program on a terminal");
         let seen = Arc::new(Mutex::new(Seen {
-            screen: Screen::new(usize::from(cols), usize::from(rows), reflow),
+            screen: Screen::of(usize::from(cols), usize::from(rows), kind),
             raw: Vec::new(),
         }));
         let sink = Arc::clone(&seen);
         let mut reader = master.try_clone().unwrap();
+        let mut writer = master.try_clone().unwrap();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                let mut seen = sink.lock().unwrap();
-                seen.raw.extend_from_slice(&buf[..n]);
-                seen.screen.write(&buf[..n]);
+                let answers = {
+                    let mut seen = sink.lock().unwrap();
+                    seen.raw.extend_from_slice(&buf[..n]);
+                    seen.screen.write(&buf[..n]);
+                    seen.screen.take_answers()
+                };
+                // What it was asked, it answers: typed to the program.
+                if !answers.is_empty() && writer.write_all(&answers).is_err() {
+                    break;
+                }
             }
         });
         Term {
@@ -779,6 +1008,17 @@ impl Term {
         for chunk in bytes.chunks(1024) {
             self.master.write_all(chunk).expect("paste");
         }
+    }
+
+    /// Paste `text` as a terminal that does not mark what is pasted does:
+    /// typed all at once, its newlines as carriage returns.
+    pub fn paste_unmarked(&mut self, text: &str) {
+        assert!(
+            !self.screen().paste_marks,
+            "this terminal marks what is pasted"
+        );
+        let bytes = text.replace('\n', "\r");
+        self.master.write_all(bytes.as_bytes()).expect("paste");
     }
 
     /// Give the window another size. What the program has written so far

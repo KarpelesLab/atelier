@@ -227,30 +227,11 @@ pub fn size() -> Option<(u16, u16)> {
     (ws.cols > 0 && ws.rows > 0).then_some((ws.cols, ws.rows))
 }
 
-/// Whether the terminal wraps again the lines that are on its screen when
-/// its window gets narrower, as most do. Not xterm, the Linux console or
-/// GNU screen, which cut them off at the new edge: told by what they put
-/// in the environment (tmux, which does wrap again, runs inside any of
-/// them). A terminal reached over a connection that does not carry these
-/// variables is taken for one that does.
-pub fn rewraps() -> bool {
-    static REWRAPS: OnceLock<bool> = OnceLock::new();
-    *REWRAPS.get_or_init(|| {
-        let var = |key: &str| std::env::var(key).unwrap_or_default();
-        if !var("TMUX").is_empty() {
-            return true;
-        }
-        let term = var("TERM");
-        !(std::env::var_os("XTERM_VERSION").is_some()
-            || term == "linux"
-            || term.starts_with("screen"))
-    })
-}
-
 /// Raw mode: keys arrive as typed — unbuffered, unechoed, Ctrl-C included —
 /// and output is written as is (so a newline is `\r\n`); what is pasted
-/// arrives marked as such. Dropping it restores the modes the terminal
-/// had, and its pastes are plain input again.
+/// arrives marked as such, and the terminal is asked what it can do (see
+/// [`Terminal`]). Dropping it restores the modes the terminal had: its
+/// pastes are plain input again, and its keys are reported as they were.
 pub struct RawMode {
     saved: Termios,
 }
@@ -270,12 +251,20 @@ impl RawMode {
         ioctl(STDIN, os::SET_MODES, &mut raw)?;
         *saved_modes() = Some(saved);
         paste_marks(true);
+        let question = terminal().introduce();
+        if let Some(question) = question {
+            say(&question);
+        }
         Ok(Self { saved })
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // An answer still on its way would be typed to whoever reads the
+        // terminal next: the shell.
+        settle();
+        plain_keys();
         paste_marks(false);
         let _ = ioctl(STDIN, os::SET_MODES, &mut self.saved);
         *saved_modes() = None;
@@ -293,21 +282,342 @@ fn saved_modes() -> std::sync::MutexGuard<'static, Option<Termios>> {
 /// `own::on_forced_exit`). Nothing to do when raw mode is not on.
 pub fn restore() {
     if let Some(mut saved) = *saved_modes() {
+        plain_keys();
         paste_marks(false);
         let _ = ioctl(STDIN, os::SET_MODES, &mut saved);
     }
 }
 
-/// Ask the terminal to mark what is pasted (`on`), or to send it as plain
-/// input again. Raw mode turns the marks on and off by itself; this is for
-/// while the keyboard is handed to a running command, which gets its input
-/// as a terminal would have sent it — and turns the marks on itself, on a
-/// terminal it writes to, if it wants them.
-pub fn paste_marks(on: bool) {
+/// Write `sequence` to the terminal, now.
+fn say(sequence: &str) {
     use std::io::Write;
     let mut out = io::stdout();
-    let _ = out.write_all(if on { PASTE_ON } else { PASTE_OFF }.as_bytes());
+    let _ = out.write_all(sequence.as_bytes());
     let _ = out.flush();
+}
+
+/// Ask the terminal to mark what is pasted (`on`), or to send it as plain
+/// input again.
+fn paste_marks(on: bool) {
+    say(if on { PASTE_ON } else { PASTE_OFF });
+}
+
+/// Whose the keyboard is: atelier's (`ours`), or a running command's that
+/// was handed it. The command gets its input as a terminal would have sent
+/// it to a program that asked for nothing — pastes unmarked, keys reported
+/// the old way — and asks for more itself, on a terminal it writes to, if
+/// it wants more. Raw mode does both by itself where it starts and ends.
+pub fn keyboard(ours: bool) {
+    if ours {
+        paste_marks(true);
+        extend_keys();
+        return;
+    }
+    // (An answer still on its way would be the command's input.)
+    settle();
+    plain_keys();
+    paste_marks(false);
+}
+
+// --- What the terminal says of itself. ---
+
+/// Asks which of kitty's keyboard flags are on: answered (`CSI ? flags u`)
+/// by the terminals that have that protocol, ignored by the others.
+const KEYS_QUERY: &str = "\x1b[?u";
+/// Asks what the terminal is (`CSI ? … c`): every terminal answers, so it
+/// goes last, and its answer says the questions before it have had theirs.
+const DEVICE_QUERY: &str = "\x1b[c";
+/// Asks whether the terminal knows the mode that marks pastes (2004):
+/// answered `CSI ? 2004 ; state $ y` by those that do.
+const PASTE_MARKS_QUERY: &str = "\x1b[?2004$p";
+/// Asks xterm how it reports keys held with modifiers (answered
+/// `CSI > 4 ; level m`) — followed by a reset of the text attributes, for
+/// the terminals that take the question for a request to underline.
+const OTHER_KEYS_QUERY: &str = "\x1b[?4m\x1b[0m";
+/// Asks where the cursor is: answered `CSI row ; column R`.
+const CURSOR_QUERY: &str = "\x1b[6n";
+/// Kitty's protocol: tell apart the keys that send the same bytes (its
+/// first flag) from here on, and back to how it was before.
+const KEYS_PUSH: &str = "\x1b[>1u";
+const KEYS_POP: &str = "\x1b[<u";
+
+/// How long an answer of the terminal's is waited for where one is needed
+/// to go on.
+pub const ANSWER_WAIT: Duration = Duration::from_millis(150);
+/// How long after a question its answer may still be on its way: past
+/// that, the terminal is one that does not answer it.
+const ANSWER_DUE: Duration = Duration::from_secs(1);
+
+/// An answer of the terminal's to something it was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    /// Where the cursor is: its row and column, from 1.
+    Cursor(u16, u16),
+    /// What it is — the Linux console, or anything else.
+    Device { console: bool },
+    /// It has kitty's keyboard protocol.
+    Keys,
+    /// xterm's `modifyOtherKeys`, and the level it is at.
+    OtherKeys(u8),
+    /// Whether it knows the mode that marks pastes.
+    PasteMarks(bool),
+}
+
+/// The answer a CSI sequence is, from its parameters and final byte.
+fn reply(params: &[u8], last: u8) -> Option<Reply> {
+    let text = std::str::from_utf8(params).ok()?;
+    match last {
+        b'R' => {
+            let (row, col) = text.split_once(';')?;
+            Some(Reply::Cursor(row.parse().ok()?, col.parse().ok()?))
+        }
+        b'c' => Some(Reply::Device {
+            console: text.strip_prefix('?')? == "6",
+        }),
+        b'u' => text.strip_prefix('?').map(|_| Reply::Keys),
+        b'm' => {
+            let level = text.strip_prefix(">4")?;
+            let level = level.strip_prefix(';').unwrap_or(level);
+            Some(Reply::OtherKeys(match level {
+                "" => 0,
+                level => level.parse().ok()?,
+            }))
+        }
+        b'y' => {
+            let state = text.strip_prefix("?2004;")?.strip_suffix('$')?;
+            // 1 and 2: on and off. 0 is "what mode?", 4 "never".
+            Some(Reply::PasteMarks(matches!(state, "1" | "2" | "3")))
+        }
+        _ => None,
+    }
+}
+
+/// How the terminal reports its keys, as atelier has set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Extended {
+    /// As it did when atelier started.
+    #[default]
+    No,
+    /// By kitty's protocol.
+    Kitty,
+    /// By xterm's `modifyOtherKeys`, which was at this level before.
+    OtherKeys(u8),
+}
+
+/// What is known of the terminal: what it was asked, what it answered, and
+/// what was switched on in it as a result.
+///
+/// Nothing is taken from the environment. A terminal is asked, once, the
+/// two questions that are safe on any ([`KEYS_QUERY`], [`DEVICE_QUERY`]);
+/// one that answers, and is not the Linux console — which would read the
+/// rest as settings of its own — is then asked the rest
+/// ([`PASTE_MARKS_QUERY`], [`OTHER_KEYS_QUERY`]). The answers come with
+/// the keys, at their own time: nothing waits for them, and a terminal
+/// that never answers is one that is told nothing more.
+#[derive(Debug, Default)]
+struct Terminal {
+    /// The first questions were asked.
+    introduced: bool,
+    /// The rest were, or will not be.
+    asked_more: bool,
+    /// It answers what it is asked.
+    answers: bool,
+    /// It has kitty's keyboard protocol.
+    keys: bool,
+    /// It has xterm's `modifyOtherKeys`, at this level.
+    other_keys: Option<u8>,
+    /// It marks what is pasted: it said it knows the mode, or a paste
+    /// arrived marked.
+    marks: bool,
+    extended: Extended,
+    /// The answers that close a batch of questions and have not come, and
+    /// when the last of those was asked.
+    due: u32,
+    asked_at: Option<Instant>,
+    /// The questions about the cursor that have no answer yet, oldest
+    /// first, and the answers to the latest.
+    cursors_asked: u64,
+    cursors_due: VecDeque<(u64, Instant)>,
+    cursors: VecDeque<(u64, (u16, u16))>,
+}
+
+impl Terminal {
+    /// The first questions, the first time.
+    fn introduce(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.introduced, true) {
+            return None;
+        }
+        self.expect();
+        Some(format!("{KEYS_QUERY}{DEVICE_QUERY}"))
+    }
+
+    /// One more answer that closes a batch is on its way.
+    fn expect(&mut self) {
+        self.due += 1;
+        self.asked_at = Some(Instant::now());
+    }
+
+    /// Whether an answer may still be on its way.
+    fn waiting(&self) -> bool {
+        let recent = |at: &Instant| at.elapsed() < ANSWER_DUE;
+        (self.due > 0 && self.asked_at.as_ref().is_some_and(recent))
+            || self.cursors_due.back().is_some_and(|(_, at)| recent(at))
+    }
+
+    /// The terminal answered: what to ask it next, if anything.
+    fn hear(&mut self, reply: Reply) -> Option<String> {
+        match reply {
+            Reply::Keys => self.keys = true,
+            Reply::OtherKeys(level) => self.other_keys = Some(level),
+            Reply::PasteMarks(known) => self.marks |= known,
+            Reply::Cursor(row, col) => {
+                self.forget_cursors();
+                if let Some((asked, _)) = self.cursors_due.pop_front() {
+                    let at = (row.saturating_sub(1), col.saturating_sub(1));
+                    self.cursors.push_back((asked, at));
+                    if self.cursors.len() > 4 {
+                        self.cursors.pop_front();
+                    }
+                }
+            }
+            Reply::Device { console } => {
+                self.answers = true;
+                self.due = self.due.saturating_sub(1);
+                if std::mem::replace(&mut self.asked_more, true) || console {
+                    return None;
+                }
+                let mut more = String::from(PASTE_MARKS_QUERY);
+                if !self.keys {
+                    more.push_str(OTHER_KEYS_QUERY);
+                }
+                more.push_str(DEVICE_QUERY);
+                self.expect();
+                return Some(more);
+            }
+        }
+        None
+    }
+
+    /// Stop waiting for the answers about the cursor that never came.
+    fn forget_cursors(&mut self) {
+        while let Some((_, at)) = self.cursors_due.front() {
+            if at.elapsed() < ANSWER_DUE {
+                break;
+            }
+            self.cursors_due.pop_front();
+        }
+    }
+
+    /// Ask where the cursor is, of a terminal that answers: the number of
+    /// the question, to find its answer by.
+    fn ask_cursor(&mut self) -> Option<u64> {
+        if !self.answers {
+            return None;
+        }
+        self.forget_cursors();
+        self.cursors_asked += 1;
+        self.cursors_due
+            .push_back((self.cursors_asked, Instant::now()));
+        Some(self.cursors_asked)
+    }
+
+    fn cursor(&self, asked: u64) -> Option<(u16, u16)> {
+        let found = self.cursors.iter().find(|(n, _)| *n == asked);
+        found.map(|(_, at)| *at)
+    }
+
+    /// Have the keys that send the same bytes told apart, on a terminal
+    /// that said it can: what to write for that.
+    fn extend(&mut self) -> Option<&'static str> {
+        if self.extended != Extended::No {
+            return None;
+        }
+        match (self.keys, self.other_keys) {
+            (true, _) => {
+                self.extended = Extended::Kitty;
+                Some(KEYS_PUSH)
+            }
+            // (Already on, by the user's own setting: left as it is.)
+            (false, Some(0)) => {
+                self.extended = Extended::OtherKeys(0);
+                Some("\x1b[>4;1m")
+            }
+            _ => None,
+        }
+    }
+
+    /// Have the keys reported as they were when atelier started: what to
+    /// write for that.
+    fn plain(&mut self) -> Option<String> {
+        match std::mem::take(&mut self.extended) {
+            Extended::No => None,
+            Extended::Kitty => Some(KEYS_POP.into()),
+            Extended::OtherKeys(level) => Some(format!("\x1b[>4;{level}m")),
+        }
+    }
+
+    /// Whether a paste would arrive unmarked, as if typed: on a terminal
+    /// that answers what it is asked and has not said, or shown, that it
+    /// marks pastes. One that answers nothing is not a terminal a person
+    /// pastes into — a program is typing.
+    fn unmarked(&self) -> bool {
+        self.answers && !self.marks
+    }
+}
+
+/// What is known of this process's terminal.
+fn terminal() -> std::sync::MutexGuard<'static, Terminal> {
+    static TERMINAL: OnceLock<Mutex<Terminal>> = OnceLock::new();
+    TERMINAL
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Have the terminal tell apart the keys that send the same bytes — Enter
+/// with Shift from Enter, above all — if it said it can: by kitty's
+/// keyboard protocol, or by xterm's `modifyOtherKeys`. For the main screen
+/// (kitty's protocol is set for each screen on its own), every time it is
+/// drawn on: nothing is written once it is on, or to a terminal that has
+/// neither. Undone by [`RawMode`] and by [`restore`], and for a command
+/// that is handed the keyboard ([`keyboard`]).
+pub fn extend_keys() {
+    let sequence = terminal().extend();
+    if let Some(sequence) = sequence {
+        say(sequence);
+    }
+}
+
+fn plain_keys() {
+    let sequence = terminal().plain();
+    if let Some(sequence) = sequence {
+        say(&sequence);
+    }
+}
+
+/// Wait, a moment at most, for the answers that are still on their way,
+/// and drop them: so that they are nobody else's input.
+fn settle() {
+    if !terminal().waiting() {
+        return;
+    }
+    // (Not from under a reader of the keyboard: there is none on the way
+    // out, and one that is stuck is not waited for.)
+    let input = INPUT.get_or_init(|| Mutex::new(Input::start()));
+    if let Ok(mut input) = input.try_lock() {
+        input.until(ANSWER_WAIT, || !terminal().waiting());
+    }
+}
+
+/// Where the terminal has its cursor — the row of the window and the
+/// column, from 0 — asked now and waited for up to `wait`: `None` from a
+/// terminal that does not say. What is typed meanwhile is kept, in order,
+/// for [`poll`].
+pub fn cursor(wait: Duration) -> Option<(u16, u16)> {
+    let asked = terminal().ask_cursor()?;
+    say(CURSOR_QUERY);
+    input().until(wait, || terminal().cursor(asked).is_some());
+    terminal().cursor(asked)
 }
 
 // --- Keys. ---
@@ -318,6 +628,9 @@ const ESC_WAIT: Duration = Duration::from_millis(25);
 /// How long a paste may stall before what has arrived of it is taken for
 /// all of it: the mark that ends it was lost on the way.
 const PASTE_STALL: Duration = Duration::from_secs(2);
+/// How long the next read of a paste that came unmarked is waited for: the
+/// rest of it follows at once.
+const PASTE_GAP: Duration = Duration::from_millis(30);
 
 /// What the front of the input buffer holds.
 #[derive(Debug, PartialEq)]
@@ -326,6 +639,8 @@ enum Parsed {
     Key(Key, usize),
     /// The mark that starts a paste, and the bytes it took.
     Paste(usize),
+    /// An answer of the terminal's to a question, and the bytes it took.
+    Reply(Reply, usize),
     /// Bytes that mean nothing to us (an unknown sequence), to drop.
     Skip(usize),
     /// The start of something; more bytes are needed.
@@ -377,6 +692,9 @@ fn parse_escape(buf: &[u8]) -> Parsed {
             if (params, last) == (b"200", b'~') {
                 return Parsed::Paste(len);
             }
+            if let Some(reply) = reply(params, last) {
+                return Parsed::Reply(reply, len);
+            }
             match csi(params, last) {
                 Some(key) => Parsed::Key(key, len),
                 None => Parsed::Skip(len),
@@ -412,15 +730,19 @@ fn parse_escape(buf: &[u8]) -> Parsed {
 
 /// The key a CSI sequence stands for, from its parameters and final byte.
 fn csi(params: &[u8], last: u8) -> Option<Key> {
-    // `1;5C`: the second parameter says which modifiers are held, as one
-    // more than their sum (Shift 1, Alt 2, Ctrl 4).
-    let mut fields = params.split(|&b| b == b';');
-    let first = fields.next().unwrap_or(b"");
-    let number =
-        |field: Option<&[u8]>| -> Option<u32> { std::str::from_utf8(field?).ok()?.parse().ok() };
-    let second = number(fields.next());
-    let third = number(fields.next());
-    let held = second.map_or(0, |m| m.saturating_sub(1));
+    // Numbers between `;`. (Kitty's protocol may add to one, after a `:`,
+    // what is not asked for here: the key as shifted, the kind of event.)
+    let mut fields = params.split(|&b| b == b';').map(|field| {
+        let number = field.split(|&b| b == b':').next().unwrap_or(b"");
+        std::str::from_utf8(number).ok()?.parse::<u32>().ok()
+    });
+    let first = fields.next().flatten();
+    let second = fields.next().flatten();
+    let third = fields.next().flatten();
+    // `1;5C`: the second number says which modifiers are held, as one more
+    // than their sum — Shift 1, Alt 2, Ctrl 4, then Super 8, Hyper 16 and
+    // Meta 32. (Above those, Caps Lock and Num Lock: not keys held.)
+    let held = second.map_or(0, |m| m.saturating_sub(1)) & 0x3f;
     let (alt, ctrl) = (held & 2 != 0, held & 4 != 0);
     let word = alt || ctrl;
     Some(match last {
@@ -433,28 +755,114 @@ fn csi(params: &[u8], last: u8) -> Option<Key> {
         b'H' => Key::Home,
         b'F' => Key::End,
         b'Z' => Key::BackTab,
-        b'~' => match first {
-            b"1" | b"7" => Key::Home,
-            b"4" | b"8" => Key::End,
+        b'~' => match first? {
+            1 | 7 => Key::Home,
+            4 | 8 => Key::End,
             // Delete; with Alt or Ctrl, the word ahead (as Alt-D).
-            b"3" if word => Key::Alt('d'),
-            b"3" => Key::Delete,
-            // `27;<modifiers>;13~`: Enter with a modifier, as xterm's
-            // modifyOtherKeys reports it.
-            b"27" if third == Some(13) && held != 0 => Key::AltEnter,
+            3 if word => Key::Alt('d'),
+            3 => Key::Delete,
+            // `27;<modifiers>;<key>~`: a key with its modifiers, as
+            // xterm's modifyOtherKeys reports it.
+            27 => return reported(third?, held),
             _ => return None,
         },
-        // `13;<modifiers>u`: the same, as the terminals that report keys
-        // this way do (kitty's protocol, "CSI u").
-        b'u' if first == b"13" && held != 0 => Key::AltEnter,
-        b'u' if first == b"13" => Key::Enter,
-        b'u' if first == b"9" && held & 1 != 0 => Key::BackTab,
-        b'u' if first == b"9" => Key::Tab,
-        b'u' if first == b"127" && word => Key::AltBackspace,
-        b'u' if first == b"127" => Key::Backspace,
-        b'u' if first == b"27" => Key::Esc,
+        // `<key>;<modifiers>u`: the same, as kitty's protocol reports it
+        // ("CSI u").
+        b'u' => return reported(first?, held),
         _ => return None,
     })
+}
+
+/// The key a terminal reported by its number, with the modifiers `held`
+/// (Shift 1, Alt 2, Ctrl 4, others above): the key it is on a terminal
+/// that reports nothing of the kind, so that a key means the same whether
+/// or not the terminal was asked to tell it apart. The one exception is
+/// the reason to ask: Enter with a modifier is [`Key::AltEnter`].
+fn reported(code: u32, held: u32) -> Option<Key> {
+    // With Super, Hyper or Meta it is somebody else's shortcut.
+    if held & 0x38 != 0 {
+        return None;
+    }
+    let (shift, alt, ctrl) = (held & 1 != 0, held & 2 != 0, held & 4 != 0);
+    let word = alt || ctrl;
+    // The keypad's keys are the keys they double (kitty's numbers).
+    let code = match code {
+        57399..=57408 => u32::from(b'0') + (code - 57399),
+        57409 => u32::from(b'.'),
+        57410 => u32::from(b'/'),
+        57411 => u32::from(b'*'),
+        57412 => u32::from(b'-'),
+        57413 => u32::from(b'+'),
+        57414 => 13,
+        57415 => u32::from(b'='),
+        57416 => u32::from(b','),
+        57417 if word => return Some(Key::WordLeft),
+        57417 => return Some(Key::Left),
+        57418 if word => return Some(Key::WordRight),
+        57418 => return Some(Key::Right),
+        57419 => return Some(Key::Up),
+        57420 => return Some(Key::Down),
+        57423 => return Some(Key::Home),
+        57424 => return Some(Key::End),
+        57426 if word => return Some(Key::Alt('d')),
+        57426 => return Some(Key::Delete),
+        other => other,
+    };
+    Some(match code {
+        13 if held != 0 => Key::AltEnter,
+        13 => Key::Enter,
+        9 if shift => Key::BackTab,
+        9 => Key::Tab,
+        27 => Key::Esc,
+        8 | 127 if word => Key::AltBackspace,
+        8 | 127 => Key::Backspace,
+        _ => {
+            // (The numbers kitty gives the keys that type nothing — F1,
+            // Caps Lock, the media keys — are characters for private use.)
+            let typed = |c: &char| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(c);
+            let c = char::from_u32(code).filter(typed)?;
+            match (ctrl, alt) {
+                // Ctrl with a key is the control character of old, which
+                // for four of them is another key's.
+                (true, false) => match c.to_ascii_lowercase() {
+                    'h' | '?' => Key::Backspace,
+                    'i' => Key::Tab,
+                    'm' => Key::Enter,
+                    '[' => Key::Esc,
+                    c @ 'a'..='z' => Key::Ctrl(c),
+                    _ => return None,
+                },
+                (true, true) => return None,
+                (false, true) if shift && c.is_ascii() => Key::Alt(c.to_ascii_uppercase()),
+                (false, true) if c.is_ascii() => Key::Alt(c),
+                (false, true) => return None,
+                (false, false) => Key::Char(c),
+            }
+        }
+    })
+}
+
+/// Whether `chunk` — all that one read of the terminal returned — is
+/// nothing but text: no key that is not a character, no escape sequence.
+fn text_only(chunk: &[u8]) -> bool {
+    let text = |b: &u8| (*b >= 0x20 && *b != 0x7f) || matches!(*b, b'\r' | b'\n' | b'\t');
+    chunk.iter().all(text)
+}
+
+/// Whether `chunk`, one read of a terminal that does not mark what is
+/// pasted, was pasted rather than typed: it is nothing but text, and in it
+/// a line ends — a carriage return, which typed is Enter — with more
+/// behind it. Nobody types the end of a line, Enter and the start of the
+/// next between two reads of the keyboard; a paste arrives that way.
+fn pasted_unmarked(chunk: &[u8]) -> bool {
+    if !text_only(chunk) {
+        return false;
+    }
+    let Some(text) = chunk.iter().position(|&b| b != b'\r') else {
+        return false;
+    };
+    let end = chunk[text..].iter().position(|&b| b == b'\r');
+    end.is_some_and(|end| text + end + 1 < chunk.len())
 }
 
 /// Where the mark that ends a paste starts in `buf`, if it is there.
@@ -472,12 +880,22 @@ fn paste_end(buf: &[u8]) -> Option<usize> {
 
 /// The keyboard: bytes from the reader thread, and what is being parsed.
 struct Input {
+    /// What each read of the terminal returned.
     bytes: Receiver<Vec<u8>>,
     buf: VecDeque<u8>,
     /// A paste under way: what of it has arrived, and when the last of
     /// that did.
     paste: Option<(Vec<u8>, Instant)>,
+    /// What was read while an answer of the terminal's was waited for
+    /// ([`Input::until`]): the next events, in order.
+    ready: VecDeque<Event>,
+    /// An answer of the terminal's ends the wait it arrives in.
+    answering: bool,
     last_size: Option<(u16, u16)>,
+    /// What is known of the terminal the bytes come from, and how to ask
+    /// it more.
+    told: fn() -> std::sync::MutexGuard<'static, Terminal>,
+    ask: fn(&str),
 }
 
 impl Input {
@@ -501,30 +919,48 @@ impl Input {
                 }
             }
         });
+        Self::reading(rx, terminal, say)
+    }
+
+    fn reading(
+        bytes: Receiver<Vec<u8>>,
+        told: fn() -> std::sync::MutexGuard<'static, Terminal>,
+        ask: fn(&str),
+    ) -> Self {
         Self {
-            bytes: rx,
+            bytes,
             buf: VecDeque::new(),
             paste: None,
+            ready: VecDeque::new(),
+            answering: false,
             last_size: size(),
+            told,
+            ask,
         }
     }
 
-    /// Wait up to `wait` for bytes; whether some arrived.
-    fn fill(&mut self, wait: Duration) -> io::Result<bool> {
+    /// Wait up to `wait` for what one read of the terminal returned.
+    fn read(&mut self, wait: Duration) -> io::Result<Option<Vec<u8>>> {
         match self.bytes.recv_timeout(wait) {
-            Ok(chunk) => {
-                self.buf.extend(chunk);
-                for chunk in self.bytes.try_iter() {
-                    self.buf.extend(chunk);
-                }
-                Ok(true)
-            }
-            Err(RecvTimeoutError::Timeout) => Ok(false),
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the terminal's input ended",
             )),
         }
+    }
+
+    /// Wait up to `wait` for bytes; whether some arrived.
+    fn fill(&mut self, wait: Duration) -> io::Result<bool> {
+        let Some(chunk) = self.read(wait)? else {
+            return Ok(false);
+        };
+        self.buf.extend(chunk);
+        for chunk in self.bytes.try_iter() {
+            self.buf.extend(chunk);
+        }
+        Ok(true)
     }
 
     /// Move what has arrived of the paste under way out of the buffer:
@@ -552,13 +988,34 @@ impl Input {
         None
     }
 
+    /// The paste that `text` is the first read of, on a terminal that does
+    /// not mark it ([`pasted_unmarked`]): with the reads that follow at
+    /// once, for as long as they are text.
+    fn unmarked_paste(&mut self, mut text: Vec<u8>) -> String {
+        while let Ok(more) = self.bytes.recv_timeout(PASTE_GAP) {
+            if !text_only(&more) {
+                self.buf.extend(more);
+                break;
+            }
+            text.extend(more);
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
     fn poll(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if let Some(event) = self.ready.pop_front() {
+            return Ok(Some(event));
+        }
         let now = size();
         if now != self.last_size {
             self.last_size = now;
             return Ok(Some(Event::Resize));
         }
-        let deadline = Instant::now() + timeout;
+        self.next(Instant::now() + timeout)
+    }
+
+    /// The next event off the terminal, waited for until `deadline`.
+    fn next(&mut self, deadline: Instant) -> io::Result<Option<Event>> {
         loop {
             if self.paste.is_some() {
                 if let Some(text) = self.pasted() {
@@ -572,9 +1029,16 @@ impl Input {
             }
             if self.buf.is_empty() {
                 let left = deadline.saturating_duration_since(Instant::now());
-                if !self.fill(left)? {
+                let Some(chunk) = self.read(left)? else {
                     return Ok(None);
+                };
+                // One read, looked at whole before its keys are: a paste
+                // the terminal did not mark is told by how it arrives.
+                if (self.told)().unmarked() && pasted_unmarked(&chunk) {
+                    let text = self.unmarked_paste(chunk);
+                    return Ok(Some(Event::Paste(text)));
                 }
+                self.buf.extend(chunk);
             }
             match parse(self.buf.make_contiguous()) {
                 Parsed::Key(key, n) => {
@@ -584,6 +1048,18 @@ impl Input {
                 Parsed::Paste(n) => {
                     self.buf.drain(..n);
                     self.paste = Some((Vec::new(), Instant::now()));
+                    // It marks what is pasted: seen.
+                    (self.told)().marks = true;
+                }
+                Parsed::Reply(reply, n) => {
+                    self.buf.drain(..n);
+                    let more = (self.told)().hear(reply);
+                    if let Some(more) = more {
+                        (self.ask)(&more);
+                    }
+                    if self.answering {
+                        return Ok(None);
+                    }
                 }
                 Parsed::Skip(n) => {
                     self.buf.drain(..n);
@@ -600,6 +1076,23 @@ impl Input {
                 }
             }
         }
+    }
+
+    /// Read on until `done`, for `wait` at most, keeping what is typed
+    /// meanwhile for [`poll`](Self::poll): for an answer of the terminal's
+    /// that something waits for. Whether it came.
+    fn until(&mut self, wait: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + wait;
+        self.answering = true;
+        while !done() && Instant::now() < deadline {
+            match self.next(deadline) {
+                Ok(Some(event)) => self.ready.push_back(event),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        self.answering = false;
+        done()
     }
 }
 
@@ -626,8 +1119,9 @@ impl Input {
     }
 }
 
+static INPUT: OnceLock<Mutex<Input>> = OnceLock::new();
+
 fn input() -> std::sync::MutexGuard<'static, Input> {
-    static INPUT: OnceLock<Mutex<Input>> = OnceLock::new();
     INPUT
         .get_or_init(|| Mutex::new(Input::start()))
         .lock()
@@ -661,23 +1155,33 @@ mod tests {
                     out.push(k);
                     bytes = &bytes[n..];
                 }
-                Parsed::Skip(n) | Parsed::Paste(n) => bytes = &bytes[n..],
+                Parsed::Skip(n) | Parsed::Paste(n) | Parsed::Reply(_, n) => bytes = &bytes[n..],
                 Parsed::Incomplete => panic!("incomplete: {bytes:?}"),
             }
         }
         out
     }
 
+    thread_local! {
+        /// What the test's terminal is known for, and what it was asked:
+        /// each test's own (a test is a thread).
+        static TOLD: &'static Mutex<Terminal> = Box::leak(Box::new(Mutex::default()));
+        static ASKED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    fn told() -> std::sync::MutexGuard<'static, Terminal> {
+        TOLD.with(|told| *told).lock().unwrap()
+    }
+
+    fn asked() -> String {
+        ASKED.with(|asked| asked.borrow().clone())
+    }
+
     /// An [`Input`] fed by the test, and the end to feed it from.
     fn fed() -> (Input, mpsc::Sender<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
-        let input = Input {
-            bytes: rx,
-            buf: VecDeque::new(),
-            paste: None,
-            last_size: size(),
-        };
-        (input, tx)
+        let ask = |question: &str| ASKED.with(|asked| asked.borrow_mut().push_str(question));
+        (Input::reading(rx, told, ask), tx)
     }
 
     /// Every event `chunks` amount to, read as they arrive.
@@ -807,8 +1311,308 @@ mod tests {
                 Key::Enter,
             ]
         );
-        // A modified key that is not Enter is not taken for it.
-        assert_eq!(keys(b"\x1b[27;5;9~\x1b[97;5u"), []);
+        // With Super held it is somebody else's shortcut.
+        assert_eq!(keys(b"\x1b[13;9u\x1b[97;9u\x1b[27;9;13~"), []);
+    }
+
+    /// Every key the interface understands, as a terminal reports it once
+    /// asked to tell keys apart by kitty's protocol: the key it was.
+    #[test]
+    fn keys_reported_by_kitty_s_protocol() {
+        let cases: &[(&[u8], Key)] = &[
+            (b"\x1b[27u", Key::Esc),
+            (b"\x1b[99;5u", Key::Ctrl('c')),
+            (b"\x1b[100;5u", Key::Ctrl('d')),
+            (b"\x1b[108;5u", Key::Ctrl('l')),
+            (b"\x1b[114;5u", Key::Ctrl('r')),
+            (b"\x1b[116;5u", Key::Ctrl('t')),
+            (b"\x1b[122;5u", Key::Ctrl('z')),
+            (b"\x1b[97;5u", Key::Ctrl('a')),
+            (b"\x1b[101;5u", Key::Ctrl('e')),
+            (b"\x1b[107;5u", Key::Ctrl('k')),
+            (b"\x1b[117;5u", Key::Ctrl('u')),
+            (b"\x1b[119;5u", Key::Ctrl('w')),
+            // The line feed, the tab, the carriage return, the backspace
+            // and the escape are Ctrl with a letter too.
+            (b"\x1b[106;5u", Key::Ctrl('j')),
+            (b"\x1b[105;5u", Key::Tab),
+            (b"\x1b[109;5u", Key::Enter),
+            (b"\x1b[104;5u", Key::Backspace),
+            (b"\x1b[91;5u", Key::Esc),
+            (b"\x1b[98;3u", Key::Alt('b')),
+            (b"\x1b[102;3u", Key::Alt('f')),
+            (b"\x1b[100;3u", Key::Alt('d')),
+            (b"\x1b[98;4u", Key::Alt('B')),
+            (b"\x1b[13u", Key::Enter),
+            (b"\x1b[13;2u", Key::AltEnter),
+            (b"\x1b[13;3u", Key::AltEnter),
+            (b"\x1b[13;5u", Key::AltEnter),
+            (b"\x1b[9u", Key::Tab),
+            (b"\x1b[9;2u", Key::BackTab),
+            (b"\x1b[127u", Key::Backspace),
+            (b"\x1b[127;3u", Key::AltBackspace),
+            (b"\x1b[127;5u", Key::AltBackspace),
+            // The arrows and their kin keep the sequences they had, with
+            // the modifiers in them.
+            (b"\x1b[A", Key::Up),
+            (b"\x1b[1;5D", Key::WordLeft),
+            (b"\x1b[1;3C", Key::WordRight),
+            (b"\x1b[1;2C", Key::Right),
+            (b"\x1b[H", Key::Home),
+            (b"\x1b[F", Key::End),
+            (b"\x1b[3~", Key::Delete),
+            (b"\x1b[3;5~", Key::Alt('d')),
+            // The keypad: Enter, a digit with Ctrl held (alone it is the
+            // text it types), an arrow.
+            (b"\x1b[57414u", Key::Enter),
+            (b"\x1b[57414;2u", Key::AltEnter),
+            (b"\x1b[57417u", Key::Left),
+            (b"\x1b[57423u", Key::Home),
+            // Num Lock and Caps Lock are not keys held: Enter on the
+            // keypad with Num Lock on, Shift-Enter with it, an arrow.
+            (b"\x1b[57414;129u", Key::Enter),
+            (b"\x1b[13;130u", Key::AltEnter),
+            (b"\x1b[1;129A", Key::Up),
+            (b"\x1b[99;69u", Key::Ctrl('c')),
+            // What follows a `:` is more than was asked for.
+            (b"\x1b[13:13;2:1u", Key::AltEnter),
+        ];
+        for (bytes, key) in cases {
+            assert_eq!(keys(bytes), [*key], "{:?}", String::from_utf8_lossy(bytes));
+        }
+        // Text is still text, and a key nothing is bound to is no key.
+        assert_eq!(
+            keys("a\u{e9}".as_bytes()),
+            [Key::Char('a'), Key::Char('\u{e9}')]
+        );
+        assert_eq!(keys(b"\x1b[32;5u\x1b[57358u\x1b[97;7u"), []);
+    }
+
+    /// The same for xterm's `modifyOtherKeys`: at the level atelier sets
+    /// only what had no sequence of its own gets one, and at the level
+    /// above (a user's own setting) every key with a modifier does.
+    #[test]
+    fn keys_reported_by_modify_other_keys() {
+        let cases: &[(&[u8], Key)] = &[
+            (b"\x1b[27;2;13~", Key::AltEnter),
+            (b"\x1b[27;5;13~", Key::AltEnter),
+            (b"\x1b[27;3;13~", Key::AltEnter),
+            (b"\x1b[27;5;9~", Key::Tab),
+            (b"\x1b[27;2;9~", Key::BackTab),
+            (b"\x1b[27;5;127~", Key::AltBackspace),
+            (b"\x1b[27;5;99~", Key::Ctrl('c')),
+            (b"\x1b[27;5;100~", Key::Ctrl('d')),
+            (b"\x1b[27;5;122~", Key::Ctrl('z')),
+            (b"\x1b[27;5;106~", Key::Ctrl('j')),
+            (b"\x1b[27;3;98~", Key::Alt('b')),
+            (b"\x1b[27;2;65~", Key::Char('A')),
+            // What it leaves alone at the level atelier sets.
+            (b"\x03", Key::Ctrl('c')),
+            (b"\x1b", Key::Esc),
+            (b"\x1bb", Key::Alt('b')),
+            (b"\x1b[Z", Key::BackTab),
+            (b"\x1b[1;5C", Key::WordRight),
+        ];
+        for (bytes, key) in cases {
+            let got = match *bytes {
+                b"\x1b" => vec![Key::Esc],
+                bytes => keys(bytes),
+            };
+            assert_eq!(got, [*key], "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn the_terminal_s_answers_are_not_keys() {
+        assert_eq!(reply(b"24;13", b'R'), Some(Reply::Cursor(24, 13)));
+        assert_eq!(reply(b"?1;2", b'c'), Some(Reply::Device { console: false }));
+        assert_eq!(reply(b"?6", b'c'), Some(Reply::Device { console: true }));
+        assert_eq!(reply(b"?0", b'u'), Some(Reply::Keys));
+        assert_eq!(reply(b">4;0", b'm'), Some(Reply::OtherKeys(0)));
+        assert_eq!(reply(b">4;2", b'm'), Some(Reply::OtherKeys(2)));
+        assert_eq!(reply(b">4", b'm'), Some(Reply::OtherKeys(0)));
+        assert_eq!(reply(b"?2004;2$", b'y'), Some(Reply::PasteMarks(true)));
+        assert_eq!(reply(b"?2004;0$", b'y'), Some(Reply::PasteMarks(false)));
+        assert_eq!(reply(b"1;5", b'C'), None);
+        assert_eq!(reply(b"13;2", b'u'), None);
+        // Between keys, they are taken out and the keys are all there.
+        assert_eq!(
+            events(&[b"a\x1b[?1;2c\x1b[?0ub\x1b[?2004;2$y\x1b[>4;0m\x1b[3;4Rc"]),
+            [
+                Event::Key(Key::Char('a')),
+                Event::Key(Key::Char('b')),
+                Event::Key(Key::Char('c')),
+            ]
+        );
+        let known = told();
+        assert!(known.answers && known.keys && known.marks);
+        assert_eq!(known.other_keys, Some(0));
+        // It was asked the rest when it said what it is.
+        assert_eq!(asked(), "\x1b[?2004$p\x1b[?4m\x1b[0m\x1b[c");
+    }
+
+    /// A terminal is asked more only once it has answered, and only what
+    /// it would not misread; what it is asked to do is undone the way it
+    /// was done.
+    #[test]
+    fn what_a_terminal_is_asked() {
+        // One that has kitty's protocol.
+        let mut kitty = Terminal::default();
+        assert_eq!(kitty.introduce().as_deref(), Some("\x1b[?u\x1b[c"));
+        assert_eq!(kitty.introduce(), None);
+        assert!(kitty.waiting());
+        assert_eq!(kitty.extend(), None);
+        assert_eq!(kitty.hear(Reply::Keys), None);
+        let more = kitty.hear(Reply::Device { console: false });
+        assert_eq!(more.as_deref(), Some("\x1b[?2004$p\x1b[c"));
+        assert_eq!(kitty.hear(Reply::PasteMarks(true)), None);
+        assert_eq!(kitty.hear(Reply::Device { console: false }), None);
+        assert!(!kitty.waiting() && !kitty.unmarked());
+        assert_eq!(kitty.extend(), Some("\x1b[>1u"));
+        assert_eq!(kitty.extend(), None);
+        assert_eq!(kitty.plain().as_deref(), Some("\x1b[<u"));
+        assert_eq!(kitty.plain(), None);
+        // xterm: asked how it reports modified keys, set to report them,
+        // and put back to what it said.
+        let mut xterm = Terminal::default();
+        xterm.introduce();
+        let more = xterm.hear(Reply::Device { console: false });
+        assert_eq!(more.as_deref(), Some("\x1b[?2004$p\x1b[?4m\x1b[0m\x1b[c"));
+        xterm.hear(Reply::OtherKeys(0));
+        assert_eq!(xterm.extend(), Some("\x1b[>4;1m"));
+        assert_eq!(xterm.plain().as_deref(), Some("\x1b[>4;0m"));
+        // (Set by its user already, it is left as it is.)
+        xterm.hear(Reply::OtherKeys(2));
+        assert_eq!(xterm.extend(), None);
+        assert_eq!(xterm.plain(), None);
+        // The Linux console is asked nothing more: it has neither, and a
+        // paste into it comes unmarked.
+        let mut console = Terminal::default();
+        console.introduce();
+        assert_eq!(console.hear(Reply::Device { console: true }), None);
+        assert!(!console.waiting() && console.unmarked());
+        assert_eq!(console.extend(), None);
+        // One that answers nothing is asked nothing more either, and is
+        // not asked where its cursor is.
+        let mut mute = Terminal::default();
+        mute.introduce();
+        assert!(!mute.unmarked());
+        assert_eq!(mute.extend(), None);
+        assert_eq!(mute.ask_cursor(), None);
+        assert_eq!(mute.plain(), None);
+    }
+
+    #[test]
+    fn where_the_cursor_is() {
+        let mut t = Terminal::default();
+        t.hear(Reply::Device { console: true });
+        let first = t.ask_cursor().unwrap();
+        let second = t.ask_cursor().unwrap();
+        assert!(t.waiting());
+        assert_eq!(t.cursor(first), None);
+        // Answers come in the order of the questions, from 1.
+        t.hear(Reply::Cursor(5, 1));
+        assert_eq!(t.cursor(first), Some((4, 0)));
+        assert_eq!(t.cursor(second), None);
+        t.hear(Reply::Cursor(7, 12));
+        assert_eq!(t.cursor(second), Some((6, 11)));
+        assert!(!t.waiting());
+        // One nobody asked for is nobody's.
+        t.hear(Reply::Cursor(1, 1));
+        assert_eq!(t.cursors.len(), 2);
+    }
+
+    #[test]
+    fn what_is_typed_while_an_answer_is_waited_for_is_kept() {
+        let (mut input, tx) = fed();
+        told().hear(Reply::Device { console: false });
+        let asked = told().ask_cursor().unwrap();
+        tx.send(b"ab".to_vec()).unwrap();
+        tx.send(b"\x1b[9;4Rc".to_vec()).unwrap();
+        let came = input.until(Duration::from_secs(5), || told().cursor(asked).is_some());
+        assert!(came);
+        assert_eq!(told().cursor(asked), Some((8, 3)));
+        let mut got = Vec::new();
+        while let Some(event) = input.poll(Duration::ZERO).unwrap() {
+            if event != Event::Resize {
+                got.push(event);
+            }
+        }
+        let keys = ['a', 'b', 'c'].map(|c| Event::Key(Key::Char(c)));
+        assert_eq!(got, keys);
+        // An answer that does not come is waited for no longer than said.
+        let asked = told().ask_cursor().unwrap();
+        let started = Instant::now();
+        assert!(!input.until(Duration::from_millis(40), || told().cursor(asked).is_some()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// On a terminal that does not mark what is pasted, text that arrives
+    /// in one read with a line's end inside it is a paste: nothing in it
+    /// is entered.
+    #[test]
+    fn a_paste_that_comes_unmarked_is_told_by_how_it_arrives() {
+        assert!(pasted_unmarked(b"one\rtwo"));
+        assert!(pasted_unmarked(b"one\rtwo\rthree\r"));
+        assert!(pasted_unmarked("d\u{e9}j\u{e0}\r\tvu".as_bytes()));
+        assert!(pasted_unmarked(b"one\r\r"));
+        // A line and Enter: typed, or a script's — and so are Enter alone,
+        // Enter and what was typed next, text with no line end.
+        assert!(!pasted_unmarked(b"one\r"));
+        assert!(!pasted_unmarked(b"\r"));
+        assert!(!pasted_unmarked(b"\r\r"));
+        assert!(!pasted_unmarked(b"\rone"));
+        assert!(!pasted_unmarked(b"one two"));
+        // Keys among it: not text.
+        assert!(!pasted_unmarked(b"one\r\x1b[Atwo"));
+        assert!(!pasted_unmarked(b"one\r\x7ftwo"));
+        assert!(!pasted_unmarked(b"one\r\x03two"));
+
+        // A terminal that answers and has not said it marks pastes.
+        told().hear(Reply::Device { console: true });
+        assert_eq!(
+            events(&[b"x", b"one\rtwo\rthree", b"y\r"]),
+            [
+                Event::Key(Key::Char('x')),
+                Event::Paste("one\rtwo\rthree".into()),
+                Event::Key(Key::Char('y')),
+                Event::Key(Key::Enter),
+            ]
+        );
+        // The reads that follow at once are the rest of it, a line's end
+        // at the end of one included.
+        let (mut input, tx) = fed();
+        for read in [&b"one\rtwo\r"[..], b"three\r", b"four"] {
+            tx.send(read.to_vec()).unwrap();
+        }
+        let got = input.poll(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, Some(Event::Paste("one\rtwo\rthree\rfour".into())));
+        // Once the terminal has marked a paste, it is one that does:
+        // lines that arrive together are typed, by a program if not by a
+        // person.
+        assert_eq!(
+            events(&[b"\x1b[200~p\x1b[201~", b"one\rtwo"]).len(),
+            1 + "one\rtwo".len()
+        );
+    }
+
+    /// A terminal that answers nothing has no person pasting into it: the
+    /// lines a program types into it are entered, however they arrive.
+    #[test]
+    fn lines_typed_by_a_program_are_entered() {
+        let got = events(&[b"one\rtwo\r"]);
+        assert_eq!(
+            got.iter().filter(|e| **e == Event::Key(Key::Enter)).count(),
+            2
+        );
+        // And so on one that said it marks its pastes.
+        told().hear(Reply::Device { console: false });
+        told().hear(Reply::PasteMarks(true));
+        let got = events(&[b"one\rtwo\r"]);
+        assert_eq!(
+            got.iter().filter(|e| **e == Event::Key(Key::Enter)).count(),
+            2
+        );
     }
 
     #[test]

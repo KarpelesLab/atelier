@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::input::{char_width, clip, text_width};
+use super::input::{clip, text_width};
 
 /// The most candidates a directory gives: past this they are not all read.
 const MOST: usize = 2000;
@@ -436,10 +436,9 @@ impl Menu {
 }
 
 /// The columns a row of the list takes.
+#[cfg(test)]
 pub(crate) fn row_width(row: &MenuRow) -> usize {
-    row.iter()
-        .map(|(text, _)| text.chars().map(char_width).sum::<usize>())
-        .sum()
+    row.iter().map(|(text, _)| text_width(text)).sum()
 }
 
 #[cfg(test)]
