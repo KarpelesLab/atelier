@@ -102,7 +102,9 @@ pub enum Event {
     /// (line ends are usually carriage returns): never keys, so nothing in
     /// it is a command to the interface. Cleaning it is the reader's.
     Paste(String),
-    /// The window changed size.
+    /// The window changed size — or the terminal has just said that it can
+    /// tell more keys apart ([`extend_keys`]): either way, what is drawn
+    /// is to be drawn again.
     Resize,
 }
 
@@ -432,6 +434,9 @@ struct Terminal {
     /// arrived marked.
     marks: bool,
     extended: Extended,
+    /// It has just said that it can tell keys apart, and has not been
+    /// asked to yet.
+    news: bool,
     /// The answers that close a batch of questions and have not come, and
     /// when the last of those was asked.
     due: u32,
@@ -469,8 +474,14 @@ impl Terminal {
     /// The terminal answered: what to ask it next, if anything.
     fn hear(&mut self, reply: Reply) -> Option<String> {
         match reply {
-            Reply::Keys => self.keys = true,
-            Reply::OtherKeys(level) => self.other_keys = Some(level),
+            Reply::Keys => {
+                self.keys = true;
+                self.news = self.extended == Extended::No;
+            }
+            Reply::OtherKeys(level) => {
+                self.other_keys = Some(level);
+                self.news = level == 0 && !self.keys && self.extended == Extended::No;
+            }
             Reply::PasteMarks(known) => self.marks |= known,
             Reply::Cursor(row, col) => {
                 self.forget_cursors();
@@ -632,7 +643,7 @@ const ESC_WAIT: Duration = Duration::from_millis(25);
 const PASTE_STALL: Duration = Duration::from_secs(2);
 /// How long the next read of a paste that came unmarked is waited for: the
 /// rest of it follows at once.
-const PASTE_GAP: Duration = Duration::from_millis(30);
+const PASTE_GAP: Duration = Duration::from_millis(50);
 
 /// What the front of the input buffer holds.
 #[derive(Debug, PartialEq)]
@@ -1058,6 +1069,11 @@ impl Input {
                     let more = (self.told)().hear(reply);
                     if let Some(more) = more {
                         (self.ask)(&more);
+                    }
+                    // What it said changes what it is asked for when the
+                    // input line is drawn: have it drawn again.
+                    if std::mem::take(&mut (self.told)().news) {
+                        return Ok(Some(Event::Resize));
                     }
                     if self.answering {
                         return Ok(None);
