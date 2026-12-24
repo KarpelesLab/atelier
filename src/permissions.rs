@@ -557,7 +557,7 @@ enum Subject {
 /// and holds for it by whatever name the call reaches it: the path as
 /// written, and where that leads when a symlink is on the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Spot {
+pub(crate) struct Spot {
     /// Absolute and lexically normalized.
     written: PathBuf,
     /// The same file with every symlink on the way resolved, when that is
@@ -1453,7 +1453,9 @@ fn real_variant(glob: &str) -> Option<String> {
 /// `read` itself is not here: its own rules are its subject. `grep` shows
 /// the lines of what it searches. `symbols` quotes the file it is pointed
 /// at, and a `node` script reads the paths it was granted (and both come
-/// to files nobody named, which their screen is for: see [`screen`]).
+/// to files nobody named, which their screen is for: see [`screen`]). The
+/// media tools send the file they are given to a model and return what it
+/// made of it.
 fn shown(
     tool: &str,
     args: &Value,
@@ -1462,6 +1464,16 @@ fn shown(
     subject: &Subject,
 ) -> Vec<(Spot, Reach)> {
     let _ = runs;
+    // One path, or a list of them.
+    let all = |key: &str| -> Vec<String> {
+        match args.get(key) {
+            Some(Value::String(path)) => vec![path.clone()],
+            Some(Value::Array(paths)) => (paths.iter())
+                .filter_map(|path| path.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
     // The one path a tool takes.
     let one = || -> Vec<String> {
         (tools::path_arg(args).ok().map(str::to_string))
@@ -1488,6 +1500,11 @@ fn shown(
             _ => Vec::new(),
         },
         "symbols" => files(one()),
+        // A media tool sends its file to a model, whose answer — the text
+        // on a scan, what a recording says — comes back as the result.
+        "ocr" | "depth" | "transcribe" | "isolate_voice" => files(one()),
+        "image_edit" => files([all("image"), all("mask")].concat()),
+        "video_generate" => files([all("first_frame"), all("last_frame")].concat()),
         // The paths a script asks for by name, each with all that is
         // under it. (What it reads besides is asked about as it runs.)
         "node" => match crate::js::Grants::parse(args, root) {
@@ -3344,6 +3361,64 @@ mod tests {
         assert!(screen.hides_file(Path::new("/srv/notes/other")));
         assert!(!screen.hides_file(Path::new("/srv/notes/today/a.md")));
         assert!(!screen.hides_file(Path::new("/work/proj/src/a.rs")));
+    }
+
+    /// A media tool sends the file it is given to a model and returns
+    /// what the model made of it: `read`'s rules hold for every file such
+    /// a call names.
+    #[test]
+    fn a_media_tool_is_held_to_reads_rules_for_its_files() {
+        let p = policy(
+            &["ocr", "transcribe", "image_edit"],
+            &["read(calls/**)"],
+            &["read(scans/**)", "read(*.pem)"],
+        );
+        let root = Path::new(ROOT);
+        let decide = |tool: &str, args: Value| p.decide(tool, &args, root).decision;
+        for tool in ["ocr", "depth", "transcribe", "isolate_voice"] {
+            assert_eq!(
+                decide(tool, json!({"path": "scans/id.png"})),
+                Deny,
+                "{tool}"
+            );
+            assert_eq!(
+                decide(tool, json!({"file_path": "a/../scans/id.png"})),
+                Deny,
+                "{tool}"
+            );
+            assert_eq!(decide(tool, json!({"path": "calls/a.mp3"})), Ask, "{tool}");
+        }
+        assert_eq!(decide("ocr", json!({"path": "art/a.png"})), Allow);
+        // Where the tool writes is not what it reads.
+        let writes = json!({"path": "art/a.mp3", "output": "scans/a.txt"});
+        assert_eq!(decide("transcribe", writes), Allow);
+        // Every image of a list, and the mask.
+        let edit = |image: Value, mask: Option<&str>| {
+            let mut args = json!({"prompt": "x", "image": image});
+            if let Some(mask) = mask {
+                args["mask"] = json!(mask);
+            }
+            decide("image_edit", args)
+        };
+        assert_eq!(edit(json!("art/a.png"), None), Allow);
+        assert_eq!(edit(json!("scans/id.png"), None), Deny);
+        assert_eq!(edit(json!(["art/a.png", "scans/id.png"]), None), Deny);
+        assert_eq!(edit(json!(["art/a.png", "calls/b.png"]), None), Ask);
+        assert_eq!(edit(json!("art/a.png"), Some("scans/mask.png")), Deny);
+        for frame in ["first_frame", "last_frame"] {
+            let args = json!({"prompt": "x", frame: "scans/id.png"});
+            assert_eq!(decide("video_generate", args), Deny, "{frame}");
+        }
+        assert_eq!(decide("video_generate", json!({"prompt": "x"})), NoRule);
+        // A tool that makes a file and reads none is not held by `read`.
+        assert_eq!(
+            decide("image_generate", json!({"path": "scans/new.png"})),
+            NoRule
+        );
+        assert_eq!(
+            decide("speech", json!({"text": "x", "path": "a.pem"})),
+            NoRule
+        );
     }
 
     #[test]

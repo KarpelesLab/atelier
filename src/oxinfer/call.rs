@@ -195,9 +195,16 @@ pub struct Upload {
     pub content_type: &'static str,
 }
 
-/// Read the project file `path` to send it.
+/// Read the project file `path` to send it. Refused for a file the
+/// permission rules keep from the call (see [`crate::tools::kept`]).
 pub fn upload(ctx: &ToolCtx, path: &str) -> Result<Upload> {
     let resolved = ctx.resolve(path)?;
+    // A file `read` may not open is not sent to a model either, whose
+    // answer would say what is in it: asked before the file is opened.
+    let kept = crate::tools::kept(ctx.project_root);
+    if let Some(why) = kept.and_then(|kept| kept.refusal(&resolved, "this tool")) {
+        bail!("{path} is {why}");
+    }
     let meta = std::fs::metadata(&resolved).with_context(|| format!("{path}: no such file"))?;
     if !meta.is_file() {
         bail!("{path} is not a file");
@@ -447,6 +454,61 @@ pub mod tests {
         out.extend_from_slice(&data_len.to_le_bytes());
         out.resize(out.len() + samples * 2, 0);
         out
+    }
+
+    /// A file `read` may not open is not sent to a model: the tool that
+    /// was handed it is told which rule, and the file is not opened.
+    #[test]
+    fn a_file_read_may_not_open_is_not_sent() {
+        use crate::permissions::Mode;
+        use crate::permissions::screen::testing::{Project, policy};
+        use std::sync::Arc;
+
+        let project = Project::with(
+            "upload-kept",
+            &[
+                ("scans/id.png", "x"),
+                ("calls/a.mp3", "x"),
+                ("art/a.png", "x"),
+            ],
+        );
+        let root = &project.0;
+        let mut fstate = crate::tools::FileState::new();
+        let ctx = ToolCtx {
+            project_root: root,
+            fstate: &mut fstate,
+            approved: true,
+        };
+        let rules = policy(&["read(calls/**)"], &["read(scans/**)"]);
+        // The upload of `path` in a call of `tool` with `args`, as a
+        // session runs it: under the screen of its rules.
+        let sent = |tool: &str, args: Value, path: &str| {
+            let screen = rules.screen(tool, &args, root, Mode::AutoEdit);
+            let _lent = crate::tools::lend(screen.map(Arc::new));
+            upload(&ctx, path)
+                .map(|file| file.name)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let refused = sent("ocr", json!({"path": "scans/id.png"}), "scans/id.png");
+        assert!(
+            refused.as_ref().is_err_and(|why| why.starts_with(
+                "scans/id.png is left out by the permission rule `read(scans/**)` (project, "
+            )),
+            "{refused:?}"
+        );
+        // A file an ask rule names: sent when it is the one the call was
+        // pointed at — the user was asked — and no other.
+        let asked = json!({"path": "calls/a.mp3"});
+        assert_eq!(
+            sent("transcribe", asked.clone(), "calls/a.mp3").unwrap(),
+            "a.mp3"
+        );
+        let other = sent("transcribe", json!({"path": "art/a.png"}), "calls/a.mp3");
+        assert!(other.is_err_and(|why| why.contains("asks before it is read")));
+        assert_eq!(
+            sent("ocr", json!({"path": "art/a.png"}), "art/a.png").unwrap(),
+            "a.png"
+        );
     }
 
     #[test]

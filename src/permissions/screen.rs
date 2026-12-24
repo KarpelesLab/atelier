@@ -67,7 +67,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use globset::{GlobBuilder, GlobMatcher};
 
 use super::{
-    Entry, FOLD_CASE, Mode, Policy, Reach, Runs, Subject, WALK_TOOLS, json_pattern, led_to, shown,
+    Entry, FOLD_CASE, Mode, Policy, Reach, Runs, Spot, Subject, WALK_TOOLS, json_pattern, led_to,
+    shown,
 };
 use crate::settings::{Permissions, Settings};
 
@@ -344,10 +345,22 @@ impl Screen {
     }
 }
 
-/// The tools that pick the files they show: a call of one is decided on
-/// what it is pointed at, and comes to other files on its own (see the
-/// module docs).
-const READERS: &[&str] = &["symbols", "node"];
+/// The tools that open files to show what they hold, other than `read`
+/// and the directory tools: a call of one is decided on what it is pointed
+/// at, and most come to other files on their own (see the module docs).
+/// The media tools come to none, and ask all the same before opening the
+/// one they were given: a tool is not always run by a session that decided
+/// the call.
+const READERS: &[&str] = &[
+    "symbols",
+    "node",
+    "ocr",
+    "depth",
+    "transcribe",
+    "isolate_voice",
+    "image_edit",
+    "video_generate",
+];
 
 /// Whether `tool` is one whose calls may have a screen: a directory tool,
 /// or one that picks the files it shows.
@@ -395,13 +408,12 @@ impl Policy {
         }
         if READERS.contains(&tool) {
             let subject = Subject::of(tool, args, root);
-            let pointed = shown(tool, args, root, Runs::Here, &subject);
-            let open: Vec<PathBuf> = (pointed.iter())
-                .flat_map(|(spot, _)| spot.both())
-                .map(Path::to_path_buf)
+            let pointed: Vec<Spot> = shown(tool, args, root, Runs::Here, &subject)
+                .into_iter()
+                .map(|(spot, _)| spot)
                 .collect();
             // In `yolo` an ask rule is a yes, here as for `read` itself.
-            return self.kept_from_readers(root, mode != Mode::Yolo, &open);
+            return self.kept_from_readers(root, mode != Mode::Yolo, &pointed);
         }
         let Subject::Walk {
             start, led, reach, ..
@@ -455,9 +467,16 @@ impl Policy {
     /// What `read`'s rules keep from a reader of the project at `root`
     /// that picks its own files: every deny rule with a path pattern, and
     /// with `asks` every ask rule — for whoever cannot ask, or was not
-    /// asked about the files it comes to. `open` is what an ask rule does
-    /// not keep back: the paths the user was asked about.
-    pub fn kept_from_readers(&self, root: &Path, asks: bool, open: &[PathBuf]) -> Option<Screen> {
+    /// asked about the files it comes to. `pointed` is what the call was
+    /// pointed at: where an ask rule names one of those paths, the user
+    /// was asked about it, and the rule does not keep it back — nor what
+    /// is below it.
+    pub(crate) fn kept_from_readers(
+        &self,
+        root: &Path,
+        asks: bool,
+        pointed: &[Spot],
+    ) -> Option<Screen> {
         // A rule may spell the project's own path with its links resolved.
         let led = led_to(root).map(|real| (root.to_path_buf(), real));
         let mut rules = Vec::new();
@@ -476,7 +495,12 @@ impl Policy {
                 };
                 hidden.led = led.clone();
                 if why == Why::Asks {
-                    hidden.open = open.to_vec();
+                    let asked =
+                        |spot: &&Spot| spot.both().any(|path| self.names_path(pattern, path, root));
+                    hidden.open = (pointed.iter().filter(asked))
+                        .flat_map(Spot::both)
+                        .map(Path::to_path_buf)
+                        .collect();
                 }
                 rules.push(hidden);
             }
