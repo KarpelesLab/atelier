@@ -7,6 +7,10 @@
 //!
 //! - **`instructions`** in the `initialize` result: how the tools go
 //!   together ([`tools::guide`]), for clients that pass it to their model.
+//! - **The operator's switch on tool approvals**, as [`tools::Switch`] has
+//!   it: `--no-approvals` keeps them for as long as the server runs;
+//!   without it `[manager] approvals` in the operator's own file is read
+//!   at every decision, so that it counts from the moment it is set.
 //! - **Cancellation.** `session_wait` blocks for as long as it is told to,
 //!   so input is read on a thread of its own and a call can be cut short:
 //!   by `notifications/cancelled` naming it (no response is sent, as the
@@ -25,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::tools::{self, Policy};
+use super::tools::{self, Policy, Switch};
 use crate::mcp::server::{answer, error};
 use crate::tools::{FileState, Tool, ToolCtx, ToolOutput, ToolRegistry};
 
@@ -40,39 +44,42 @@ client:
     {\"command\": \"atelier\", \"args\": [\"manager\", \"mcp\"]}
 
   --no-approvals   keep tool approvals to yourself: the agent is told what a
-                   session asks to run, and that you decide. The same as
-                   [manager] approvals = false in your own atelier.toml
+                   session asks to run, and that you decide. Without it,
+                   [manager] approvals = false in your own atelier.toml does
+                   the same, from the moment you set it: the file is read at
+                   each decision
 
 See docs/manager-tools.md.";
 
 /// `atelier manager mcp …`: serve until the client closes the stream.
 pub(super) fn run(args: &[String]) -> Result<u8> {
-    let mut policy = None;
+    let mut switch = Switch::User;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--no-approvals" => policy = Some(Policy { approvals: false }),
+            // The flag can only keep approvals back, and nothing in a file
+            // gives them again.
+            "--no-approvals" => switch = Switch::Fixed(Policy { approvals: false }),
             other => {
                 eprintln!("atelier: unknown argument '{other}'\n\n{USAGE}");
                 return Ok(crate::headless::EXIT_USAGE);
             }
         }
     }
-    // The flag can only keep approvals back; without it the choice is the
-    // one in the operator's own file. A file that cannot be read may have
-    // said no.
-    let policy = policy.unwrap_or_else(|| {
-        Policy::from_user().unwrap_or_else(|e| {
-            eprintln!("warning: {e:#}; tool approvals stay with the operator");
-            Policy { approvals: false }
-        })
-    });
+    // Without the flag the choice is the one in the operator's own file,
+    // read again at each decision. A file that cannot be read may have
+    // said no: said here once, and by each decision that it holds back.
+    if let Err(e) = switch.read() {
+        eprintln!(
+            "warning: {e:#}; tool approvals stay with the operator until the file can be read"
+        );
+    }
     let served = Served {
-        tools: &tools::registry(policy),
-        guide: &tools::guide(policy),
+        tools: &tools::registry(switch),
+        guide: &tools::guide(switch),
         root: &std::env::current_dir()?,
     };
     serve(&served, lines(io::stdin()), io::stdout().lock())?;
@@ -257,10 +264,10 @@ mod tests {
 
     /// Serve `input` with the default tools; what the server wrote.
     fn exchange(input: &str) -> Vec<Value> {
-        let policy = Policy::default();
+        let switch = Switch::Fixed(Policy { approvals: true });
         let served = Served {
-            tools: &tools::registry(policy),
-            guide: &tools::guide(policy),
+            tools: &tools::registry(switch),
+            guide: &tools::guide(switch),
             root: crate::testdir::root(),
         };
         let mut output = Vec::new();

@@ -484,14 +484,18 @@ fn approvals_are_left_to_the_operator_when_switched_off() {
     lacks(&out, "Allowed `bash`");
     assert!(!home.join("decision").exists());
 
-    // Its prompt said so from the start.
+    // Its prompt said that this can be so, and what to do then.
     let bodies = mock.bodies();
     let first = (bodies.iter())
         .find(|b| from_agent(&serde_json::from_str(b).unwrap()))
         .unwrap();
     has(
         &system(first),
-        "Tool approvals are the operator's to decide",
+        "The operator can keep tool approvals to themselves, and can change that while you work",
+    );
+    has(
+        &system(first),
+        "one that is the operator's is to be reported and left pending",
     );
     for body in &bodies {
         let request: Value = serde_json::from_str(body).unwrap();
@@ -510,6 +514,95 @@ fn approvals_are_left_to_the_operator_when_switched_off() {
     assert!(!home.join("decision").exists());
 
     repl.kill();
+    end(&home);
+}
+
+/// `[manager] approvals` is obeyed at once, by the Manager agent that is
+/// running: the operator who takes approvals back while it works is not
+/// answered for at its next `session_approve`, and the one who hands them
+/// over has the request that was waiting decided — in both directions,
+/// with no restart. A file that stops being readable keeps them with the
+/// operator. `[manager] model` is another matter: it is the model of the
+/// agent that starts.
+#[test]
+fn the_approvals_switch_is_obeyed_by_the_agent_that_is_running() {
+    let mock = model();
+    let home = project("flip");
+    configure(&home, "[manager]\nmodel = \"supervisor\"\n");
+    let mut repl = asking_repl(&mock, &home, &home);
+    let dir = path(&home);
+    let ran = || std::fs::read_to_string(home.join("decision")).unwrap_or_default();
+    let wait = json!({ "tool": "session_wait", "arguments": { "sessions": [dir] } });
+    let approve = json!({
+        "tool": "session_approve",
+        "arguments": { "session": dir, "request": "$request", "decision": "once" },
+    });
+    // The session asks leave, and the agent answers…
+    let asked = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please run" } },
+        wait,
+        approve,
+    ]));
+    // …or answers what has been waiting.
+    let waiting = steps(json!([wait, approve, wait]));
+
+    // Nothing said about approvals: the agent decides.
+    let (code, out, err) = order(&mock, &home, &[&asked]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "decide with session_approve: once, always or deny");
+    has(&out, "Allowed `bash` once");
+    wait_until("the call to have run", || ran() == "ran\n");
+    let pid = agent_pid(&home);
+
+    // The operator takes them back, and changes the model for next time.
+    configure(&home, "[manager]\napprovals = false\nmodel = \"other\"\n");
+    let (code, out, err) = order(&mock, &home, &[&asked]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "the operator decides this one");
+    has(&out, "tool approvals are the operator's: answering them");
+    has(&out, "nothing was decided");
+    lacks(&out, "Allowed `bash`");
+    assert_eq!(ran(), "ran\n");
+
+    // A file that cannot be read may still say so.
+    configure(&home, "[manager\n");
+    let (code, out, err) = order(&mock, &home, &[&waiting]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(
+        &out,
+        "tool approvals are the operator's until their settings can be read",
+    );
+    lacks(&out, "Allowed `bash`");
+    assert_eq!(ran(), "ran\n");
+
+    // Handed over again: the request that waited all along is decided.
+    configure(&home, "[manager]\napprovals = true\nmodel = \"other\"\n");
+    let (code, out, err) = order(&mock, &home, &[&waiting]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "decide with session_approve: once, always or deny");
+    has(&out, "Allowed `bash` once");
+    has(&out, "last reply, its start: done: run");
+    assert_eq!(ran(), "ran\nran\n");
+
+    // One agent all along, on the model it started with.
+    assert_eq!(agent_pid(&home), pid);
+    assert_eq!(agent_row(&mock, &home)["model"], "supervisor");
+    let models = |mock: &Mock| -> Vec<String> {
+        let bodies = mock.bodies();
+        let requests = bodies.iter().map(|b| serde_json::from_str(b).unwrap());
+        (requests.filter(from_agent))
+            .map(|r: Value| r["model"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert!(models(&mock).iter().all(|m| m == "supervisor"));
+
+    // The model is the next start's.
+    close_background(&home, &agent_dir(&home));
+    let (code, out, err) = order(&mock, &home, &["anything", "new?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(models(&mock).last().unwrap(), "other");
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
     end(&home);
 }
 

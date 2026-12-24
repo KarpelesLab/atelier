@@ -791,21 +791,33 @@ wake_max = 5                # turns it starts by itself between two orders (defa
 
 | Field       | Type    | Meaning |
 |-------------|---------|---------|
-| `approvals` | boolean | `true` (default): the tools may answer a session's pending tool approval — once, always or deny. `false`: `session_approve` reports what is asked and leaves the decision to you, as `atelier manager mcp --no-approvals` does |
-| `model`     | string  | The model the Manager agent runs on, a [model address](#addressing-a-model), set as `/model` would set it in its session. Unset: your main model. For the Manager agent it wins over `ATELIER_MODEL` and `[models] main`; no other session uses it. The backend is your normal one |
-| `wake_max`  | integer | The most turns the Manager agent starts by itself in a row, when sessions it sent work to finish or ask something ([Following up by itself](manager.md#following-up-by-itself)). An order, or anything typed in its conversation, starts the count again. Default 20; `0`: it acts on orders only |
+| `approvals` | boolean | `true` (default): the tools may answer a session's pending tool approval — once, always or deny. `false`: `session_approve` reports what is asked and leaves the decision to you, as `atelier manager mcp --no-approvals` does. Read at each decision: a change is obeyed at once |
+| `model`     | string  | The model the Manager agent runs on, a [model address](#addressing-a-model), set as `/model` would set it in its session. Unset: your main model. For the Manager agent it wins over `ATELIER_MODEL` and `[models] main`; no other session uses it. The backend is your normal one. Read when the Manager agent starts |
+| `wake_max`  | integer | The most turns the Manager agent starts by itself in a row, when sessions it sent work to finish or ask something ([Following up by itself](manager.md#following-up-by-itself)). An order, or anything typed in its conversation, starts the count again. Default 20; `0`: it acts on orders only. Read each time there is such news: a change is obeyed at once |
 
 The table is read from your user-global `atelier.toml` only. A project's
 `[manager]` is ignored, trusted or not: it can neither hand your approvals
 to an agent nor take them away. Questions (the `ask` tool) can always be
 answered through the tools. See [Approvals](manager-tools.md#approvals).
 
-The Manager agent reads the table when it starts, and `atelier manager mcp`
-when the server starts: close the Manager agent (**x** on its row in the
-dashboard) and give it an order to apply a change. Your
-[`[permissions]`](permissions.md) rules apply to the Manager agent's use of
-the tools by name: `ask = ["session_stop"]` has it ask you before it stops
-a session.
+`approvals` and `wake_max` take effect at once, with nothing to restart:
+the Manager agent that is running, and an `atelier manager mcp` that is
+serving an agent, read `approvals` from your file each time a tool approval
+is about to be decided or shown, and the Manager agent reads `wake_max`
+each time there is news of a session. Take approvals back while an agent
+works and its next `session_approve` decides nothing; hand them over again
+and the request that was waiting is its to decide. While your file cannot
+be read — a syntax error halfway through an edit — it is taken to say the
+careful thing: approvals stay with you and news starts no turn, and both
+say why. (`atelier manager mcp --no-approvals` is the server's for as long
+as it runs: the file does not undo it.)
+
+`model` is read when the Manager agent starts: close it (`atelier manager
+agent stop`, or **x** on its row in the dashboard) and give it an order to
+have it start on another model. Your [`[permissions]`](permissions.md)
+rules apply to the Manager agent's use of the tools by name — `ask =
+["session_stop"]` has it ask you before it stops a session — and are read
+when it starts too.
 
 ## `[[hooks]]`
 

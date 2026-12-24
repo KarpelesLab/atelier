@@ -19,7 +19,7 @@
 #[path = "support/sessions.rs"]
 mod sessions;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -68,11 +68,8 @@ impl Tools {
     /// The server with `user` as the operator's own `atelier.toml`, started
     /// in `cwd`.
     fn configured(mock: &Mock, home: &Path, cwd: &Path, name: &str, user: &str) -> Tools {
-        let config = home.with_extension("config").join(name);
-        std::fs::create_dir_all(config.join("atelier")).unwrap();
-        std::fs::write(config.join("atelier").join("atelier.toml"), user).unwrap();
         let mut cmd = Tools::command(mock, home, cwd, &[]);
-        cmd.env("XDG_CONFIG_HOME", config);
+        cmd.env("XDG_CONFIG_HOME", user_config(home, name, user));
         Tools::spawn(cmd)
     }
 
@@ -139,6 +136,15 @@ impl Tools {
         let code = self.client.piped.finish();
         assert_eq!(code, 0, "{}", self.client.piped.stderr());
     }
+}
+
+/// A configuration directory of the operator's (an `XDG_CONFIG_HOME`),
+/// beside `home`, whose `atelier.toml` is `user`.
+fn user_config(home: &Path, name: &str, user: &str) -> PathBuf {
+    let config = home.with_extension("config").join(name);
+    std::fs::create_dir_all(config.join("atelier")).unwrap();
+    std::fs::write(config.join("atelier").join("atelier.toml"), user).unwrap();
+    config
 }
 
 /// The id of the request a result shows.
@@ -843,7 +849,10 @@ fn a_tool_approval_is_decided_once_always_or_denied() {
 /// The operator keeps approvals to themselves with a flag or in their own
 /// configuration: the agent is then told what is asked and that it is not
 /// its to decide, and the request waits. A project's file changes nothing
-/// either way.
+/// either way. The flag is for as long as the server runs, and the server
+/// describes itself by it; the file is read at each decision (see
+/// `the_approvals_switch_is_read_at_each_decision`), so a server that
+/// follows it describes both states.
 #[test]
 fn approvals_stay_with_the_operator_when_switched_off() {
     let mock = model();
@@ -861,15 +870,27 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     let decide = json!({ "session": dir, "request": id, "decision": "once" });
 
     // What a server that keeps them says, however it was told to.
-    let kept = |tools: &mut Tools| {
-        has(
-            &tools.instructions,
-            "Tool approvals are the operator's to decide",
-        );
-        lacks(&tools.instructions, "session_approve");
+    let kept = |tools: &mut Tools, flag: bool| {
         let spec = tools.spec("session_approve");
-        has(spec["description"].as_str().unwrap(), "switched off");
-        assert!(spec["inputSchema"]["properties"]["decision"].is_null());
+        let about = spec["description"].as_str().unwrap();
+        if flag {
+            has(
+                &tools.instructions,
+                "Tool approvals are the operator's to decide",
+            );
+            lacks(&tools.instructions, "session_approve");
+            has(about, "switched off (`--no-approvals`)");
+            assert!(spec["inputSchema"]["properties"]["decision"].is_null());
+        } else {
+            has(&tools.instructions, "can change that while you work");
+            has(
+                &tools.instructions,
+                "one that is the operator's is to be reported and left pending",
+            );
+            has(about, "`[manager] approvals = false`");
+            has(about, "this tool decides nothing");
+            assert!(spec["inputSchema"]["properties"]["decision"].is_object());
+        }
         let board = tools.ok("sessions_list", json!({}));
         has(&board, &format!("approval (request {id})"));
         has(
@@ -893,13 +914,21 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     };
 
     let mut flagged = Tools::start(&mock, &home, &["--no-approvals"]);
-    kept(&mut flagged);
+    kept(&mut flagged, true);
     flagged.finish();
 
     let off = "[manager]\napprovals = false\n";
     let mut configured = Tools::configured(&mock, &home, &home, "off", off);
-    kept(&mut configured);
+    kept(&mut configured, false);
     configured.finish();
+
+    // The flag is not undone by a file that says yes.
+    let on = "[manager]\napprovals = true\n";
+    let mut cmd = Tools::command(&mock, &home, &home, &["--no-approvals"]);
+    cmd.env("XDG_CONFIG_HOME", user_config(&home, "flag-on", on));
+    let mut flagged = Tools::spawn(cmd);
+    kept(&mut flagged, true);
+    flagged.finish();
 
     // A project's file cannot hand them over…
     let lenient = project("kept-lenient");
@@ -909,15 +938,20 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     )
     .unwrap();
     let mut configured = Tools::configured(&mock, &home, &lenient, "off-still", off);
-    kept(&mut configured);
+    kept(&mut configured, false);
     configured.finish();
 
     // A file of the operator's that cannot be read may have said no.
     let mut broken = Tools::configured(&mock, &home, &home, "broken", "[manager\n");
-    kept(&mut broken);
+    kept(&mut broken, false);
     has(
         &broken.client.piped.stderr(),
-        "tool approvals stay with the operator",
+        "tool approvals stay with the operator until the file can be read",
+    );
+    let err = broken.refused("session_approve", decide.clone());
+    has(
+        &err,
+        "tool approvals are the operator's until their settings can be read",
     );
     broken.finish();
 
@@ -941,7 +975,6 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     default.finish();
 
     // An explicit yes in the operator's own file is the default, said.
-    let on = "[manager]\napprovals = true\n";
     let mut allowed = Tools::configured(&mock, &home, &home, "on", on);
     allowed.ok(
         "session_send",
@@ -956,6 +989,101 @@ fn approvals_stay_with_the_operator_when_switched_off() {
     assert!(ran());
     allowed.finish();
 
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    tools.finish();
+    assert!(ateliers_in(&work).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}
+
+/// `[manager] approvals` is read at each decision, not when the server
+/// starts: the operator who takes approvals back, or hands them over, while
+/// an agent works is obeyed at its next `session_approve` — by the same
+/// server, on the request that was already waiting. A file that stops being
+/// readable keeps them with the operator until it can be read again.
+#[test]
+fn the_approvals_switch_is_read_at_each_decision() {
+    let mock = model();
+    let home = project("flip");
+    let work = project("flip-work");
+    let mut repl = asking_repl(&mock, &home, &work);
+    let dir = path(&work);
+    let ran = || std::fs::read_to_string(work.join("decision")).unwrap_or_default();
+    let config = user_config(&home, "flip", "");
+    let set = |user: &str| {
+        std::fs::write(config.join("atelier").join("atelier.toml"), user).unwrap();
+    };
+    let mut cmd = Tools::command(&mock, &home, &home, &[]);
+    cmd.env("XDG_CONFIG_HOME", &config);
+    let mut tools = Tools::spawn(cmd);
+    let pid = tools.client.piped.pid();
+
+    // Nothing said: the agent decides, and the request is shown as its own.
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "please run" }),
+    );
+    let asked = tools.wait(dir);
+    let id = request_id(&asked);
+    has(&asked, "decide with session_approve: once, always or deny");
+    let decide = json!({ "session": dir, "request": id, "decision": "once" });
+
+    // The operator takes them back: the same request is theirs now.
+    set("[manager]\napprovals = false\n");
+    has(
+        &tools.ok("sessions_list", json!({})),
+        "the operator decides this one (in Atelier Manager: w, then Enter)",
+    );
+    let err = tools.refused("session_approve", decide.clone());
+    has(&err, "tool approvals are the operator's: answering them");
+    has(&err, "nothing was decided");
+    has(&err, &format!("approval (request {id})"));
+    assert_eq!(ran(), "");
+
+    // A file that cannot be read may say so still.
+    set("[manager\n");
+    let err = tools.refused("session_approve", decide.clone());
+    has(
+        &err,
+        "tool approvals are the operator's until their settings can be read",
+    );
+    has(&err, "nothing was decided");
+    has(
+        &tools.ok("sessions_list", json!({})),
+        "the operator decides this one",
+    );
+    assert_eq!(ran(), "");
+
+    // Handed over again: the request that waited all along is decided.
+    set("[manager]\napprovals = true\n");
+    has(
+        &tools.ok("sessions_list", json!({})),
+        "decide with session_approve: once, always or deny",
+    );
+    has(&tools.ok("session_approve", decide), "Allowed `bash` once");
+    assert!(tools.wait(dir).starts_with("Turn over:"));
+    assert_eq!(ran(), "ran\n");
+
+    // And back, for the next one.
+    set("[manager]\napprovals = false\n");
+    tools.ok(
+        "session_send",
+        json!({ "session": dir, "text": "again run" }),
+    );
+    let asked = tools.wait(dir);
+    has(&asked, "the operator decides this one");
+    let decide = json!({ "session": dir, "request": request_id(&asked), "decision": "once" });
+    has(
+        &tools.refused("session_approve", decide.clone()),
+        "nothing was decided",
+    );
+    assert_eq!(ran(), "ran\n");
+    std::fs::remove_file(config.join("atelier").join("atelier.toml")).unwrap();
+    has(&tools.ok("session_approve", decide), "Allowed `bash` once");
+    assert!(tools.wait(dir).starts_with("Turn over:"));
+    assert_eq!(ran(), "ran\nran\n");
+
+    // One server all along.
+    assert_eq!(tools.client.piped.pid(), pid);
     assert_eq!(repl.finish(), 0, "{}", repl.stderr());
     tools.finish();
     assert!(ateliers_in(&work).is_empty());

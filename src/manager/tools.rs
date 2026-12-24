@@ -13,7 +13,7 @@
 //! permission rules of the operator's own file still decide), its own
 //! session is marked in every list and is no session it can name, and the
 //! sessions it sent work to are watched, so that it can be told when one
-//! finishes or needs attention after its turn ended ([`News`]).
+//! finishes or needs attention after its turn ended ([`Follow`]).
 //!
 //! # What they are made of
 //!
@@ -45,8 +45,9 @@
 //!   (`session_stop`), and neither ends a session that runs in a
 //!   terminal's own process or a program's.
 //! - Whether tool approvals may be answered is the operator's switch
-//!   ([`Policy`]), read from the user's own configuration and the command
-//!   line — never from a project.
+//!   ([`Switch`]), read from the user's own configuration — again at every
+//!   decision, so that it counts from the moment it is set — and from the
+//!   command line, never from a project.
 //! - Output is bounded, and what a session said is quoted as data.
 
 use std::collections::HashMap;
@@ -65,20 +66,26 @@ use crate::serve::code;
 use crate::tools::{Tool, ToolCtx, ToolOutput, ToolRegistry, ToolSpec};
 
 /// What to tell an agent that is given the tools of [`registry`] under the
-/// same `policy`: the MCP server's `instructions`, and the paragraph for
+/// same `switch`: the MCP server's `instructions`, and the paragraph for
 /// the system prompt of a session that has them in-process.
-pub(crate) fn guide(policy: Policy) -> String {
+///
+/// It is said once, to an agent that may run for days: where the operator
+/// can still change their mind ([`Switch::User`]) it says so, and does not
+/// say how the switch stood when it was written.
+pub(crate) fn guide(switch: Switch) -> String {
     let start = match Op::Start.offered() {
         true => " (after session_start if nothing runs in that directory)",
         false => "",
     };
-    let answers = match policy.approvals {
-        true => {
+    let answers = match switch.kept() {
+        false => {
             "session_answer answers a question, session_approve a tool approval, each by the \
              request id shown with it. Answer as the operator would; when you cannot tell, ask \
-             them."
+             them. The operator can keep tool approvals to themselves, and can change that \
+             while you work: an approval is shown with who decides it, and one that is the \
+             operator's is to be reported and left pending."
         }
-        false => {
+        true => {
             "session_answer answers a question, by the request id shown with it: answer as the \
              operator would, and when you cannot tell, ask them. Tool approvals are the \
              operator's to decide: report what is asked and leave the request pending."
@@ -136,7 +143,8 @@ const DEFAULT_CHARS: u64 = 8000;
 /// forgotten, and read again when next shown.
 const REMEMBERED: usize = 256;
 
-/// What an agent may decide through these tools in the operator's place.
+/// What an agent may decide through these tools in the operator's place,
+/// as it stands at one moment: what a [`Switch`] says when it is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Policy {
     /// Answer a session's pending tool approval. Off, the approval tool
@@ -144,24 +152,8 @@ pub(crate) struct Policy {
     pub approvals: bool,
 }
 
-impl Default for Policy {
-    fn default() -> Self {
-        Policy { approvals: true }
-    }
-}
-
 impl Policy {
-    /// The operator's standing choice: `[manager]` in the user-global
-    /// `atelier.toml`, and nowhere else — no project's file is read here,
-    /// so none can switch approvals on or off.
-    ///
-    /// The error is a user file that cannot be read: its caller then keeps
-    /// approvals with the operator, which is what the file may have said.
-    pub fn from_user() -> Result<Self> {
-        let user = crate::settings::Settings::load_user()?;
-        Ok(Self::of(&user.manager))
-    }
-
+    /// What `[manager]` says.
     fn of(settings: &crate::settings::ManagerSettings) -> Self {
         Policy {
             approvals: settings.approvals.unwrap_or(true),
@@ -169,9 +161,51 @@ impl Policy {
     }
 }
 
+/// Where the operator's choice is read — each time it matters, not once:
+/// a switch that is only looked at when an agent starts is not obeyed by
+/// the agent that is running, which is the one the operator wants to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Switch {
+    /// The operator's standing choice: `[manager]` in the user-global
+    /// `atelier.toml`, and nowhere else — no project's file is read here,
+    /// so none can switch approvals on or off. Read again at every
+    /// `session_approve` and every time a pending approval is shown.
+    User,
+    /// Fixed for as long as the tools are served: what `atelier manager
+    /// mcp --no-approvals` says, which nothing in a file overrides.
+    Fixed(Policy),
+}
+
+impl Switch {
+    /// What the switch says now. The error is a user file that cannot be
+    /// read: it may have said no, so its caller keeps approvals with the
+    /// operator ([`now`](Self::now)).
+    pub fn read(self) -> Result<Policy> {
+        match self {
+            Switch::Fixed(policy) => Ok(policy),
+            Switch::User => {
+                let user = crate::settings::Settings::load_user()?;
+                Ok(Policy::of(&user.manager))
+            }
+        }
+    }
+
+    /// What is in force now: what the switch says, and approvals with the
+    /// operator when it cannot be read.
+    pub fn now(self) -> Policy {
+        self.read().unwrap_or(Policy { approvals: false })
+    }
+
+    /// Whether approvals are the operator's for good, whatever a file comes
+    /// to say: then the agent is not offered the decision at all.
+    fn kept(self) -> bool {
+        self == Switch::Fixed(Policy { approvals: false })
+    }
+}
+
 /// What the tools of one registry share.
 struct Shared {
-    policy: Policy,
+    switch: Switch,
     /// The full text of requests read from a session itself so far (see
     /// [`Shared::request`]), by owner process and request id: a request
     /// does not change, so each costs one attachment however often it is
@@ -183,9 +217,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(policy: Policy, agent: Option<Arc<Mutex<Watched>>>) -> Shared {
+    fn new(switch: Switch, agent: Option<Arc<Mutex<Watched>>>) -> Shared {
         Shared {
-            policy,
+            switch,
             requests: Mutex::default(),
             agent,
         }
@@ -207,41 +241,44 @@ impl Shared {
 /// The tools, for whoever serves them. In a build without the terminal
 /// interface there is no background session to start, close or stop, and
 /// the three tools for it are left out.
-pub(crate) fn registry(policy: Policy) -> ToolRegistry {
-    Shared::new(policy, None).tools()
+pub(crate) fn registry(switch: Switch) -> ToolRegistry {
+    Shared::new(switch, None).tools()
 }
 
 /// The tools for the Manager agent's own session, which runs in this
 /// process (see the module docs), and what tells it about the sessions it
-/// sent work to: asked while the agent is idle, it gives the prompt of a
-/// turn to start when one of them has finished or needs attention.
-///
-/// With them, whether it still expects such news: a session it sent work
-/// to is still at it, or what became of one has not been told yet. An
-/// agent that waits like that is not idle (`[session] idle_exit`).
+/// sent work to ([`Follow`]).
 #[cfg_attr(not(tui), allow(dead_code))]
-pub(crate) fn agent_registry(policy: Policy) -> (ToolRegistry, News, Expecting) {
+pub(crate) fn agent_registry(switch: Switch) -> (ToolRegistry, Follow) {
     let watched = Arc::new(Mutex::new(Watched::default()));
-    let news = {
-        let watched = Arc::clone(&watched);
-        Box::new(move || lock(&watched).take_news())
+    let waiting = Arc::clone(&watched);
+    let take = Arc::clone(&watched);
+    let expecting = Arc::clone(&watched);
+    let follow = Follow {
+        waiting: Box::new(move || !lock(&waiting).news.is_empty()),
+        take: Box::new(move || lock(&take).take_news()),
+        expecting: Box::new(move || lock(&expecting).expecting()),
     };
-    let expecting = {
-        let watched = Arc::clone(&watched);
-        Box::new(move || lock(&watched).expecting())
-    };
-    (Shared::new(policy, Some(watched)).tools(), news, expecting)
+    (Shared::new(switch, Some(watched)).tools(), follow)
 }
 
-/// What [`agent_registry`] hands out with the tools and the news: see
-/// [`crate::agent::role::Expecting`].
+/// What [`agent_registry`] hands out with the tools, about the sessions
+/// the agent sent work to: the parts of a role's news (see
+/// [`crate::agent::role::News`], [`crate::agent::role::Expecting`]). None
+/// of them blocks.
 #[cfg_attr(not(tui), allow(dead_code))]
-pub(crate) type Expecting = Box<dyn Fn() -> bool + Send>;
-
-/// What [`agent_registry`] hands out with the tools: see
-/// [`crate::agent::role::News`].
-#[cfg_attr(not(tui), allow(dead_code))]
-pub(crate) type News = Box<dyn FnMut() -> Option<String> + Send>;
+pub(crate) struct Follow {
+    /// Whether one of them has finished or needs attention, and the agent
+    /// has not been told.
+    pub waiting: Box<dyn Fn() -> bool + Send>,
+    /// That news, as the prompt of a turn to start: asked while the agent
+    /// is idle.
+    pub take: Box<dyn FnMut() -> Option<String> + Send>,
+    /// Whether it still expects such news: a session it sent work to is
+    /// still at it, or what became of one has not been told yet. An agent
+    /// that waits like that is not idle (`[session] idle_exit`).
+    pub expecting: Box<dyn Fn() -> bool + Send>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -548,7 +585,7 @@ impl ManagerTool {
                 }),
                 json!(["session", "request"]),
             ),
-            Op::Approve if self.shared.policy.approvals => (
+            Op::Approve if !self.shared.switch.kept() => (
                 "Decide a tool approval a session is waiting on, in the operator's place. \
                  The session's model wants to run a tool call that its permission rules do \
                  not let through without a yes. sessions_list, session_read and session_wait \
@@ -564,7 +601,11 @@ impl ManagerTool {
                  for or would plainly allow; when in doubt, deny, or leave the request \
                  pending and ask them. Name the request by its id, so that a decision never \
                  lands on a later call. The first valid answer settles a request. Works on \
-                 sessions with `full` or `answers only` access.",
+                 sessions with `full` or `answers only` access. The operator can keep tool \
+                 approvals to themselves (`[manager] approvals = false` in their own \
+                 atelier.toml), and can do so while you work: the request is then shown as \
+                 theirs to decide, and this tool decides nothing — it reports the tool calls \
+                 waiting for approval in the session, for you to pass on.",
                 json!({
                     "session": { "type": "string", "description": SESSION },
                     "request": { "type": "integer", "description": REQUEST },
@@ -580,9 +621,8 @@ impl ManagerTool {
             ),
             Op::Approve => (
                 "Tool approvals are the operator's here: answering them through these tools \
-                 is switched off (`--no-approvals`, or `[manager] approvals = false` in the \
-                 operator's own atelier.toml), and this tool decides nothing. Called for a \
-                 session, it reports the tool calls waiting for approval there — tool, \
+                 is switched off (`--no-approvals`), and this tool decides nothing. Called \
+                 for a session, it reports the tool calls waiting for approval there — tool, \
                  arguments, risk signals — for you to pass on. The operator decides in \
                  Atelier Manager (`atelier manager`): `w`, then Enter.",
                 json!({ "session": { "type": "string", "description": SESSION } }),
@@ -935,8 +975,9 @@ fn tail(text: &str, max: usize) -> String {
 }
 
 /// A request waiting for an answer, in full: what the dashboard shows when
-/// the session is opened. `policy` decides what is said about approvals.
-fn show(request: &Request, policy: Policy) -> Vec<String> {
+/// the session is opened. An approval is shown with who decides it, as
+/// `switch` says at this moment.
+fn show(request: &Request, switch: Switch) -> Vec<String> {
     let p = &request.params;
     let mut lines = Vec::new();
     match request.kind {
@@ -988,7 +1029,7 @@ fn show(request: &Request, policy: Policy) -> Vec<String> {
             if let Some(rule) = p["rule"].as_str() {
                 lines.push(format!("  asked for by the rule: {}", head(rule, 200)));
             }
-            lines.push(match policy.approvals {
+            lines.push(match switch.now().approvals {
                 true => "  decide with session_approve: once, always or deny".to_string(),
                 false => "  the operator decides this one (in Atelier Manager: w, then Enter)"
                     .to_string(),
@@ -1122,8 +1163,8 @@ impl Shared {
             !std::mem::replace(&mut state.watching, true)
         };
         if start {
-            let (watched, policy) = (Arc::downgrade(watched), self.policy);
-            std::thread::spawn(move || watch(&watched, policy));
+            let (watched, switch) = (Arc::downgrade(watched), self.switch);
+            std::thread::spawn(move || watch(&watched, switch));
         }
     }
 
@@ -1251,7 +1292,7 @@ impl Shared {
         let preview = head(&entry.preview, LINE_MAX);
         match (entry.waiting(), self.request(entry)) {
             (true, Some(Ok(request))) => {
-                let shown = show(&request, self.policy);
+                let shown = show(&request, self.switch);
                 lines.extend(shown.into_iter().map(|line| format!("  {line}")));
             }
             (true, Some(Err(e))) => lines.push(format!(
@@ -1487,7 +1528,7 @@ impl Shared {
         // The card shows the request the board knows of; the others too.
         let shown = live.status.as_ref().map(|s| s["pending"]["id"].clone());
         for request in pending.iter().filter(|r| Some(json!(r.id)) != shown) {
-            for line in show(request, self.policy) {
+            for line in show(request, self.switch) {
                 out.push_str(&format!("\n  {line}"));
             }
         }
@@ -1661,7 +1702,7 @@ impl Shared {
             Ok(result) => result,
             Err(e) => {
                 link.close();
-                let shown = show(request, self.policy).join("\n");
+                let shown = show(request, self.switch).join("\n");
                 bail!("{e:#}. Nothing was answered.\n\n{shown}");
             }
         };
@@ -1697,21 +1738,35 @@ impl Shared {
         let entry = find(&board, &named(args)?, base)?;
         self.other(entry, "decide for: what it asks is asked of the operator")?;
         let live = answerable(entry)?;
-        if !self.policy.approvals {
+        // Asked now, at the call, whatever it said when this agent
+        // started: the operator who takes approvals back means the agent
+        // that is running.
+        let kept = match self.switch.read() {
+            Ok(Policy { approvals: true }) => None,
+            Ok(Policy { approvals: false }) => Some(
+                "tool approvals are the operator's: answering them through these tools is \
+                 switched off, and nothing was decided"
+                    .to_string(),
+            ),
+            Err(e) => Some(format!(
+                "tool approvals are the operator's until their settings can be read ({e:#}): \
+                 the file may have said so, and nothing was decided"
+            )),
+        };
+        if let Some(why) = kept {
             // The operator's to decide: say what is asked, and by whom.
             let pending = self.pending(live)?;
             let mut asked = Vec::new();
             for request in pending.iter().filter(|r| r.kind == Asking::Approval) {
-                asked.push(show(request, self.policy).join("\n"));
+                asked.push(show(request, Switch::Fixed(Policy { approvals: false })).join("\n"));
             }
             let asked = match asked.is_empty() {
                 true => format!("No tool approval is waiting in {}.", who(entry)),
                 false => format!("Waiting in {}:\n{}", who(entry), asked.join("\n")),
             };
             bail!(
-                "tool approvals are the operator's: answering them through these tools is \
-                 switched off, and nothing was decided. The operator decides in Atelier \
-                 Manager (`atelier manager`): w, then Enter.\n\n{asked}"
+                "{why}. The operator decides in Atelier Manager (`atelier manager`): w, then \
+                 Enter.\n\n{asked}"
             );
         }
         let id = number(args, "request")?
@@ -2105,9 +2160,9 @@ impl Watched {
 
 /// Look at the watched sessions until none is left, or the registry is
 /// gone: what is found goes to [`Watched::news`].
-fn watch(watched: &std::sync::Weak<Mutex<Watched>>, policy: Policy) {
+fn watch(watched: &std::sync::Weak<Mutex<Watched>>, switch: Switch) {
     // Cards as the tools write them, with nothing of the agent's to update.
-    let plain = Shared::new(policy, None);
+    let plain = Shared::new(switch, None);
     loop {
         std::thread::sleep(WATCH);
         let Some(watched) = watched.upgrade() else {
@@ -2297,14 +2352,18 @@ mod tests {
         json!({ "kind": kind, "pid": pid, "started": "1", "since": 12 })
     }
 
-    fn tool(op: Op, policy: Policy) -> ManagerTool {
-        let shared = Arc::new(Shared::new(policy, None));
+    /// The switch as a test sets it: on, and off for good.
+    const ON: Switch = Switch::Fixed(Policy { approvals: true });
+    const OFF: Switch = Switch::Fixed(Policy { approvals: false });
+
+    fn tool(op: Op, switch: Switch) -> ManagerTool {
+        let shared = Arc::new(Shared::new(switch, None));
         ManagerTool { op, shared }
     }
 
     #[test]
     fn the_registry_offers_each_tool_once_and_says_which_only_look() {
-        let tools = registry(Policy::default());
+        let tools = registry(ON);
         let names: Vec<&str> = tools.all().map(|t| t.name()).collect();
         let offered: Vec<&str> = (Op::ALL.iter().filter(|op| op.offered()))
             .map(|op| op.name())
@@ -2336,48 +2395,68 @@ mod tests {
     }
 
     #[test]
-    fn the_guide_says_what_the_tools_under_the_same_policy_do() {
-        let on = guide(Policy::default());
+    fn the_guide_says_what_the_tools_under_the_same_switch_do() {
+        let on = guide(ON);
         assert!(on.contains("session_approve a tool approval"), "{on}");
         assert_eq!(cfg!(tui), on.contains("session_start"), "{on}");
         // Ending a session at work is said to be the exception it is.
         assert_eq!(cfg!(tui), on.contains("session_stop"), "{on}");
         assert_eq!(cfg!(tui), on.contains("work in progress is lost"), "{on}");
         assert!(on.contains("Nothing here takes a session over"), "{on}");
-        let off = guide(Policy { approvals: false });
+        let off = guide(OFF);
         assert!(!off.contains("session_approve"), "{off}");
         assert!(off.contains("the operator's to decide"), "{off}");
         // Every tool it names is one the registry offers.
-        let tools = registry(Policy::default());
+        let tools = registry(ON);
         for word in on.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if word.starts_with("session_") || word.starts_with("sessions_") {
                 assert!(tools.get(word).is_some(), "{word}");
             }
         }
+        // Where the operator can still change their mind, the agent is
+        // told that they can, and not how the switch stood at the start:
+        // what it is told once must hold for as long as it runs.
+        let live = guide(Switch::User);
+        assert_eq!(live, on);
+        assert!(live.contains("can change that while you work"), "{live}");
+        assert!(live.contains("shown with who decides it"), "{live}");
     }
 
     #[test]
     fn approvals_are_answered_unless_the_operator_keeps_them() {
         use crate::settings::ManagerSettings;
-        assert!(Policy::default().approvals);
         assert!(Policy::of(&ManagerSettings::default()).approvals);
         let kept = ManagerSettings {
             approvals: Some(false),
             ..ManagerSettings::default()
         };
         assert!(!Policy::of(&kept).approvals);
+        // A switch that was fixed says what it was fixed to, each time.
+        assert_eq!(ON.read().unwrap(), Policy { approvals: true });
+        assert_eq!(OFF.now(), Policy { approvals: false });
+        assert!(OFF.kept() && !ON.kept() && !Switch::User.kept());
 
-        let on = tool(Op::Approve, Policy::default()).spec();
-        assert_eq!(
-            on.parameters["properties"]["decision"]["enum"],
-            json!(["once", "always", "deny"])
-        );
-        assert!(
-            on.description.contains("atelier.toml"),
-            "{}",
-            on.description
-        );
-        let off = tool(Op::Approve, Policy { approvals: false }).spec();
+        // The tool as an agent is given it does not change with a switch
+        // that can: it takes a decision, and says what becomes of one when
+        // the operator has kept approvals.
+        for switch in [ON, Switch::User] {
+            let on = tool(Op::Approve, switch).spec();
+            assert_eq!(
+                on.parameters["properties"]["decision"]["enum"],
+                json!(["once", "always", "deny"])
+            );
+            assert!(
+                on.description.contains("atelier.toml"),
+                "{}",
+                on.description
+            );
+            assert!(
+                on.description.contains("this tool decides nothing"),
+                "{}",
+                on.description
+            );
+        }
+        let off = tool(Op::Approve, OFF).spec();
         assert!(off.parameters["properties"]["decision"].is_null());
         assert!(
             off.description.contains("switched off"),
@@ -2475,7 +2554,7 @@ mod tests {
     fn arguments_are_checked_before_anything_is_done() {
         let root = crate::testdir::root().to_path_buf();
         let run = |op: Op, args: Value| {
-            let tool = tool(op, Policy::default());
+            let tool = tool(op, ON);
             tool.run(&root, &args, &mut || false)
                 .unwrap_err()
                 .to_string()
@@ -2548,7 +2627,7 @@ mod tests {
             }),
             clipped: false,
         };
-        let shown = show(&question, Policy::default()).join("\n");
+        let shown = show(&question, ON).join("\n");
         assert!(
             shown.starts_with("question (request 3): Which [2J database?"),
             "{shown}"
@@ -2569,14 +2648,14 @@ mod tests {
             }),
             clipped: false,
         };
-        let shown = show(&approval, Policy::default()).join("\n");
+        let shown = show(&approval, ON).join("\n");
         assert!(shown.contains("approval (request 4)"), "{shown}");
         assert!(shown.contains("the tool `bash`"), "{shown}");
         assert!(shown.contains("risk: network access"), "{shown}");
         assert!(shown.contains("the rule: bash(curl *)"), "{shown}");
         assert!(shown.contains("once, always or deny"), "{shown}");
         assert!(shown.chars().count() < ARGS_MAX + 400, "{}", shown.len());
-        let kept = show(&approval, Policy { approvals: false }).join("\n");
+        let kept = show(&approval, OFF).join("\n");
         assert!(kept.contains("the operator decides"), "{kept}");
         assert!(!kept.contains("session_approve"), "{kept}");
 
@@ -2590,7 +2669,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((listed.id, listed.kind), (9, Asking::Approval));
-        let shown = show(&listed, Policy::default()).join("\n");
+        let shown = show(&listed, ON).join("\n");
         assert!(shown.contains("arguments: {\"content\":\"abc…"), "{shown}");
         assert!(Request::listed(&json!({"id": 1, "kind": "other"})).is_none());
     }

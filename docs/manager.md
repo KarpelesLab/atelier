@@ -215,16 +215,27 @@ all in your user-global `atelier.toml`:
 - **Tool approvals.** By default it decides the tool approvals your
   sessions ask for, as the order calls for. With
   [`[manager] approvals = false`](manager-tools.md#keeping-approvals-to-yourself)
-  it is told they are yours, its `session_approve` decides nothing, and the
-  requests wait for you.
+  each request is shown to it as yours, its `session_approve` decides
+  nothing, and the requests wait for you.
 - **[Permission rules](permissions.md).** Your `[permissions]` rules apply
   to the Manager tools by name. `ask = ["session_stop"]` has it ask you
   before it stops a session; `deny = ["session_start"]` keeps it to the
   sessions that are running.
 - **How often it acts unasked.** See below.
 
-These are read when the Manager agent starts. Close it and give an order to
-apply a change.
+`[manager] approvals` and `[manager] wake_max` are obeyed at once, by the
+Manager agent that is running: the first is read every time it is about to
+decide a tool approval or is shown one, the second every time there is news
+of a session. Take approvals back in the middle of an order and its next
+`session_approve` decides nothing; hand them over and the request that was
+waiting is its to decide. While your file cannot be read — a syntax error
+halfway through an edit — approvals stay with you and news starts no turn,
+and the refusal and its conversation say what could not be read.
+
+[`[manager] model`](configuration.md#manager) and your permission rules are
+read when the Manager agent starts. To apply a change to those, close it
+([`atelier manager agent stop`](#atelier-manager-agent), or **x** on its
+row) and give an order.
 
 A session's own permissions are unchanged by any of this: the work a
 session does is judged by that session's mode and rules, and what it asks
@@ -245,6 +256,27 @@ since they last finished: what it already saw while waiting is not news.
 starts this way in a row, 20 by default; an order, or anything typed in its
 conversation, starts the count again. `wake_max = 0` has it act on orders
 only.
+
+Its conversation says where the count stands. Each turn it starts this way
+is announced with its place in the count, and the last one says that it is
+the last:
+
+```text
+⏰ [Atelier Manager] Nobody typed this. You were idle, and this is news of a session you sent work to: (3 of 3 without you: what comes next waits for your word)
+```
+
+News that comes after that starts no turn, and the conversation says so
+once, when it comes:
+
+```text
+⏰ news is waiting and starts no turn: 3 turns were started without you, which is as many as may be ([manager] wake_max = 3). It is told after your next word
+```
+
+It is kept, and the Manager agent is told it after your next order. The
+key is read each time there is news, and once a second while news waits:
+raising it has what waits told within a second, and lowering it holds back
+the next. These lines are said to the terminals that are on its
+conversation at that moment.
 
 ## Answering a request
 

@@ -37,6 +37,13 @@
 //!   after its own turn ended, it is told, and starts a turn — at most
 //!   `[manager] wake_max` in a row without a word from the operator.
 //!
+//! Of `[manager]`, the model is taken when the agent starts. The two keys
+//! that hold it back are read each time they matter, so that the operator
+//! who sets one is obeyed by the agent that is running: `approvals` at
+//! every `session_approve` ([`tools::Switch`]), `wake_max` each time there
+//! is news ([`wake_cap`]). A file that cannot be read may have said no:
+//! approvals then stay with the operator, and news starts no turn.
+//!
 //! # Giving it an order
 //!
 //! [`give`] is the one way in for the dashboard and the shell: it starts
@@ -59,7 +66,9 @@ use serde_json::{Value, json};
 
 use super::link::{self, Asking, Link, Request};
 #[cfg(tui)]
-use super::tools::{self, Policy};
+use super::tools::{self, Switch};
+#[cfg(tui)]
+use crate::agent::role::{Cap, News};
 use crate::own::{self, Live};
 use crate::serve::code;
 
@@ -164,27 +173,62 @@ pub(super) fn hosting() -> bool {
 /// docs). What opening it has to say and ask goes to `ui`.
 #[cfg(tui)]
 pub(super) fn open(ui: &mut dyn crate::agent::Ui) -> Result<crate::agent::Session> {
-    // A file that cannot be read may have said no.
-    let policy = Policy::from_user().unwrap_or_else(|e| {
-        ui.notice(&format!("{e:#}; tool approvals stay with the operator"));
-        Policy { approvals: false }
-    });
-    let manager = crate::settings::Settings::load_user()
-        .map(|user| user.manager)
-        .unwrap_or_default();
-    let (mut tools, news, expecting) = tools::agent_registry(policy);
+    // The operator's own file, at each decision from here on.
+    let switch = Switch::User;
+    let manager = match crate::settings::Settings::load_user() {
+        Ok(user) => user.manager,
+        Err(e) => {
+            ui.notice(&format!(
+                "{e:#}; until it can be read, tool approvals stay with the operator and no \
+                 session's news starts a turn of the Manager agent"
+            ));
+            Default::default()
+        }
+    };
+    let (mut tools, follow) = tools::agent_registry(switch);
     tools.absorb(crate::tools::builtin_registry().filtered(|name| OWN_TOOLS.contains(&name)));
     let mut session = crate::app::open_role(
-        format!("{ROLE}\n\n{}", tools::guide(policy)),
+        format!("{ROLE}\n\n{}", tools::guide(switch)),
         tools,
         manager.model.as_deref(),
         crate::permissions::Mode::AutoEdit,
         ui,
     )?;
-    session.set_news(news, manager.wake_max.unwrap_or(DEFAULT_WAKE_MAX));
+    session.set_news(News {
+        waiting: follow.waiting,
+        take: follow.take,
+        cap: Box::new(wake_cap),
+    });
     // (While it waits to hear of a session, it is not left alone for good.)
-    session.set_expecting(expecting);
+    session.set_expecting(follow.expecting);
     Ok(session)
+}
+
+/// How many turns news of the sessions may start in a row, as `[manager]
+/// wake_max` in the operator's own file stands now.
+#[cfg(tui)]
+fn wake_cap() -> Cap {
+    cap_of(crate::settings::Settings::load_user().map(|user| user.manager.wake_max))
+}
+
+/// The cap that `[manager] wake_max`, read like that, sets.
+#[cfg(tui)]
+fn cap_of(wake_max: Result<Option<u32>>) -> Cap {
+    match wake_max {
+        Ok(Some(turns)) => Cap {
+            turns,
+            set_by: format!("[manager] wake_max = {turns}"),
+        },
+        Ok(None) => Cap {
+            turns: DEFAULT_WAKE_MAX,
+            set_by: format!("[manager] wake_max, {DEFAULT_WAKE_MAX} when it is not set"),
+        },
+        // It may have said none.
+        Err(e) => Cap {
+            turns: 0,
+            set_by: format!("[manager] wake_max cannot be read ({e:#})"),
+        },
+    }
 }
 
 /// The Manager agent's session, when it is running.
@@ -876,14 +920,38 @@ mod tests {
         );
     }
 
+    /// `[manager] wake_max` as it is read: the number it gives, twenty
+    /// when it gives none, and no turn at all from a file that cannot be
+    /// read — which may have said none.
+    #[cfg(tui)]
+    #[test]
+    fn the_cap_on_news_is_what_the_operator_s_file_says_now() {
+        let set = cap_of(Ok(Some(3)));
+        assert_eq!((set.turns, set.set_by.as_str()), (3, "[manager] wake_max = 3"));
+        assert_eq!(cap_of(Ok(Some(0))).turns, 0);
+        let unset = cap_of(Ok(None));
+        assert_eq!(unset.turns, DEFAULT_WAKE_MAX);
+        assert!(unset.set_by.contains("20 when it is not set"), "{unset:?}");
+        let unread = cap_of(Err(anyhow::anyhow!("parsing atelier.toml")));
+        assert_eq!(unread.turns, 0);
+        assert_eq!(
+            unread.set_by,
+            "[manager] wake_max cannot be read (parsing atelier.toml)"
+        );
+    }
+
     #[cfg(tui)]
     #[test]
     fn its_prompt_names_only_tools_it_has() {
-        for approvals in [true, false] {
-            let policy = Policy { approvals };
-            let (mut tools, _news, _expecting) = tools::agent_registry(policy);
+        use tools::Policy;
+        for switch in [
+            Switch::User,
+            Switch::Fixed(Policy { approvals: true }),
+            Switch::Fixed(Policy { approvals: false }),
+        ] {
+            let (mut tools, _follow) = tools::agent_registry(switch);
             tools.absorb(crate::tools::builtin_registry().filtered(|n| OWN_TOOLS.contains(&n)));
-            let prompt = format!("{ROLE}\n\n{}", tools::guide(policy));
+            let prompt = format!("{ROLE}\n\n{}", tools::guide(switch));
             for word in prompt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                 if word.starts_with("session_") || word.starts_with("sessions_") {
                     assert!(tools.get(word).is_some(), "{word}");

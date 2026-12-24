@@ -442,17 +442,38 @@ approvals = false
 
 The key is read from your user-global file only. A project's `atelier.toml`
 cannot switch approvals on or off, whether or not the project is trusted.
-The setting is read when the server starts. If your file cannot be read,
-the server keeps approvals with you and says so on stderr. There is no flag
-that overrides `approvals = false`.
+There is no flag that overrides `approvals = false`.
+
+The two differ in when they apply:
+
+- **The flag** holds for as long as that server runs, whatever your file
+  says.
+- **The key** is read at each decision — every `session_approve` call, and
+  every time a request is shown — not when the server starts. Set it while
+  an agent works and the agent's next `session_approve` decides nothing;
+  remove it, or set it to `true`, and the request that was waiting is the
+  agent's to decide. Nothing is restarted, and this holds for the
+  [Manager agent](#in-the-manager-agent) as for a server.
+- **While your file cannot be read** — a syntax error halfway through an
+  edit — approvals stay with you: the file may have said so. A
+  `session_approve` is refused and says what could not be read, and a
+  server that finds the file unreadable as it starts says so on stderr.
 
 With approvals off:
 
-- `session_approve` takes only `session`. It reports the tool calls waiting
-  for approval there — tool, arguments, risk signals — and returns an error
-  result that says the decision is yours. Nothing is decided.
+- `session_approve` decides nothing. It reports the tool calls waiting for
+  approval in the session — tool, arguments, risk signals — and returns an
+  error result that says the decision is yours.
 - `sessions_list`, `session_read` and `session_wait` still show the
-  requests, marked as yours to decide.
+  requests, marked as yours to decide (`the operator decides this one`) in
+  place of `decide with session_approve`.
+- A server started with `--no-approvals` lists `session_approve` with
+  `session` as its only parameter, and its instructions tell the agent
+  that approvals are yours. A server that follows the key lists the tool
+  in full, since the key can change under it: the tool's description and
+  the instructions tell the agent that you can keep approvals to yourself
+  at any moment, that a request then reads as yours, and to report it and
+  leave it pending.
 - You decide in the dashboard: `atelier manager`, **w**, then **Enter**.
 - Questions are still the agent's to answer with `session_answer`.
 
@@ -479,8 +500,8 @@ not through MCP, and uses them the same way. What differs:
   A call that a rule says to ask about waits for you like any approval: in
   the dashboard, **w**, then **Enter**.
 - **`[manager] approvals`** decides, as [above](#keeping-approvals-to-yourself),
-  whether its `session_approve` decides anything. There is no flag: the key
-  is the switch.
+  whether its `session_approve` decides anything, and is read at each
+  decision. There is no flag: the key is the switch.
 - **Its own session is not one to manage.** `sessions_list` marks it as its
   own, `session_wait` leaves it out, and `session_send`,
   `session_interrupt`, `session_read`, `session_answer`, `session_approve`,
@@ -491,7 +512,10 @@ not through MCP, and uses them the same way. What differs:
   starts a turn
   ([Following up by itself](manager.md#following-up-by-itself)).
 
-Its settings are read when it starts.
+`[manager] approvals` and `wake_max` are read each time they matter, so a
+change is obeyed by the Manager agent that is running; its model and your
+permission rules are read when it starts
+([What it may do](manager.md#what-it-may-do)).
 
 ## What it cannot do
 
