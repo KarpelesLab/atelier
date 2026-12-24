@@ -20,7 +20,12 @@ impl ContextProvider for EnvironmentProvider {
             std::env::consts::ARCH
         );
 
-        if let Ok(contents) = std::fs::read_to_string(root.join("Cargo.toml")) {
+        // The manifest is quoted from with no call for the permission rules
+        // to decide: not when `read` may not open it.
+        let manifest = root.join("Cargo.toml");
+        let kept = crate::permissions::screen::ambient(root);
+        let open = kept.is_none_or(|kept| !kept.hides(&manifest));
+        if open && let Ok(contents) = std::fs::read_to_string(&manifest) {
             let info = parse_cargo_package(&contents);
             if info.name.is_some() || info.edition.is_some() {
                 body.push_str("rust crate: ");
@@ -114,6 +119,29 @@ mod tests {
         assert!(item.body.contains("rust crate: demo (edition 2024)"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest is not quoted from when `read` may not open it.
+    #[test]
+    fn a_manifest_read_may_not_open_is_not_quoted() {
+        use crate::permissions::screen::testing::Project;
+
+        let manifest = "[package]\nname = \"kept-back\"\nedition = \"2024\"\n";
+        for rules in ["deny = [\"read(Cargo.toml)\"]", "ask = [\"read(*.toml)\"]"] {
+            let project = Project::with(
+                "env-kept",
+                &[
+                    ("atelier.toml", &format!("[permissions]\n{rules}\n")),
+                    ("Cargo.toml", manifest),
+                ],
+            );
+            let item = EnvironmentProvider.gather(&project.0).unwrap();
+            assert!(!item.body.contains("kept-back"), "{rules}: {}", item.body);
+            assert!(item.body.contains(std::env::consts::OS), "{}", item.body);
+        }
+        let project = Project::with("env-open", &[("Cargo.toml", manifest)]);
+        let item = EnvironmentProvider.gather(&project.0).unwrap();
+        assert!(item.body.contains("rust crate: kept-back"), "{}", item.body);
     }
 
     #[test]
