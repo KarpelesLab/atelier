@@ -3606,10 +3606,15 @@ fn a_remote_terminal_reviews_the_workers_on_a_screen_of_its_own() {
     remote.wait_for("Fast-forward your checkout from");
     owner.wait_for("Fast-forward your checkout from");
     remote.line("2");
-    wait_until("the checkout to have the result", || {
-        std::fs::read_to_string(dir.join("notes")).is_ok_and(|notes| notes == "one\ntwo\n")
+    // A fast-forward writes the files and then moves the branch: the
+    // branch is what says it is done.
+    wait_until("the checkout to be at the result", || {
+        git(&["rev-parse", "HEAD"]) == result
     });
-    assert_eq!(git(&["rev-parse", "HEAD"]), result);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes")).unwrap(),
+        "one\ntwo\n"
+    );
 
     // The same over the socket, for any front end; and what cannot be
     // read is an error, not a screen.
@@ -5112,10 +5117,15 @@ fn a_terminal_of_a_background_session_reviews_the_workers() {
     term.wait_for("Fast-forward your checkout from");
     second.wait_for("Fast-forward your checkout from");
     second.line("2");
-    wait_until("the checkout to have the result", || {
-        std::fs::read_to_string(dir.join("notes")).is_ok_and(|notes| notes == "one\ntwo\n")
+    // A fast-forward writes the files and then moves the branch: the
+    // branch is what says it is done.
+    wait_until("the checkout to be at the result", || {
+        git(&dir, &["rev-parse", "HEAD"]) == result
     });
-    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), result);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes")).unwrap(),
+        "one\ntwo\n"
+    );
     term.wait_for("↳ answered: ");
     term.wait_for(" at remote 2");
 
@@ -6221,10 +6231,12 @@ fn what_is_pasted_answers_a_question_asked_between_turns() {
     assert!(!owner.text().contains("answered"), "{}", owner.text());
     // Enter gives it.
     owner.keys(b"\r");
-    wait_until("the checkout to have the result", || {
-        notes() == "one\ntwo\n"
+    // A fast-forward writes the files and then moves the branch: the
+    // branch is what says it is done.
+    wait_until("the checkout to be at the result", || {
+        git(&dir, &["rev-parse", "HEAD"]) == result
     });
-    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), result);
+    assert_eq!(notes(), "one\ntwo\n");
 
     owner.line("/quit");
     assert_eq!(owner.exit(), 0);
