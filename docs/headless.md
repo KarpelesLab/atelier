@@ -132,9 +132,29 @@ saying how the agent ended (`⤶ general agent-1: stopped (2 steps)`):
   its prompt is done, so they **follow the last `result`** — as events in
   `stream-json`, on stderr in the other formats.
 
-The agents are given 3 seconds to wind down — each ends at its next step,
-after the tool call it is in — and the run does not wait longer: an agent
-that takes more is not reported.
+The agents are told to stop once the last prompt is done — after its
+`turn_end` hooks; with `--input-format stream-json`, when the input ends or
+a prompt fails. It is what [`/agents stop`](agents.md#listing-and-stopping)
+does, for all of them at once, and how far an agent had come by then
+decides what it still does:
+
+| Told to stop, an agent that | Still does this |
+|---|---|
+| is about to ask its model, or is waiting for the answer | Gets that one answer and acts on none of it: the tool calls in it are not run, and none is put to the approval reviewer. An answer streamed as text is cut at its next piece |
+| is waiting for the reviewer's verdict on a call | Gets the verdict and acts on it — a call the reviewer allows runs — then ends like one in a tool call |
+| is in a tool call | Finishes the call. The calls after it in the same answer are not run, and it asks its model nothing more |
+
+The run then waits for the agents to end, **3 seconds at most** for all of
+them together, and shows what there is: every verdict given by then, and
+the line of every agent that has ended. An agent that takes longer — a long
+command, a slow reviewer — is left where it is and gets no line; a verdict
+that comes after that is in the [audit log](permissions.md#the-audit-log)
+and nowhere else.
+
+So a call that a background agent has not made by the time the last prompt
+is done is never made, and whether it had is a matter of timing. A run that
+needs an agent's work has its turn wait for it: the agent is started in the
+foreground, or the model goes on until the report has arrived.
 
 ## Commands that ask for input
 
