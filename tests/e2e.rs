@@ -8802,7 +8802,10 @@ fn a_subagents_search_leaves_out_what_the_rules_name_wherever_it_runs() {
         let found = &results[0];
         let lines: Vec<&str> = found.lines().collect();
         assert_eq!(lines.len(), 6, "{kind}: {found}");
-        assert_eq!(&lines[..2], ["a.txt:1:needle", "build/out.txt:1:needle"]);
+        // In the order the directory gives them, which is the filesystem's.
+        let mut hits = lines[..2].to_vec();
+        hits.sort_unstable();
+        assert_eq!(hits, ["a.txt:1:needle", "build/out.txt:1:needle"]);
         let left_out = |rule: &str, whose: &str| {
             let note = format!("[1 path left out by the permission rule `{rule}` ({whose}");
             assert!(
