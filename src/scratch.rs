@@ -20,11 +20,13 @@
 //! `$ATELIER_STATE_DIR`, else `$XDG_STATE_HOME/atelier`, else
 //! `~/.local/state/atelier`), which is disk.
 //!
-//! Only a user with neither — no usable `HOME`, no `XDG_RUNTIME_DIR` —
-//! gets a directory in the temporary directory, and then exactly one,
-//! `$TMPDIR/atelier-<uid>/`, with the same `tmp/` in it. It is used only
-//! if it is the user's and closed to everyone else, the temporary
-//! directory being shared.
+//! What is small goes to the state directory when the runtime directory
+//! cannot be written (an `XDG_RUNTIME_DIR` left over from another user,
+//! after `su`). Only a user with neither — no usable `HOME`, no
+//! `XDG_RUNTIME_DIR`, or both read-only — gets a directory in the temporary
+//! directory, and then exactly one, `$TMPDIR/atelier-<uid>/`, with the same
+//! `tmp/` in it. It is used only if it is the user's and closed to everyone
+//! else, the temporary directory being shared.
 //!
 //! # What a session that died leaves
 //!
@@ -60,7 +62,8 @@ impl Scratch {
     /// A new directory for small things that live as long as a session at
     /// most (a socket, a status file), named after `kind`.
     pub(crate) fn runtime(kind: &str) -> Result<Scratch> {
-        Self::among(runtime_base().into_iter().chain(in_tmp()), kind)
+        let bases = runtime_base().into_iter().chain(state_base());
+        Self::among(bases.chain(in_tmp()), kind)
     }
 
     /// A new directory for what may be large (a staged repository), named
@@ -92,8 +95,11 @@ impl Scratch {
         private(true)
             .create(base)
             .with_context(|| format!("creating {}", base.display()))?;
-        if is_shared(base) {
-            trusted(base)?;
+        // In the temporary directory, which everyone can write to: nothing
+        // is made in a directory someone else could have put there.
+        let shared = is_shared(base);
+        if shared {
+            trusted(base, None)?;
         }
         // A name nobody had: a sweep that got to a directory first (between
         // its creation and its lock) has removed it, and another is made.
@@ -110,6 +116,11 @@ impl Scratch {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+            }
+            // What was just made is this user's: so must what it is in be.
+            if shared && let Err(e) = trusted(base, owner(&dir)) {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(e);
             }
             match hold(&dir) {
                 Held::Yes(lock) => {
@@ -139,7 +150,7 @@ pub(crate) fn sweep() {
     let bases = runtime_base().into_iter().chain(state_base());
     // Not made here: a user who never needed it has none.
     let shared = shared_dir().map(|dir| dir.join(DIR));
-    for base in bases.chain(shared.filter(|dir| trusted(dir).is_ok())) {
+    for base in bases.chain(shared.filter(|dir| trusted(dir, None).is_ok())) {
         let Ok(entries) = std::fs::read_dir(&base) else {
             continue;
         };
@@ -181,32 +192,32 @@ fn in_tmp() -> Option<PathBuf> {
     Some(shared_dir()?.join(DIR))
 }
 
-/// The one directory a user may get in the temporary directory, named
-/// after the user: by number where that can be read, else by name.
+/// The one directory a user may get in the temporary directory:
+/// `atelier-<uid>`, the temporary directory being everyone's.
+#[cfg(unixlike)]
 fn shared_dir() -> Option<PathBuf> {
-    #[cfg(unixlike)]
-    let who = {
-        use std::os::unix::fs::MetadataExt;
-        let name = |key: &str| {
-            std::env::var(key).ok().filter(|name| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    && !name.starts_with('.')
-            })
-        };
-        // `/proc/self` belongs to whoever this process runs as.
-        std::fs::metadata("/proc/self")
-            .ok()
-            .map(|meta| meta.uid().to_string())
-            .or_else(|| name("USER"))
-            .or_else(|| name("LOGNAME"))?
+    // The user by number, where the system says it; else by name.
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    let uid = status.as_deref().and_then(|status| {
+        // `Uid:` real, effective, saved, file system.
+        let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        ids.split_whitespace().nth(1).map(str::to_string)
+    });
+    let name = |key: &str| {
+        std::env::var(key).ok().filter(|name| {
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+            !name.is_empty() && !name.starts_with('.') && name.bytes().all(plain)
+        })
     };
-    // Per user already, on Windows.
-    #[cfg(not(unixlike))]
-    let who = "user";
+    let who = uid.or_else(|| name("USER")).or_else(|| name("LOGNAME"))?;
     Some(std::env::temp_dir().join(format!("atelier-{who}")))
+}
+
+/// Where the temporary directory is each user's own already: `atelier`,
+/// which is also where `serve --listen` keeps its token there (`listen`).
+#[cfg(not(unixlike))]
+fn shared_dir() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join("atelier"))
 }
 
 /// Whether `base` is in the directory of [`shared_dir`].
@@ -214,21 +225,33 @@ fn is_shared(base: &Path) -> bool {
     shared_dir().is_some_and(|dir| base.starts_with(dir))
 }
 
+/// Who owns `path`, itself and not what it may link to.
+#[cfg(unixlike)]
+fn owner(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|meta| meta.uid())
+}
+
+#[cfg(not(unixlike))]
+fn owner(_path: &Path) -> Option<u32> {
+    None
+}
+
 /// Check that `base`, a directory in the shared temporary directory, and
-/// the directory it is in, are this user's alone: real directories that
-/// nobody else can enter or write to, owned by whoever owns what this
-/// process creates.
-fn trusted(base: &Path) -> Result<()> {
+/// the directory it is in, are one user's alone: real directories that
+/// nobody else can enter or write to — and that this user is `mine`, when
+/// it is known who this process's files belong to.
+fn trusted(base: &Path, mine: Option<u32>) -> Result<()> {
     #[cfg(unixlike)]
     {
         use std::os::unix::fs::MetadataExt;
-        let ours = std::fs::metadata("/proc/self").map(|meta| meta.uid()).ok();
         for dir in [base.parent(), Some(base)].into_iter().flatten() {
             let meta = std::fs::symlink_metadata(dir)
                 .with_context(|| format!("reading {}", dir.display()))?;
-            let mine = ours.is_none_or(|uid| uid == meta.uid());
             anyhow::ensure!(
-                meta.is_dir() && meta.mode() & 0o077 == 0 && mine,
+                meta.is_dir()
+                    && meta.mode() & 0o077 == 0
+                    && mine.is_none_or(|uid| uid == meta.uid()),
                 "{} is not a directory of yours alone (mode {:o}): remove it, or set HOME or \
                  XDG_RUNTIME_DIR",
                 dir.display(),
@@ -237,7 +260,7 @@ fn trusted(base: &Path) -> Result<()> {
         }
     }
     #[cfg(not(unixlike))]
-    let _ = base;
+    let _ = (base, mine);
     Ok(())
 }
 
@@ -381,9 +404,13 @@ mod tests {
         let parent = crate::testdir::root().join("scratch-shared");
         let base = parent.join(DIR);
         private(true).create(&base).unwrap();
-        trusted(&base).unwrap();
+        trusted(&base, None).unwrap();
+        trusted(&base, owner(&base)).unwrap();
+        // Someone else's, however closed it is.
+        let other = owner(&base).unwrap() + 1;
+        assert!(trusted(&base, Some(other)).is_err());
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let refused = trusted(&base).unwrap_err().to_string();
+        let refused = trusted(&base, None).unwrap_err().to_string();
         assert!(
             refused.contains("not a directory of yours alone"),
             "{refused}"
@@ -392,7 +419,7 @@ mod tests {
         // A link where the directory should be is not followed.
         std::fs::remove_dir(&base).unwrap();
         std::os::unix::fs::symlink(crate::testdir::root(), &base).unwrap();
-        assert!(trusted(&base).is_err());
+        assert!(trusted(&base, None).is_err());
         let _ = std::fs::remove_file(&base);
     }
 }

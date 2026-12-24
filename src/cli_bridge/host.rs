@@ -118,8 +118,13 @@ impl Drop for Host {
 /// runtime directory deep in a long home — through a handle on its
 /// directory, which must outlive the bind or connect.
 fn short(socket: &std::path::Path) -> Result<(PathBuf, Option<std::fs::File>)> {
-    crate::coord::short_socket(socket)
-        .with_context(|| format!("{} is too long for a socket path", socket.display()))
+    crate::coord::short_socket(socket).with_context(|| {
+        format!(
+            "{} is too long for a socket path; point {} at a shorter directory",
+            socket.display(),
+            crate::coord::ENV_DIR
+        )
+    })
 }
 
 /// Serve one relay connection: check its token, then answer JSON-RPC lines.
