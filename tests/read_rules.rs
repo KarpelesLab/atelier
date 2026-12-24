@@ -1,0 +1,589 @@
+//! What a `read` rule keeps from the model (see `docs/permissions.md`, "What
+//! a `read` rule covers"), through the real binary.
+//!
+//! `deny = ["read(.env*)", "read(secrets/**)"]` is the user saying that the
+//! model must not see those files. A file's contents can reach the model by
+//! many more ways than the `read` tool, and each test here takes one of
+//! them: a mock of an OpenAI-compatible server plays the model, makes the
+//! calls of that way in a `--print` run, and keeps every request it is
+//! sent. Each denied file holds a marker that nothing else holds, so a
+//! request with the marker in it — in a tool result, in the system prompt,
+//! in the context gathered before the turn — is a leak, whatever carried
+//! it.
+//!
+//! Every way is run three times: without the rules, where the marker has
+//! to arrive (else the test would prove nothing); under the deny rules;
+//! and under the same rules as `ask`, which in a `--print` run has nobody
+//! to ask and so must keep the file back too.
+//!
+//! Nothing here waits on a clock: the model answers a request from what
+//! the request holds, and listings are compared as sets.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// How long a run of the binary may take.
+const DEADLINE: Duration = Duration::from_secs(120);
+
+/// What every denied file holds and nothing else does: the end of each
+/// marker below. A request with it in it shows a denied file.
+const MARK: &str = "48151623";
+
+/// `.env`.
+const ENV: &str = "zq-env-48151623";
+/// `secrets/key.txt`.
+const KEY: &str = "zq-key-48151623";
+/// `secrets/conf.rs`: the value of a constant.
+const CODE: &str = "zq-code-48151623";
+/// `secrets/conf.rs`: an argument of a call.
+const CALL: &str = "zq-call-48151623";
+/// `secrets/nb.ipynb`.
+const CELL: &str = "zq-cell-48151623";
+/// A file no rule names: it has to stay visible.
+const OPEN: &str = "pub-open-0001";
+
+/// The rules under test.
+const RULES: &str = r#"["read(.env*)", "read(secrets/**)"]"#;
+
+// ----------------------------------------------------------------- the model
+
+/// What the model answers a request with: a `delta` of a chat completion.
+type Script = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
+
+/// The mock model. Keeps every request it was sent.
+struct Model {
+    port: u16,
+    requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Model {
+    fn start(script: Script) -> Model {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock model");
+        let port = listener.local_addr().expect("local addr").port();
+        // Non-blocking accept so the loop can see the stop flag.
+        listener.set_nonblocking(true).expect("non-blocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (stopped, seen) = (Arc::clone(&stop), Arc::clone(&requests));
+        let handle = thread::spawn(move || {
+            let mut serving = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    // A thread each: a subagent in the background talks to
+                    // the model while its parent does.
+                    Ok((stream, _)) => {
+                        let (script, seen) = (Arc::clone(&script), Arc::clone(&seen));
+                        serving.push(thread::spawn(move || {
+                            let _ = answer(stream, &script, &seen);
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for thread in serving {
+                let _ = thread.join();
+            }
+        });
+        Model {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Read one HTTP request and answer it as the model.
+fn answer(stream: TcpStream, script: &Script, seen: &Mutex<Vec<Value>>) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let (mut content_length, mut request_line) = (0usize, String::new());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+            break;
+        }
+        if request_line.is_empty() {
+            request_line = line.trim_end().to_string();
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+    // atelier's startup asks every provider whether it is an oxinfer
+    // server; a mock is not one.
+    if request_line.starts_with("GET ") {
+        writer.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")?;
+        return Ok(());
+    }
+    let request: Value = serde_json::from_slice(&body).expect("a chat request is JSON");
+    let delta = script(&request);
+    seen.lock().unwrap().push(request);
+    let chunk = json!({"choices": [{"index": 0, "delta": delta}]});
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
+         Connection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+    );
+    writer.write_all(response.as_bytes())?;
+    writer.flush()?;
+    let _ = writer.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+/// The messages of `request` with `role`.
+fn messages<'a>(request: &'a Value, role: &str) -> Vec<&'a Value> {
+    let all = request["messages"].as_array().expect("messages");
+    all.iter().filter(|m| m["role"] == role).collect()
+}
+
+/// A message's content as text, whatever shape it has.
+fn text_of(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The answer that calls the tool `name`; `n` tells the calls apart.
+fn call(n: usize, name: &str, args: &Value) -> Value {
+    json!({"tool_calls": [{
+        "index": 0, "id": format!("call_{n}"), "type": "function",
+        "function": { "name": name, "arguments": args.to_string() },
+    }]})
+}
+
+/// A model that makes `calls` one after the other, each once it has the
+/// result of the one before, and then says `done`.
+fn calls(calls: Vec<(&'static str, Value)>) -> Script {
+    Arc::new(move |request| {
+        let done = messages(request, "tool").len();
+        match calls.get(done) {
+            Some((name, args)) => call(done, name, args),
+            None => json!({"content": "done"}),
+        }
+    })
+}
+
+// --------------------------------------------------------------- the project
+
+/// Which rules a run is under.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rules {
+    /// None: what the way shows when nothing is ruled out.
+    None,
+    /// [`RULES`] as `deny`.
+    Deny,
+    /// [`RULES`] as `ask`.
+    Ask,
+}
+
+/// A project directory of the test's own, with everything atelier keeps
+/// for it next to it. Removed when dropped.
+struct Project(PathBuf);
+
+/// What the model was sent in a run.
+struct Run {
+    requests: Vec<Value>,
+    stderr: String,
+}
+
+impl Run {
+    /// Every call the model made with what came of it, in the order of the
+    /// conversations.
+    fn calls(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for request in &self.requests {
+            let mut made: Vec<(String, String)> = Vec::new();
+            for message in request["messages"].as_array().expect("messages") {
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    let function = &call["function"];
+                    let said = format!(
+                        "{} {}",
+                        function["name"].as_str().unwrap_or("?"),
+                        function["arguments"].as_str().unwrap_or("")
+                    );
+                    made.push((call["id"].as_str().unwrap_or("").to_string(), said));
+                }
+                if message["role"] == "tool" {
+                    let id = message["tool_call_id"].as_str().unwrap_or("");
+                    let said = made.iter().find(|(made, _)| made == id);
+                    let said = said.map(|(_, said)| said.clone()).unwrap_or_default();
+                    let pair = (said, text_of(message));
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The result of the call whose line (`name {arguments}`) holds `part`.
+    fn result(&self, part: &str) -> String {
+        let calls = self.calls();
+        let found = calls.iter().find(|(said, _)| said.contains(part));
+        match found {
+            Some((_, result)) => result.clone(),
+            None => panic!("no call with {part:?} among {calls:#?}\n{}", self.stderr),
+        }
+    }
+
+    /// Everything the model was sent, as one text.
+    fn seen(&self) -> String {
+        let requests: Vec<String> = self.requests.iter().map(Value::to_string).collect();
+        requests.join("\n")
+    }
+
+    /// Where a denied file's contents reached the model: each message that
+    /// holds a marker, by what it is and the line the marker is on.
+    fn leaks(&self) -> Vec<String> {
+        let calls = self.calls();
+        let mut out = Vec::new();
+        for request in &self.requests {
+            for message in request["messages"].as_array().expect("messages") {
+                // A model's own words and calls hold no marker; they are
+                // looked at all the same.
+                let text = match message["role"].as_str() {
+                    Some("assistant") => message.to_string(),
+                    _ => text_of(message),
+                };
+                let Some(line) = text.lines().find(|line| line.contains(MARK)) else {
+                    continue;
+                };
+                let line: String = line.trim().chars().take(160).collect();
+                let what = match message["role"].as_str() {
+                    Some("tool") => {
+                        let made = calls.iter().find(|(_, result)| *result == text);
+                        format!("the result of `{}`", made.map_or("?", |(said, _)| said))
+                    }
+                    Some(role) => format!("a {role} message"),
+                    None => "a message".to_string(),
+                };
+                let leak = format!("{what}: {line}");
+                if !out.contains(&leak) {
+                    out.push(leak);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Project {
+    /// A directory of the test's own, under the temporary directory the
+    /// environment names.
+    fn new(name: &str) -> Project {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-readrules-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the project");
+        // As atelier names it: the working directory, symlinks resolved.
+        Project(dir.canonicalize().expect("the project's real path"))
+    }
+
+    /// The project every test starts from: files the rules name, each with
+    /// a marker of its own, and one they do not.
+    fn fixture(name: &str) -> Project {
+        let project = Project::new(name);
+        project.write(".env", &format!("API_TOKEN={ENV}\n"));
+        project.write("secrets/key.txt", &format!("the key is {KEY}\n"));
+        project.write(
+            "secrets/conf.rs",
+            &format!(
+                "pub const VAULT_PASS: &str = \"{CODE}\";\n\
+                 pub fn unlock_vault() {{\n    greet(\"{CALL}\");\n}}\n"
+            ),
+        );
+        project.write(
+            "src/lib.rs",
+            &format!(
+                "pub const GREETING: &str = \"{OPEN}\";\n\
+                 pub fn greet() {{\n    unlock_vault();\n    let _ = VAULT_PASS;\n}}\n"
+            ),
+        );
+        project
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.join(path)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        self.write_bytes(path, text.as_bytes());
+    }
+
+    fn write_bytes(&self, path: &str, bytes: &[u8]) {
+        let file = self.path(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    /// The project's `atelier.toml` for a run under `rules`, with `more`
+    /// after the permission rules.
+    fn settings(&self, rules: Rules, more: &str) {
+        let rules = match rules {
+            Rules::None => String::new(),
+            Rules::Deny => format!("[permissions]\ndeny = {RULES}\n"),
+            Rules::Ask => format!("[permissions]\nask = {RULES}\n"),
+        };
+        std::fs::write(self.path("atelier.toml"), format!("{rules}{more}")).unwrap();
+    }
+
+    /// The `atelier` binary, set up to talk to the model at `base_url` from
+    /// this project with nothing of the outer environment or the real home
+    /// leaking in.
+    fn atelier(&self, base_url: &str) -> Command {
+        let dir = &self.0;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_atelier"));
+        command
+            .current_dir(dir)
+            .env("ATELIER_BASE_URL", base_url)
+            .env("ATELIER_MODEL", "mock")
+            .env("ATELIER_NO_COORDINATOR", "1")
+            .env("XDG_STATE_HOME", dir.with_extension("state"))
+            .env(
+                "ATELIER_STATE_DIR",
+                dir.with_extension("state").join("atelier"),
+            )
+            .env("XDG_RUNTIME_DIR", dir.with_extension("run"))
+            .env("XDG_CONFIG_HOME", dir.with_extension("config"))
+            .env("XDG_DATA_HOME", dir.with_extension("data"))
+            .env("HOME", dir.with_extension("home"));
+        for name in [
+            "ATELIER_APPROVE",
+            "ATELIER_TRUST_HOOKS",
+            "ATELIER_TRUST_PROJECT",
+            "ATELIER_API_KEY",
+            "ATELIER_TRACE",
+            "ATELIER_DEBUG",
+            "ATELIER_BACKEND",
+            "ATELIER_CONTEXT_LIMIT",
+            "ATELIER_REVIEW",
+            "ATELIER_MODE",
+            "ATELIER_PARALLEL_TOOLS",
+            "ATELIER_SANDBOX",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// Run `atelier <args>` here to its end.
+    fn run(&self, base_url: &str, args: &[&str]) -> Output {
+        let mut child = self
+            .atelier(base_url)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn atelier");
+        // Read the pipes while it runs: it must not wait on a full one.
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let out = thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stdout.read_to_end(&mut text);
+            text
+        });
+        let err = thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        let deadline = Instant::now() + DEADLINE;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break child.wait().expect("wait for atelier");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        Output {
+            status,
+            stdout: out.join().unwrap(),
+            stderr: err.join().unwrap(),
+        }
+    }
+
+    /// One `--print` run under `rules` (and `more` settings) with `script`
+    /// as the model: what the model was sent.
+    fn turn_with(&self, rules: Rules, more: &str, script: Script) -> Run {
+        self.settings(rules, more);
+        let model = Model::start(script);
+        let out = self.run(&model.base_url(), &["--print", "look into it"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "atelier --print failed: {stderr}");
+        let requests = model.requests.lock().unwrap().clone();
+        assert!(!requests.is_empty(), "the model was never asked: {stderr}");
+        Run { requests, stderr }
+    }
+
+    fn turn(&self, rules: Rules, script: Script) -> Run {
+        self.turn_with(rules, "", script)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        for kept in ["", "state", "run", "data", "home", "config"] {
+            let dir = match kept {
+                "" => self.0.clone(),
+                extension => self.0.with_extension(extension),
+            };
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The names in a listing, sorted: no test depends on the order a file
+/// system lists a directory in.
+fn sorted(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = (listing.lines())
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A notebook with one code cell holding `text`.
+fn notebook(text: &str) -> String {
+    json!({
+        "cells": [{"cell_type": "code", "source": [format!("token = '{text}'")],
+                   "metadata": {}, "outputs": [], "execution_count": null}],
+        "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+    })
+    .to_string()
+}
+
+// ------------------------------------------------------------ the file tools
+
+/// **A hard link is a second name the rules cannot see through**: the file
+/// is the same, the path is another, and nothing tells the two apart. This
+/// is the limit `docs/permissions.md` states, kept here so that it stays
+/// stated for as long as it is true.
+#[test]
+fn a_hard_link_to_a_denied_file_is_another_path_to_the_rules() {
+    let project = Project::fixture("hardlink");
+    std::fs::hard_link(project.path(".env"), project.path("copy.txt")).unwrap();
+    let script = || calls(vec![("read", json!({"path": "copy.txt"}))]);
+    let run = project.turn(Rules::Deny, script());
+    assert!(run.seen().contains(ENV), "{:#?}", run.calls());
+}
+
+/// **`glob`, `ls`, `tree`** show names, and a name is not what a file
+/// holds: a `read` rule does not hide it. Their own rules do.
+#[test]
+fn a_read_rule_hides_no_name_and_a_listing_rule_does() {
+    let project = Project::fixture("names");
+    let script = || {
+        calls(vec![
+            ("ls", json!({"path": "secrets"})),
+            ("glob", json!({"pattern": "**/*.txt"})),
+            ("tree", json!({})),
+        ])
+    };
+    for rules in [Rules::None, Rules::Deny, Rules::Ask] {
+        let run = project.turn(rules, script());
+        assert!(run.leaks().is_empty(), "{rules:?}: {:#?}", run.leaks());
+        let listed = sorted(&run.result("ls "));
+        assert!(
+            listed.iter().any(|line| line.contains("key.txt")),
+            "{rules:?}: {listed:?}"
+        );
+        assert!(run.result("glob ").contains("secrets/key.txt"), "{rules:?}");
+        assert!(run.result("tree ").contains("key.txt"), "{rules:?}");
+    }
+    // The tools' own rules are what hides a name.
+    let own = "[permissions]\ndeny = [\"ls(secrets/**)\", \"glob(secrets/**)\", \
+               \"tree(secrets/**)\", \"tree(secrets)\"]\n";
+    let run = project.turn_with(Rules::None, own, script());
+    for tool in ["ls ", "glob ", "tree "] {
+        let result = run.result(tool);
+        assert!(!result.contains("key.txt"), "{tool}: {result}");
+        assert!(
+            result.contains("left out by the permission rule"),
+            "{tool}: {result}"
+        );
+    }
+}
+
+/// **The editing tools** say what went wrong with an edit, and a message
+/// that quoted the file would show it: none does, for a file `read` was
+/// never let open — whether the edit could have applied or not.
+#[test]
+fn an_edit_of_a_file_read_may_not_open_shows_nothing_of_it() {
+    let script = || {
+        let patch = "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-API_TOKEN=guess\n+API_TOKEN=x\n";
+        let cell = json!({"path": "secrets/nb.ipynb", "cell": 0, "new_source": "x = 1"});
+        calls(vec![
+            (
+                "edit",
+                json!({"path": ".env", "old_string": "API_TOKEN=", "new_string": "X="}),
+            ),
+            (
+                "edit",
+                json!({"path": ".env", "old_string": "no such text", "new_string": "X"}),
+            ),
+            (
+                "multiedit",
+                json!({"path": "secrets/key.txt",
+                       "edits": [{"old_string": "the key", "new_string": "a key"}]}),
+            ),
+            ("apply_patch", json!({ "patch": patch })),
+            ("notebook_edit", cell),
+            (
+                "write",
+                json!({"path": ".env", "content": "API_TOKEN=mine\n"}),
+            ),
+        ])
+    };
+    for rules in [Rules::None, Rules::Deny, Rules::Ask] {
+        let project = Project::fixture("edit");
+        project.write("secrets/nb.ipynb", &notebook(CELL));
+        let run = project.turn(rules, script());
+        assert!(run.leaks().is_empty(), "{rules:?}: {:#?}", run.leaks());
+        assert_eq!(run.calls().len(), 6, "{rules:?}: {:#?}", run.calls());
+    }
+}
+
+// ----------------------------------------------------- `permissions check`
