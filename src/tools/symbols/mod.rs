@@ -57,6 +57,7 @@ use serde_json::{Value, json};
 use super::{Tool, ToolCtx, ToolSpec, confine, path_arg};
 use crate::lsp::{self, Client, Failure, ServerSpec, Servers, position};
 use crate::settings::{LspServerConfig, Settings};
+use crate::tools;
 use crate::trust::{Store, Trust};
 
 /// The most locations listed by `definition`, `references` and `search`.
@@ -195,6 +196,16 @@ impl SymbolsTool {
     }
 
     fn run(&self, root: &Path, args: &Value, setup: &Setup) -> Result<String> {
+        // What `read` may not open is not quoted here either: one screen
+        // for the whole call, asked about every file before it is opened,
+        // and what it left out said after the result.
+        let kept = tools::kept(root);
+        let _lent = tools::lend(kept.clone());
+        let found = self.find(root, args, setup)?;
+        Ok(tools::with_left_out(found, kept.as_deref()))
+    }
+
+    fn find(&self, root: &Path, args: &Value, setup: &Setup) -> Result<String> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -271,6 +282,12 @@ impl SymbolsTool {
                     "references" => client
                         .request("textDocument/definition", at.clone(), deadline)
                         .unwrap_or(Value::Null),
+                    // What a server says of a name is said of its
+                    // declaration, which may be in a file that is not to
+                    // be shown: where it is has to be known first.
+                    "hover" if tools::lent().is_some() => {
+                        client.request("textDocument/definition", at.clone(), deadline)?
+                    }
                     _ => Value::Null,
                 };
                 Ok((found, defined))
@@ -298,6 +315,13 @@ impl SymbolsTool {
                 target.line + 1,
                 position::column_of_byte(source.line(target.line), target.byte)
             );
+            let mut reader = Reader::new(root);
+            if places(&defined).iter().any(|p| reader.kept_out(&p.uri)) {
+                return format!(
+                    "no hover information for `{name}` at {place} ({server}): it is declared \
+                     in a file that is left out"
+                );
+            }
             return match hover_text(&value) {
                 Some(text) => format!("hover for `{name}` at {place} ({server})\n{text}"),
                 None => format!("no hover information for `{name}` at {place} ({server})"),
@@ -326,7 +350,8 @@ impl SymbolsTool {
                 });
             }
         }
-        let places = without(places(&value), &defined);
+        let mut places = without(places(&value), &defined);
+        places.retain(|p| !reader.kept_out(&p.uri));
         let total = places.len();
         // A line that declares the name says what kind of thing it is: the
         // definition, and a declaration that is still among the references
@@ -452,17 +477,19 @@ impl SymbolsTool {
         // The project's own: a server also offers what it indexed of the
         // standard library and the dependencies, by the hundred.
         let mut reader = Reader::new(root);
-        let found = symbols.len();
+        let all = symbols.len();
         symbols.retain(|s| !reader.outside(&s.place.uri));
+        let found = symbols.len();
+        symbols.retain(|s| !reader.kept_out(&s.place.uri));
         let total = symbols.len();
         let entries: Vec<Entry> = (symbols.iter().take(MAX_ENTRIES))
             .map(|s| reader.symbol(s))
             .collect();
         let mut out = render(&what, "symbol", &entries, total, Some(&servers.join(", ")));
-        if found > total {
+        if all > found {
             out.push_str(&format!(
                 "\n({} more outside the project — dependencies, the standard library — not listed)",
-                found - total
+                all - found
             ));
         }
         for failure in failures {
@@ -510,6 +537,11 @@ impl Source {
     fn read(root: &Path, args: &Value) -> Result<Source> {
         let path = path_arg(args)?;
         let abs = confine(root, path)?;
+        // Decided with the call, where a session runs it; asked again here
+        // for whoever runs the tool without one.
+        if let Some(why) = tools::lent().and_then(|kept| kept.refusal(&abs, "a search")) {
+            bail!("{path} is {why}");
+        }
         let text = std::fs::read_to_string(&abs)
             .map_err(|e| anyhow::anyhow!("cannot read {path:?}: {e}"))?;
         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -856,6 +888,9 @@ struct Reader<'a> {
     /// The root with symlinks resolved, which is how servers spell paths.
     canonical: Option<PathBuf>,
     files: HashMap<PathBuf, Option<String>>,
+    /// The files the permission rules were asked about, and whether they
+    /// keep each back: asked once a file, so that it is counted once.
+    kept_out: HashMap<PathBuf, bool>,
 }
 
 impl<'a> Reader<'a> {
@@ -864,7 +899,18 @@ impl<'a> Reader<'a> {
             root,
             canonical: std::fs::canonicalize(root).ok(),
             files: HashMap::new(),
+            kept_out: HashMap::new(),
         }
+    }
+
+    /// Whether `uri` is a file the permission rules keep from this call
+    /// (see [`tools::kept`]): one whose lines are not to be quoted, and
+    /// which is not opened to quote them.
+    fn kept_out(&mut self, uri: &str) -> bool {
+        let (Some(path), Some(kept)) = (lsp::path_of_uri(uri), tools::lent()) else {
+            return false;
+        };
+        *(self.kept_out.entry(path)).or_insert_with_key(|path| kept.hides_file(path))
     }
 
     /// Whether `uri` is a file that is not in the project.

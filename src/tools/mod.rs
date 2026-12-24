@@ -154,6 +154,52 @@ pub(crate) fn walk_filter(
     }
 }
 
+thread_local! {
+    /// What the permission rules keep from the call this thread is
+    /// running ([`lend`]): `None` while nobody said, `Some(None)` for a
+    /// call the rules keep nothing from.
+    static LENT: std::cell::RefCell<Option<Option<Arc<Screen>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A screen lent to this thread ([`lend`]), until it is dropped.
+pub(crate) struct Lend {
+    before: Option<Option<Arc<Screen>>>,
+}
+
+impl Drop for Lend {
+    fn drop(&mut self) {
+        LENT.with(|lent| *lent.borrow_mut() = self.before.take());
+    }
+}
+
+/// Lend `screen` to whatever this thread runs until the guard is dropped:
+/// what the permission rules keep from the call it is about to run. A tool
+/// that picks the files it reads asks for it there ([`kept`]) — deep in
+/// code that knows a path and nothing of the call, a script's `fs` for
+/// one. A call inside the call (a script calling a tool) lends its own and
+/// gives this one back.
+pub(crate) fn lend(screen: Option<Arc<Screen>>) -> Lend {
+    Lend {
+        before: LENT.with(|lent| lent.replace(Some(screen))),
+    }
+}
+
+/// What `read`'s rules keep from a tool that picks the files it reads in
+/// the project at `root`: the screen of the call this thread is running
+/// ([`lend`]), and for a tool run with no session to lend it one, the
+/// rules as they are on disk
+/// ([`ambient`](crate::permissions::screen::ambient)).
+pub(crate) fn kept(root: &Path) -> Option<Arc<Screen>> {
+    let lent = LENT.with(|lent| lent.borrow().clone());
+    lent.unwrap_or_else(|| crate::permissions::screen::ambient(root).map(Arc::new))
+}
+
+/// The screen lent to this thread, when there is one.
+pub(crate) fn lent() -> Option<Arc<Screen>> {
+    LENT.with(|lent| lent.borrow().clone()).flatten()
+}
+
 /// `text` with what `screen` left out of the walk said after it.
 pub(crate) fn with_left_out(mut text: String, screen: Option<&Screen>) -> String {
     if let Some(note) = screen.and_then(Screen::note) {
@@ -272,13 +318,15 @@ pub trait Tool: Send + Sync {
     }
     /// The call as a session runs it: with an [`Escort`] to turn to. The
     /// agent uses this; the default needs nothing of the escort but to know
-    /// when to stop.
+    /// when to stop — and, for a tool the rules keep files from, what they
+    /// keep, which it finds lent to its thread ([`kept`]).
     fn call_escorted(
         &self,
         ctx: &mut ToolCtx,
         args: Value,
         escort: &mut dyn Escort,
     ) -> Result<ToolOutput> {
+        let _lent = crate::permissions::screen::applies(self.name()).then(|| lend(escort.screen()));
         self.call_interruptible(ctx, args, &mut || escort.stopped())
     }
 }

@@ -906,7 +906,7 @@ impl Policy {
     /// what it matches or reaches.
     pub fn decide_as(&self, tool: &str, args: &Value, root: &Path, runs: Runs) -> Verdict {
         let subject = Subject::of(tool, args, root);
-        let shown = shown(tool, &subject);
+        let shown = shown(tool, args, root, runs, &subject);
         for (list, decision) in [(&self.deny, Decision::Deny), (&self.ask, Decision::Ask)] {
             // What a screen leaves out need not refuse the call.
             let start_only = runs == Runs::Here && decision == Decision::Deny;
@@ -1451,21 +1451,43 @@ fn real_variant(glob: &str) -> Option<String> {
 /// shown by another tool either ([`Policy::read_keeps`]).
 ///
 /// `read` itself is not here: its own rules are its subject. `grep` shows
-/// the lines of what it searches.
-fn shown(tool: &str, subject: &Subject) -> Vec<(Spot, Reach)> {
-    match (tool, subject) {
-        (
-            "grep",
+/// the lines of what it searches. `symbols` quotes the file it is pointed
+/// at (and the files it then finds a name in, which its screen is for: see
+/// [`screen`]).
+fn shown(
+    tool: &str,
+    args: &Value,
+    root: &Path,
+    runs: Runs,
+    subject: &Subject,
+) -> Vec<(Spot, Reach)> {
+    let _ = runs;
+    // The one path a tool takes.
+    let one = || -> Vec<String> {
+        (tools::path_arg(args).ok().map(str::to_string))
+            .into_iter()
+            .collect()
+    };
+    let files = |named: Vec<String>| -> Vec<(Spot, Reach)> {
+        (named.iter())
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| (Spot::of(root, path), Reach::Itself))
+            .collect()
+    };
+    match tool {
+        "grep" => match subject {
             Subject::Walk {
                 start, led, reach, ..
-            },
-        ) => {
-            let spot = Spot {
-                written: start.clone(),
-                led: led.clone(),
-            };
-            vec![(spot, *reach)]
-        }
+            } => {
+                let spot = Spot {
+                    written: start.clone(),
+                    led: led.clone(),
+                };
+                vec![(spot, *reach)]
+            }
+            _ => Vec::new(),
+        },
+        "symbols" => files(one()),
         _ => Vec::new(),
     }
 }
@@ -3225,6 +3247,48 @@ mod tests {
         let p = policy(&["grep"], &[], &["read(.env*)"]);
         assert_eq!(walk(&p, "grep", Some(".env")), Deny);
         assert_eq!(walk(&p, "grep", Some("src")), Allow);
+    }
+
+    /// `symbols` quotes the lines of the file it is pointed at: `read`'s
+    /// rules hold for that file, by every name the path argument goes by.
+    #[test]
+    fn a_tool_pointed_at_a_file_is_held_to_reads_rules_for_it() {
+        let p = policy(
+            &["symbols"],
+            &["read(*.key)"],
+            &["read(.env*)", "read(vault/**)"],
+        );
+        let root = Path::new(ROOT);
+        let at = |key: &str, path: &str| {
+            let args = json!({"action": "outline", key: path});
+            p.decide("symbols", &args, root)
+        };
+        for key in ["path", "file_path"] {
+            assert_eq!(at(key, ".env").decision, Deny, "{key}");
+            assert_eq!(at(key, "web/.env.local").decision, Deny, "{key}");
+            assert_eq!(at(key, "vault/a.rs").decision, Deny, "{key}");
+            assert_eq!(at(key, "src/../vault/./a.rs").decision, Deny, "{key}");
+            assert_eq!(at(key, "/work/proj/vault/a.rs").decision, Deny, "{key}");
+            assert_eq!(at(key, "id.key").decision, Ask, "{key}");
+            // Its own allow rule is for what `read` may open.
+            assert_eq!(at(key, "src/a.rs").decision, Allow, "{key}");
+            assert_eq!(at(key, "vault").decision, Allow, "{key}");
+        }
+        // A search of the project is pointed at no file: what it comes to
+        // is left out as it runs (see `screen`).
+        let search = json!({"action": "search", "query": "x"});
+        for runs in [Runs::Here, Runs::Child, Runs::Elsewhere] {
+            assert_eq!(p.decide_as("symbols", &search, root, runs).decision, Allow);
+        }
+        // The refusal names `read`'s rule, as a refused `read` would.
+        let verdict = at("path", ".env");
+        assert_eq!(verdict.by.as_ref().unwrap().rule, "read(.env*)");
+        assert!(deny_refusal(&verdict, root).contains("`read(.env*)`"));
+        // A rule for all of `read` names no path, and one written for its
+        // arguments names none either.
+        let p = policy(&[], &["read"], &["read", "read(*\"path\":\".env\"*)"]);
+        let args = json!({"action": "outline", "path": ".env"});
+        assert_eq!(p.decide("symbols", &args, root).decision, NoRule);
     }
 
     #[test]

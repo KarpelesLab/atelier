@@ -763,4 +763,72 @@ fn an_edit_of_a_file_read_may_not_open_shows_nothing_of_it() {
     }
 }
 
+// ---------------------------------------------------------------- `symbols`
+
+/// **`symbols`** quotes source lines: the outline of a file, the line a
+/// name is declared or used on, and — pointed at a line that does not hold
+/// the name — the line itself, which reads any file a line at a time.
+#[test]
+fn symbols_quotes_no_line_of_what_read_may_not_open() {
+    let project = Project::fixture("symbols");
+    let script = || {
+        calls(vec![
+            (
+                "symbols",
+                json!({"action": "outline", "path": "secrets/conf.rs"}),
+            ),
+            (
+                "symbols",
+                json!({"action": "search", "query": "VAULT_PASS"}),
+            ),
+            (
+                "symbols",
+                json!({"action": "definition", "path": "src/lib.rs", "line": 4,
+                       "symbol": "VAULT_PASS"}),
+            ),
+            (
+                "symbols",
+                json!({"action": "hover", "path": "src/lib.rs", "line": 4,
+                       "symbol": "VAULT_PASS"}),
+            ),
+            (
+                "symbols",
+                json!({"action": "references", "path": "src/lib.rs", "line": 2,
+                       "symbol": "greet"}),
+            ),
+            // A name that is not on the line: the answer says what is.
+            (
+                "symbols",
+                json!({"action": "definition", "path": ".env", "line": 1, "symbol": "nope"}),
+            ),
+            (
+                "symbols",
+                json!({"action": "hover", "path": "secrets/key.txt", "line": 1}),
+            ),
+        ])
+    };
+    project.shown(script());
+    let denied = project.kept(&script);
+    // Pointed at a denied file, the call is refused as `read` would be.
+    for path in ["secrets/conf.rs", ".env", "secrets/key.txt"] {
+        let result = denied.result(&format!("\"path\":\"{path}\""));
+        assert!(refused_by(&result, "read("), "{path}: {result}");
+    }
+    // Searching the project, it leaves the file out and says so.
+    let search = denied.result("\"action\":\"search\"");
+    assert!(
+        search.contains("left out by the permission rule `read(secrets/**)`"),
+        "{search}"
+    );
+    // What no rule names is found as ever.
+    let open = || {
+        calls(vec![(
+            "symbols",
+            json!({"action": "search", "query": "GREETING"}),
+        )])
+    };
+    let run = project.turn(Rules::Deny, open());
+    assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
+}
+
 // ----------------------------------------------------- `permissions check`

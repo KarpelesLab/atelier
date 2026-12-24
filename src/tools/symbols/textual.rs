@@ -22,8 +22,6 @@ use std::sync::OnceLock;
 use ignore::WalkBuilder;
 use regex::Regex;
 
-use crate::tools::spill;
-
 /// Files larger than this are not searched: generated or minified, and not
 /// where a declaration is looked for.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -363,14 +361,16 @@ pub(super) fn first_file(root: &Path, wanted: &dyn Fn(&str) -> bool) -> Option<(
     sources(root, wanted).next()
 }
 
-/// What [`files`] visits, read as it is asked for.
+/// What [`files`] visits, read as it is asked for. What the permission
+/// rules keep from the call is not visited: neither read nor entered (see
+/// [`crate::tools::kept`]).
 fn sources<'a>(
     root: &'a Path,
     wanted: &'a dyn Fn(&str) -> bool,
 ) -> impl Iterator<Item = (PathBuf, String)> + 'a {
     let walker = WalkBuilder::new(root)
         .hidden(false)
-        .filter_entry(spill::keep_in_walk(root))
+        .filter_entry(crate::tools::walk_filter(root, crate::tools::lent()))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
     walker.flatten().filter_map(move |entry| {

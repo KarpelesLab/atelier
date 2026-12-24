@@ -935,3 +935,162 @@ fn the_tool_is_read_only_confined_and_registered() {
     // The explore agent, and so `atelier review`, may use it.
     assert!(crate::agents::read_only("symbols"));
 }
+
+/// A file `read` may not open is not quoted by `symbols` either, whoever
+/// found the line: a language server's locations in it are left out
+/// without the file being opened, what the server says of a name declared
+/// there is withheld, and the textual search does not enter it. The result
+/// says what was left out, in the words a search uses.
+#[test]
+fn nothing_is_quoted_of_a_file_read_may_not_open() {
+    use crate::permissions::Mode;
+    use crate::permissions::screen::testing::policy;
+
+    let root = project("kept");
+    let lib = lsp::uri_of_path(&root.join("src/lib.rs"));
+    let main = lsp::uri_of_path(&root.join("src/main.rs"));
+    let range = |line: u64, character: u64| {
+        json!({
+            "start": { "line": line, "character": character },
+            "end": { "line": line, "character": character + 5 },
+        })
+    };
+    // Asked about `greet` where `main.rs` calls it: declared in `lib.rs`.
+    let server = FakeServer::new(move |method, params| {
+        let on_the_call = params["textDocument"]["uri"] == main.as_str()
+            && params["position"] == json!({ "line": 1, "character": 24 });
+        Act::Reply(match method {
+            "initialize" => json!({ "capabilities": {} }),
+            "textDocument/definition" if on_the_call => {
+                json!([{ "uri": lib, "range": range(1, 7) }])
+            }
+            "textDocument/references" if on_the_call => json!([
+                { "uri": lib, "range": range(1, 7) },
+                { "uri": lib, "range": range(9, 23) },
+                { "uri": main, "range": range(1, 24) },
+            ]),
+            "textDocument/hover" if on_the_call => json!({
+                "contents": "pub fn greet(name: &str) -> String\n\nSays hello.",
+            }),
+            "workspace/symbol" => json!([
+                { "name": "greet", "kind": 12, "location": { "uri": lib, "range": range(1, 7) } },
+                { "name": "main", "kind": 12, "location": { "uri": main, "range": range(0, 3) } },
+            ]),
+            _ => Value::Null,
+        })
+    });
+    let tool = tool_on(&server);
+    let config = fake_config(10);
+    let rule = format!("(project, {})", root.join("atelier.toml").display());
+    // The call as a session runs it: under the screen of its rules.
+    let under = |ask: &[&str], deny: &[&str], configured: &[LspServerConfig], args: Value| {
+        let screen = policy(ask, deny).screen("symbols", &args, &root, Mode::AutoEdit);
+        let _lent = tools::lend(screen.map(Arc::new));
+        let setup = Setup {
+            configured,
+            trusted: true,
+            has: &|_| false,
+        };
+        match tool.run(&root, &args, &setup) {
+            Ok(out) => out,
+            Err(e) => format!("error: {e:#}"),
+        }
+    };
+    let at = |action: &str| json!({ "action": action, "path": "src/main.rs", "line": 2, "symbol": "greet" });
+    let denied = format!(
+        "[1 path left out by the permission rule `read(src/lib.rs)` {rule}. The user has \
+         ruled them out: do not go after them another way.]"
+    );
+    let deny = ["read(src/lib.rs)"];
+
+    // Through the server: the two places in `lib.rs` are one path left out.
+    assert_eq!(
+        under(&[], &deny, &config, at("references")),
+        format!(
+            "references to `greet` (its declaration aside) — 1 location (fake)\n\
+             src/main.rs:2:25  — println!(\"{{}}\", lib::greet(\"x\"));\n{denied}"
+        )
+    );
+    assert_eq!(
+        under(&[], &deny, &config, at("definition")),
+        format!("no definition of `greet` found (fake)\n{denied}")
+    );
+    assert_eq!(
+        under(&[], &deny, &config, at("hover")),
+        format!(
+            "no hover information for `greet` at src/main.rs:2:25 (fake): it is declared in a \
+             file that is left out\n{denied}"
+        )
+    );
+    assert_eq!(
+        under(
+            &[],
+            &deny,
+            &config,
+            json!({ "action": "search", "query": "a" })
+        ),
+        format!(
+            "symbols matching `a` — 1 symbol (fake)\n\
+             src/main.rs:1:4  function  main  — fn main() {{\n{denied}"
+        )
+    );
+    // Without the rule the server's word is passed on as ever.
+    assert_eq!(
+        under(&[], &[], &config, at("hover")),
+        "hover for `greet` at src/main.rs:2:25 (fake)\n\
+         pub fn greet(name: &str) -> String\n\nSays hello."
+    );
+
+    // Without a server: the search does not enter the file.
+    let found = under(&[], &deny, &[], at("definition"));
+    assert!(
+        found.ends_with(&format!("no definition of `greet` found\n{denied}")),
+        "{found}"
+    );
+    let found = under(&[], &deny, &[], at("hover"));
+    assert!(
+        found.ends_with(&format!("no declaration of `greet` found\n{denied}")),
+        "{found}"
+    );
+    let found = under(
+        &[],
+        &deny,
+        &[],
+        json!({ "action": "search", "query": "gree" }),
+    );
+    assert!(
+        found.ends_with(&format!("no symbols matching `gree` found\n{denied}")),
+        "{found}"
+    );
+    let found = under(&["read(src/main.rs)"], &[], &[], at("references"));
+    // …and an ask rule's file is not quoted on the strength of a yes
+    // that was given for another: `main.rs` was asked about, the call
+    // made from `lib.rs` was not.
+    assert!(found.contains("src/main.rs:2:25"), "{found}");
+    let from_lib = json!({ "action": "references", "path": "src/lib.rs", "line": 2 });
+    let found = under(&["read(src/main.rs)"], &[], &[], from_lib);
+    assert!(!found.contains("main.rs:2"), "{found}");
+    assert!(
+        found.ends_with(&format!(
+            "[1 path left out: the permission rule `read(src/main.rs)` {rule} asks before they \
+             are read, and a search asks nobody. Read one with `read` and the user is asked.]"
+        )),
+        "{found}"
+    );
+
+    // Pointed at the file, the tool does not open it — whoever let the
+    // call through.
+    let pointed = under(
+        &[],
+        &deny,
+        &[],
+        json!({ "action": "outline", "path": "src/lib.rs" }),
+    );
+    assert_eq!(
+        pointed,
+        format!(
+            "error: src/lib.rs is left out by the permission rule `read(src/lib.rs)` {rule}. \
+             The user has ruled it out: do not go after it another way."
+        )
+    );
+}

@@ -1,4 +1,4 @@
-//! What a directory tool leaves out of a search.
+//! What a tool that comes to files of its own leaves out.
 //!
 //! `grep`, `glob`, `ls` and `tree` are judged on the path they start from,
 //! and what they come to below it is not known until they run. A deny rule
@@ -22,6 +22,25 @@
 //! A rule that matches the starting path itself is not on the screen: it
 //! decided the call ([`Policy::decide`]) — a deny refused it, and an ask
 //! was put to the user, whose yes covers what the call was pointed at.
+//!
+//! # Tools that pick the files they show
+//!
+//! A search is not the only call that comes to files nobody named.
+//! `symbols` quotes the line a name is declared on, wherever that is: the
+//! rules can decide such a call on the file it is pointed at
+//! ([`Policy::decide`] holds `read`'s rules against it), and not on the
+//! files it then finds. For a call of one of these tools ([`READERS`]) the
+//! screen holds every **deny** rule of `read` with a path pattern and —
+//! outside `yolo` — every **ask** rule of `read` ([`Policy::kept_from_readers`]): the
+//! tool asks it about each file before opening it ([`Screen::hides_file`]),
+//! and says after its result what was left out. What the call was pointed
+//! at stays open to an ask rule: the user was asked about that, and said
+//! yes.
+//!
+//! Whatever reads the project's files with no call behind it at all — the
+//! context gathered before a turn — holds itself to the same rules, as the
+//! project's and the user's files have them ([`ambient`]). So does a tool
+//! that is run with no session to lend it a screen.
 //!
 //! The tool's own **ask** rules are not on it either. One that reaches
 //! below the start asks once for the call, saying so; approved, the call
@@ -47,7 +66,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use super::{Entry, FOLD_CASE, Mode, Policy, Reach, Subject, WALK_TOOLS, json_pattern};
+use super::{
+    Entry, FOLD_CASE, Mode, Policy, Reach, Runs, Subject, WALK_TOOLS, json_pattern, led_to, shown,
+};
+use crate::settings::{Permissions, Settings};
 
 /// Why a rule keeps a path out of a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +100,10 @@ struct Hidden {
     /// against the rule under the second as well — the walk follows no
     /// link below its start, so that is where the file is.
     led: Option<(PathBuf, PathBuf)>,
+    /// What the rule does not hide although it names it: the paths the
+    /// call was pointed at, and what is below them, when the rule is one
+    /// that asks — the user was asked, and the call runs on their yes.
+    open: Vec<PathBuf>,
 }
 
 /// `path` under `to`, when it is under `from`.
@@ -94,6 +120,9 @@ impl Hidden {
     fn names(&self, path: &Path) -> bool {
         let there = self.moved.as_ref().and_then(|moved| under(path, moved));
         let path = there.as_deref().unwrap_or(path);
+        if self.open.iter().any(|open| path.starts_with(open)) {
+            return false;
+        }
         let real = self.led.as_ref().and_then(|led| under(path, led));
         (self.matchers.iter())
             .any(|m| m.is_match(path) || real.as_deref().is_some_and(|real| m.is_match(real)))
@@ -122,6 +151,7 @@ impl Hidden {
             count: AtomicUsize::new(0),
             moved: None,
             led: None,
+            open: Vec::new(),
         })
     }
 }
@@ -148,6 +178,45 @@ impl Screen {
             rule.count.fetch_add(1, Ordering::Relaxed);
         }
         hit.is_some()
+    }
+
+    /// The rule that keeps back the file at `path`, a path that no walk
+    /// came to: one a tool was given, or found named somewhere. It is held
+    /// against the rules as it is spelled and as where it leads — a
+    /// symlink on the way is followed, as [`Policy::decide`] follows it.
+    fn keeps(&self, path: &Path) -> Option<&Hidden> {
+        let named = |path: &Path| self.rules.iter().find(|rule| rule.names(path));
+        named(path).or_else(|| named(&led_to(path)?))
+    }
+
+    /// [`hides`](Self::hides), for a file no walk came to (see
+    /// [`keeps`](Self::keeps)). To be asked before the file is opened.
+    pub fn hides_file(&self, path: &Path) -> bool {
+        let hit = self.keeps(path);
+        if let Some(rule) = hit {
+            rule.count.fetch_add(1, Ordering::Relaxed);
+        }
+        hit.is_some()
+    }
+
+    /// Why the file at `path` is kept back, for whoever asked for that one
+    /// file: the words of [`note`](Self::note), about it alone. `who` is
+    /// what asked — "a script" — which an ask rule cannot ask for. Nothing
+    /// is counted: the answer is the telling.
+    pub fn refusal(&self, path: &Path, who: &str) -> Option<String> {
+        let rule = self.keeps(path)?;
+        Some(match rule.why {
+            Why::Denied => format!(
+                "left out by the permission rule {}. The user has ruled it out: do not go \
+                 after it another way.",
+                rule.rule
+            ),
+            Why::Asks => format!(
+                "left out: the permission rule {} asks before it is read, and {who} asks \
+                 nobody. Read it with `read` and the user is asked.",
+                rule.rule
+            ),
+        })
     }
 
     /// What to add to the tool's result: one line for each rule that kept
@@ -232,6 +301,7 @@ impl Screen {
                     "asks": rule.why == Why::Asks,
                     "moved": rule.moved.as_ref().map(|(from, to)| [from, to]),
                     "led": rule.led.as_ref().map(|(from, to)| [from, to]),
+                    "open": rule.open,
                 })
             })
             .collect();
@@ -261,6 +331,12 @@ impl Screen {
             };
             hidden.moved = pair(&rule["moved"])?;
             hidden.led = pair(&rule["led"])?;
+            hidden.open = match &rule["open"] {
+                serde_json::Value::Null => Vec::new(),
+                open => (open.as_array()?.iter())
+                    .map(|path| path.as_str().map(PathBuf::from))
+                    .collect::<Option<_>>()?,
+            };
             Some(hidden)
         });
         let rules: Vec<Hidden> = rules.collect::<Option<_>>()?;
@@ -268,9 +344,39 @@ impl Screen {
     }
 }
 
-/// Whether `tool` is one whose calls may have a screen: a directory tool.
+/// The tools that pick the files they show: a call of one is decided on
+/// what it is pointed at, and comes to other files on its own (see the
+/// module docs).
+const READERS: &[&str] = &["symbols"];
+
+/// Whether `tool` is one whose calls may have a screen: a directory tool,
+/// or one that picks the files it shows.
 pub fn applies(tool: &str) -> bool {
-    WALK_TOOLS.contains(&tool)
+    WALK_TOOLS.contains(&tool) || READERS.contains(&tool)
+}
+
+/// What `read`'s rules keep from whatever reads the files of the project
+/// at `root` with no call of the model's to decide: the rules of the
+/// project's file and of the user's, as they are on disk. A project's deny
+/// and ask rules count whether or not it is trusted, as they do for a
+/// call. Nobody is asked here, so an ask rule keeps its files back like a
+/// deny rule, in every mode.
+pub fn ambient(root: &Path) -> Option<Screen> {
+    // A file that does not parse was reported when the session started,
+    // and gives the session no rules either.
+    let settings = Settings::load(root).unwrap_or_default();
+    let rules = Permissions {
+        allow: Vec::new(),
+        ask: settings.permissions.ask,
+        deny: settings.permissions.deny,
+        reviewer: None,
+    };
+    let policy = match cfg!(test) {
+        // The rules of whoever runs the tests are not the tests'.
+        true => Policy::new(&rules, &Permissions::default(), None),
+        false => Policy::load(&rules),
+    };
+    policy.kept_from_readers(root, true, &[])
 }
 
 impl Policy {
@@ -286,6 +392,16 @@ impl Policy {
     ) -> Option<Screen> {
         if !applies(tool) {
             return None;
+        }
+        if READERS.contains(&tool) {
+            let subject = Subject::of(tool, args, root);
+            let pointed = shown(tool, args, root, Runs::Here, &subject);
+            let open: Vec<PathBuf> = (pointed.iter())
+                .flat_map(|(spot, _)| spot.both())
+                .map(Path::to_path_buf)
+                .collect();
+            // In `yolo` an ask rule is a yes, here as for `read` itself.
+            return self.kept_from_readers(root, mode != Mode::Yolo, &open);
         }
         let Subject::Walk {
             start, led, reach, ..
@@ -330,6 +446,44 @@ impl Policy {
             if mode != Mode::Yolo {
                 add(&self.ask, "read", Why::Asks);
             }
+        }
+        (!rules.is_empty()).then_some(Screen { rules })
+    }
+}
+
+impl Policy {
+    /// What `read`'s rules keep from a reader of the project at `root`
+    /// that picks its own files: every deny rule with a path pattern, and
+    /// with `asks` every ask rule — for whoever cannot ask, or was not
+    /// asked about the files it comes to. `open` is what an ask rule does
+    /// not keep back: the paths the user was asked about.
+    pub fn kept_from_readers(&self, root: &Path, asks: bool, open: &[PathBuf]) -> Option<Screen> {
+        // A rule may spell the project's own path with its links resolved.
+        let led = led_to(root).map(|real| (root.to_path_buf(), real));
+        let mut rules = Vec::new();
+        let mut add = |list: &[Entry], why: Why| {
+            for entry in list.iter().filter(|e| e.rule.names("read")) {
+                let Some(pattern) = entry.rule.pattern.as_deref() else {
+                    continue;
+                };
+                if json_pattern(pattern) {
+                    continue;
+                }
+                let rule = format!("`{}` ({})", entry.rule.text, entry.source.describe(root));
+                let Some(mut hidden) = Hidden::built(&self.restricting(pattern, root), rule, why)
+                else {
+                    continue;
+                };
+                hidden.led = led.clone();
+                if why == Why::Asks {
+                    hidden.open = open.to_vec();
+                }
+                rules.push(hidden);
+            }
+        };
+        add(&self.deny, Why::Denied);
+        if asks {
+            add(&self.ask, Why::Asks);
         }
         (!rules.is_empty()).then_some(Screen { rules })
     }
@@ -630,5 +784,145 @@ mod tests {
                 assert_eq!(hidden, ["id.key", ".env"], "{mode}");
             }
         }
+    }
+
+    /// A tool that picks the files it shows runs under every rule of
+    /// `read` that names a path, whatever it was pointed at — but an ask
+    /// rule lets through what the user was asked about.
+    #[test]
+    fn a_reader_is_kept_from_what_read_may_not_open() {
+        let p = policy(
+            &["read(*.key)", "read(notes/**)", "grep(asked/**)"],
+            &["read(.env*)", "read(vault/**)", "glob(names/**)", "read"],
+        );
+        let root = Path::new(ROOT);
+        let search = json!({"action": "search", "query": "x"});
+        let s = p.screen("symbols", &search, root, Mode::AutoEdit).unwrap();
+        // `read`'s rules, and no other tool's; one for all of `read` names
+        // no path.
+        let rules: Vec<&str> = s.rules().collect();
+        assert_eq!(rules.len(), 4, "{rules:?}");
+        assert!(rules.iter().all(|rule| rule.starts_with("`read(")));
+        let files = [
+            ".env",
+            "web/.env.local",
+            "vault/deep/a.rs",
+            "id.key",
+            "notes/a.md",
+            "names/a.rs",
+            "asked/a.rs",
+            "src/a.rs",
+        ];
+        let kept = |s: &Screen| -> Vec<&str> {
+            (files.iter().copied())
+                .filter(|path| s.hides_file(&root.join(path)))
+                .collect()
+        };
+        let all = [
+            ".env",
+            "web/.env.local",
+            "vault/deep/a.rs",
+            "id.key",
+            "notes/a.md",
+        ];
+        assert_eq!(kept(&s), all);
+        // A walk of the project does not enter a directory a rule names:
+        // `vault/**` is what is in `vault`.
+        assert!(!s.hides(&root.join("vault")) && s.hides(&root.join("vault/deep")));
+
+        // Each file is told about in the words of the note.
+        let why = |s: &Screen, path: &str| s.refusal(&root.join(path), "a script");
+        assert_eq!(
+            why(&s, ".env").unwrap(),
+            "left out by the permission rule `read(.env*)` (project, /work/proj/atelier.toml). \
+             The user has ruled it out: do not go after it another way."
+        );
+        assert_eq!(
+            why(&s, "id.key").unwrap(),
+            "left out: the permission rule `read(*.key)` (project, /work/proj/atelier.toml) \
+             asks before it is read, and a script asks nobody. Read it with `read` and the \
+             user is asked."
+        );
+        assert_eq!(why(&s, "src/a.rs"), None);
+
+        // Pointed at a file an ask rule names, the call was put to the
+        // user: that file is open to it, and no other the rule names. What
+        // a deny rule names is open to nobody.
+        let pointed = |path: &str| json!({"action": "outline", "path": path});
+        let s = p.screen("symbols", &pointed("notes/a.md"), root, Mode::AutoEdit);
+        let s = s.unwrap();
+        assert!(!s.hides_file(&root.join("notes/a.md")));
+        assert!(s.hides_file(&root.join("notes/b.md")) && s.hides_file(&root.join("id.key")));
+        let s = p.screen("symbols", &pointed(".env"), root, Mode::AutoEdit);
+        assert!(s.unwrap().hides_file(&root.join(".env")));
+        // In `yolo` an ask rule is a yes.
+        let s = p.screen("symbols", &search, root, Mode::Yolo).unwrap();
+        assert_eq!(kept(&s), [".env", "web/.env.local", "vault/deep/a.rs"]);
+
+        // The process of a subagent is handed the same screen, with what
+        // is open to it.
+        let s = p.screen("symbols", &pointed("notes/a.md"), root, Mode::AutoEdit);
+        let far = Screen::from_wire(&serde_json::from_str(&s.unwrap().wire().to_string()).unwrap());
+        let far = far.expect("a screen");
+        assert!(!far.hides_file(&root.join("notes/a.md")));
+        assert!(far.hides_file(&root.join("notes/b.md")) && far.hides_file(&root.join(".env")));
+        // …and a subagent in a worktree is kept from the same files there.
+        let tree = Path::new("/trees/agent-1");
+        let there = p.screen("symbols", &pointed("notes/a.md"), root, Mode::AutoEdit);
+        let there = there.unwrap().moved(tree, root);
+        assert!(there.hides_file(&tree.join("vault/a.rs")));
+        assert!(there.hides_file(&tree.join("notes/b.md")));
+        assert!(!there.hides_file(&tree.join("notes/a.md")));
+        assert!(!there.hides_file(&tree.join("src/a.rs")));
+
+        // No rule of `read` with a path: nothing to keep.
+        let none = policy(&["read", "grep(*.pem)"], &["glob(secrets/**)"]);
+        assert!(
+            none.screen("symbols", &search, root, Mode::AutoEdit)
+                .is_none()
+        );
+        // A tool that is neither a search nor a reader has no screen.
+        assert!(
+            p.screen("read", &pointed(".env"), root, Mode::AutoEdit)
+                .is_none()
+        );
+    }
+
+    /// A file reached through a symlink is the file the rule names.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_is_kept_from_a_file_by_any_path_to_it() {
+        let project = Project::with("reader-links", &[("vault/key.rs", "x"), ("src/a.rs", "x")]);
+        let root = project.0.canonicalize().unwrap();
+        std::os::unix::fs::symlink("vault", root.join("door")).unwrap();
+        std::os::unix::fs::symlink(root.join("vault/key.rs"), root.join("src/k.rs")).unwrap();
+        let p = policy(&[], &["read(vault/**)"]);
+        let s = p.kept_from_readers(&root, true, &[]).unwrap();
+        for path in ["vault/key.rs", "door/key.rs", "src/k.rs", "door/new.rs"] {
+            assert!(s.hides_file(&root.join(path)), "{path}");
+            assert!(s.refusal(&root.join(path), "a script").is_some(), "{path}");
+        }
+        assert!(!s.hides_file(&root.join("src/a.rs")));
+    }
+
+    /// What is gathered with no call behind it is held to the rules as
+    /// the project's file has them: deny and ask alike, nobody being there
+    /// to ask.
+    #[test]
+    fn what_is_read_unasked_is_held_to_the_rules_on_disk() {
+        let project = Project::with(
+            "ambient",
+            &[(
+                "atelier.toml",
+                "[permissions]\nallow = [\"read(secrets/**)\"]\n\
+                 ask = [\"read(*.key)\"]\ndeny = [\"read(secrets/**)\", \"grep(*.pem)\"]\n",
+            )],
+        );
+        let root = &project.0;
+        let s = ambient(root).expect("two rules of `read`");
+        assert!(s.hides_file(&root.join("secrets/a")) && s.hides_file(&root.join("id.key")));
+        assert!(!s.hides_file(&root.join("a.pem")) && !s.hides_file(&root.join("src/a.rs")));
+        let none = Project::with("ambient-none", &[("src/a.rs", "x")]);
+        assert!(ambient(&none.0).is_none());
     }
 }
