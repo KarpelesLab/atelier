@@ -1452,8 +1452,8 @@ fn real_variant(glob: &str) -> Option<String> {
 ///
 /// `read` itself is not here: its own rules are its subject. `grep` shows
 /// the lines of what it searches. `symbols` quotes the file it is pointed
-/// at (and the files it then finds a name in, which its screen is for: see
-/// [`screen`]).
+/// at, and a `node` script reads the paths it was granted (and both come
+/// to files nobody named, which their screen is for: see [`screen`]).
 fn shown(
     tool: &str,
     args: &Value,
@@ -1488,6 +1488,20 @@ fn shown(
             _ => Vec::new(),
         },
         "symbols" => files(one()),
+        // The paths a script asks for by name, each with all that is
+        // under it. (What it reads besides is asked about as it runs.)
+        "node" => match crate::js::Grants::parse(args, root) {
+            Ok(grants) => (grants.read.into_iter().chain(grants.write))
+                .map(|written| {
+                    let spot = Spot {
+                        led: led_to(&written),
+                        written,
+                    };
+                    (spot, Reach::All)
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -3289,6 +3303,47 @@ mod tests {
         let p = policy(&[], &["read"], &["read", "read(*\"path\":\".env\"*)"]);
         let args = json!({"action": "outline", "path": ".env"});
         assert_eq!(p.decide("symbols", &args, root).decision, NoRule);
+    }
+
+    /// A script asks for paths outside the project by name: `read`'s
+    /// rules hold for those as for a `read` of them, and its `fs` is kept
+    /// from the rest as it runs.
+    #[test]
+    fn a_script_is_not_granted_what_read_may_not_open() {
+        let p = policy(
+            &["node"],
+            &["read(/srv/notes/**)"],
+            &["read(~/.ssh/**)", "read(/etc/shadow)"],
+        );
+        let root = Path::new(ROOT);
+        let node = |key: &str, path: &str| {
+            let args = json!({"code": "1", key: [path]});
+            p.decide("node", &args, root).decision
+        };
+        assert_eq!(
+            p.decide("node", &json!({"code": "1"}), root).decision,
+            Allow
+        );
+        for key in ["allow_read", "allow_write"] {
+            assert_eq!(node(key, "/home/me/.ssh/id_rsa"), Deny, "{key}");
+            assert_eq!(node(key, "/etc/shadow"), Deny, "{key}");
+            assert_eq!(node(key, "/etc/../etc/shadow"), Deny, "{key}");
+            assert_eq!(node(key, "/srv/notes/today"), Ask, "{key}");
+            assert_eq!(node(key, "/srv/other"), Allow, "{key}");
+            // A directory the rules name files in is not refused whole:
+            // the script's `fs` leaves those files out.
+            assert_eq!(node(key, "/home/me"), Allow, "{key}");
+            assert_eq!(node(key, "/etc"), Allow, "{key}");
+        }
+        // The screen it runs under: every rule of `read`, less — for a
+        // rule that asks — what the user was asked about.
+        let args = json!({"code": "1", "allow_read": ["/srv/notes/today"]});
+        let screen = p.screen("node", &args, root, Mode::AutoEdit).unwrap();
+        assert!(screen.hides_file(Path::new("/home/me/.ssh/id_rsa")));
+        assert!(screen.hides_file(Path::new("/etc/shadow")));
+        assert!(screen.hides_file(Path::new("/srv/notes/other")));
+        assert!(!screen.hides_file(Path::new("/srv/notes/today/a.md")));
+        assert!(!screen.hides_file(Path::new("/work/proj/src/a.rs")));
     }
 
     #[test]

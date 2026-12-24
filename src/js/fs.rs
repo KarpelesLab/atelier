@@ -8,16 +8,27 @@
 //! need approval — see [`super::Grants`]), and anything else throws a
 //! catchable JS error. When the sandbox is enabled, its protected paths
 //! stay read-only even with a write grant.
+//!
+//! A file `read` may not open is not handed to a script either: the
+//! methods that give a script what a file holds — `readFile`,
+//! `readFileBytes`, the source of `copyFile` — and `rename`, which would
+//! carry the file to a path no rule names, ask the permission rules first
+//! ([`Scope::reading`], [`Scope::moving`]) and throw for a path a deny or
+//! an ask rule of `read` names, saying which. Names and sizes (`readdir`,
+//! `glob`, `stat`, `exists`) are not contents, here as for `ls`.
 //! The methods are **synchronous** (plain [`std::fs`]);
 //! `fs.promises` is a promise-shaped layer over them, built in the bootstrap
 //! (see [`super::runtime::BOOTSTRAP`]).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use globset::Glob;
 use ignore::WalkBuilder;
 use kataan::{Ctx, Interp, NanBox};
+
+use crate::permissions::screen::Screen;
 
 /// Cap on the number of paths [`__atelier_fs_glob`](install) returns, mirroring
 /// the `glob` tool's own cap (`src/tools/glob.rs`) in spirit (a smaller number
@@ -48,6 +59,9 @@ pub struct Scope {
     pub write: Vec<PathBuf>,
     /// The sandbox's read-only project paths at the start of the call.
     protected: Vec<PathBuf>,
+    /// What `read`'s permission rules keep from the script: the screen of
+    /// the call (see [`crate::tools::kept`]).
+    kept: Option<Arc<Screen>>,
 }
 
 impl Scope {
@@ -76,7 +90,50 @@ impl Scope {
             read: grants.read,
             write: grants.write,
             protected,
+            // Taken here, on the thread that runs the call: the script's
+            // own thread was lent nothing.
+            kept: crate::tools::kept(root),
         }
+    }
+
+    /// [`resolve`](Self::resolve) for a file the script is about to be
+    /// given the contents of. A path a deny or an ask rule of `read` names
+    /// is refused, in the words a search uses for what it leaves out: a
+    /// script is no way round the rule.
+    pub fn reading(&self, path: &str) -> Result<PathBuf, String> {
+        let abs = self.resolve(path, Access::Read)?;
+        match self.kept_back(&abs) {
+            Some(why) => Err(format!("path {path:?} is {why}")),
+            None => Ok(abs),
+        }
+    }
+
+    /// [`resolve`](Self::resolve) for an entry about to be renamed: moved,
+    /// a file `read` may not open would be at a path no rule names. So
+    /// would the files of a directory, which is looked through for them.
+    pub fn moving(&self, path: &str) -> Result<PathBuf, String> {
+        let abs = self.resolve(path, Access::Entry)?;
+        if let Some(why) = self.kept_back(&abs) {
+            return Err(format!("path {path:?} is {why}"));
+        }
+        if self.kept.is_some() && abs.is_dir() && !abs.is_symlink() {
+            let inside = WalkBuilder::new(&abs).standard_filters(false).build();
+            for entry in inside.flatten().filter(|entry| entry.depth() > 0) {
+                if let Some(why) = self.kept_back(entry.path()) {
+                    let below = entry.path().strip_prefix(&abs).unwrap_or(entry.path());
+                    return Err(format!(
+                        "path {path:?} holds {:?}, which is {why}",
+                        below.display().to_string()
+                    ));
+                }
+            }
+        }
+        Ok(abs)
+    }
+
+    /// Why the rules keep the file at `abs` from the script, when they do.
+    fn kept_back(&self, abs: &Path) -> Option<String> {
+        self.kept.as_ref()?.refusal(abs, "a script")
     }
 
     pub fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
@@ -179,7 +236,7 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_readFile", 1, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
-        let path = resolve(cx, &r, &p, Access::Read)?;
+        let path = r.reading(&p).map_err(|e| cx.error(&e))?;
         let content =
             std::fs::read_to_string(&path).map_err(|e| cx.error(&format!("readFile: {e}")))?;
         Ok(cx.string(&content))
@@ -297,12 +354,13 @@ pub fn install(interp: &mut Interp, scope: Scope) {
         Ok(cx.undefined())
     });
 
-    // rename(from, to) — both paths need write access (the source goes away).
+    // rename(from, to) — both paths need write access (the source goes away),
+    // and the source must be one the script could read where it is.
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_rename", 2, move |cx, _this, args| {
         let from = arg_path(cx, args)?;
         let to = arg_str(cx, args, 1)?;
-        let from_path = resolve(cx, &r, &from, Access::Entry)?;
+        let from_path = r.moving(&from).map_err(|e| cx.error(&e))?;
         let to_path = resolve(cx, &r, &to, Access::Entry)?;
         std::fs::rename(&from_path, &to_path).map_err(|e| cx.error(&format!("rename: {e}")))?;
         Ok(cx.undefined())
@@ -315,7 +373,7 @@ pub fn install(interp: &mut Interp, scope: Scope) {
     let r = scope.clone();
     interp.register_global_fn("__atelier_fs_readFileBytes", 1, move |cx, _this, args| {
         let p = arg_path(cx, args)?;
-        let path = resolve(cx, &r, &p, Access::Read)?;
+        let path = r.reading(&p).map_err(|e| cx.error(&e))?;
         let bytes = std::fs::read(&path).map_err(|e| cx.error(&format!("readFileBytes: {e}")))?;
         let nums: Vec<NanBox> = bytes.iter().map(|&b| cx.number(f64::from(b))).collect();
         Ok(cx.new_array(nums))
@@ -393,13 +451,14 @@ pub fn install(interp: &mut Interp, scope: Scope) {
         Ok(cx.new_array(items))
     });
 
-    // copyFile(src, dst) — copy a file; src needs read access, dst write access.
+    // copyFile(src, dst) — copy a file; src needs read access (and is read:
+    // what `read` may not open is not copied), dst write access.
     // Creates dst's parent directories first (mirroring writeFile).
     let r = scope;
     interp.register_global_fn("__atelier_fs_copyFile", 2, move |cx, _this, args| {
         let src = arg_path(cx, args)?;
         let dst = arg_str(cx, args, 1)?;
-        let src_path = resolve(cx, &r, &src, Access::Read)?;
+        let src_path = r.reading(&src).map_err(|e| cx.error(&e))?;
         let dst_path = resolve(cx, &r, &dst, Access::Write)?;
         if let Some(parent) = dst_path.parent() {
             std::fs::create_dir_all(parent)
@@ -422,6 +481,7 @@ mod tests {
             read: vec![PathBuf::from("/data/ref")],
             write: vec![PathBuf::from("/tmp/out")],
             protected: Vec::new(),
+            kept: None,
         }
     }
 
@@ -453,5 +513,110 @@ mod tests {
         // `..` is folded before the check.
         assert_eq!(ok("/data/ref/../secret", Access::Read), None);
         assert_eq!(ok("/etc/passwd", Access::Read), None);
+    }
+
+    /// A script is given nothing of a file `read` may not open: not its
+    /// contents, by any path to it, and not the file under another name.
+    /// What it may do to the entry otherwise, it still may.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_is_kept_from_what_read_may_not_open() {
+        use crate::permissions::screen::testing::{Project, policy};
+        use std::sync::Arc;
+
+        let project = Project::with(
+            "fs-kept",
+            &[
+                (".env", "TOKEN=1"),
+                ("vault/key.txt", "k"),
+                ("vault/deep/k2.txt", "k"),
+                ("id.key", "k"),
+                ("src/a.rs", "x"),
+                ("docs/a.md", "x"),
+            ],
+        );
+        let root = project.0.canonicalize().unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("shortcut")).unwrap();
+        std::os::unix::fs::symlink("vault", root.join("door")).unwrap();
+        let rules = policy(&["read(*.key)"], &["read(.env*)", "read(vault/**)"]);
+        let scope = Scope {
+            root: root.clone(),
+            read: vec![PathBuf::from("/data/ref")],
+            write: Vec::new(),
+            protected: Vec::new(),
+            kept: rules.kept_from_readers(&root, true, &[]).map(Arc::new),
+        };
+        let from = format!("(project, {})", root.join("atelier.toml").display());
+
+        // Reading: refused by every path to the file, with the rule named.
+        let absolute = root.join("vault/key.txt").display().to_string();
+        for path in [
+            ".env",
+            "./src/../.env",
+            "shortcut",
+            "vault/key.txt",
+            "door/key.txt",
+            "vault/deep/k2.txt",
+            &absolute,
+        ] {
+            let why = scope.reading(path).expect_err(path);
+            assert!(
+                why.starts_with(&format!("path {path:?} is left out by")),
+                "{why}"
+            );
+            assert!(why.contains("`read(") && why.contains(&from), "{why}");
+            assert!(why.ends_with("do not go after it another way."), "{why}");
+        }
+        assert_eq!(
+            scope.reading("id.key").unwrap_err(),
+            format!(
+                "path \"id.key\" is left out: the permission rule `read(*.key)` {from} asks \
+                 before it is read, and a script asks nobody. Read it with `read` and the user \
+                 is asked."
+            )
+        );
+        assert_eq!(scope.reading("src/a.rs").unwrap(), root.join("src/a.rs"));
+        assert_eq!(
+            scope.reading("no/such.rs").unwrap(),
+            root.join("no/such.rs")
+        );
+        // The checks that were there stay: a path nothing grants.
+        assert!(
+            scope
+                .reading("/etc/passwd")
+                .unwrap_err()
+                .contains("allow_read")
+        );
+
+        // Moving: the file itself, and a directory that holds one.
+        for path in [".env", "vault/key.txt", "shortcut", "id.key"] {
+            assert!(
+                scope.moving(path).unwrap_err().contains("left out"),
+                "{path}"
+            );
+        }
+        let why = scope.moving("vault").unwrap_err();
+        assert!(why.starts_with("path \"vault\" holds \""), "{why}");
+        assert!(
+            why.contains("which is left out by the permission rule `read(vault/**)`"),
+            "{why}"
+        );
+        let why = scope.moving(".").unwrap_err();
+        assert!(why.contains("holds") && why.contains("left out"), "{why}");
+        assert_eq!(scope.moving("src").unwrap(), root.join("src"));
+        assert_eq!(scope.moving("docs/a.md").unwrap(), root.join("docs/a.md"));
+
+        // Names and sizes are not contents, and writing is not reading.
+        for access in [Access::Read, Access::Write, Access::Entry] {
+            assert_eq!(scope.resolve(".env", access).unwrap(), root.join(".env"));
+        }
+
+        // With no rule of `read`, nothing is asked.
+        let free = Scope {
+            kept: None,
+            ..scope
+        };
+        assert_eq!(free.reading(".env").unwrap(), root.join(".env"));
+        assert_eq!(free.moving("vault").unwrap(), root.join("vault"));
     }
 }

@@ -26,10 +26,10 @@
 //! # Tools that pick the files they show
 //!
 //! A search is not the only call that comes to files nobody named.
-//! `symbols` quotes the line a name is declared on, wherever that is: the
-//! rules can decide such a call on the file it is pointed at
-//! ([`Policy::decide`] holds `read`'s rules against it), and not on the
-//! files it then finds. For a call of one of these tools ([`READERS`]) the
+//! `symbols` quotes the line a name is declared on, wherever that is, and
+//! a `node` script reads whatever path it works out: the rules can decide
+//! such a call on what it is pointed at ([`Policy::decide`] holds `read`'s
+//! rules against that), and not on the files it then comes to. For a call of one of these tools ([`READERS`]) the
 //! screen holds every **deny** rule of `read` with a path pattern and —
 //! outside `yolo` — every **ask** rule of `read` ([`Policy::kept_from_readers`]): the
 //! tool asks it about each file before opening it ([`Screen::hides_file`]),
@@ -347,7 +347,7 @@ impl Screen {
 /// The tools that pick the files they show: a call of one is decided on
 /// what it is pointed at, and comes to other files on its own (see the
 /// module docs).
-const READERS: &[&str] = &["symbols"];
+const READERS: &[&str] = &["symbols", "node"];
 
 /// Whether `tool` is one whose calls may have a screen: a directory tool,
 /// or one that picks the files it shows.

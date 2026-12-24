@@ -831,4 +831,91 @@ fn symbols_quotes_no_line_of_what_read_may_not_open() {
     assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
 }
 
+// ------------------------------------------------------------------- `node`
+
+/// A `node` call running `code`.
+fn node(code: &str) -> (&'static str, Value) {
+    ("node", json!({ "code": code }))
+}
+
+/// **A script's `fs`** reads files without a `read` call: by every method
+/// that returns a file's contents, and by copying or renaming the file to
+/// a path no rule names.
+#[test]
+fn a_script_reads_nothing_read_may_not_open() {
+    let script = || {
+        calls(vec![
+            node("console.log(fs.readFile('.env'))"),
+            node("console.log(require('fs').readFileSync('secrets/key.txt', 'utf8'))"),
+            node("console.log(String.fromCharCode.apply(null, fs.readFileBytes('.env')))"),
+            node("console.log(await fs.promises.readFile('./secrets/../.env'))"),
+            node("fs.readFile('secrets/key.txt', (err, text) => console.log(String(err), text))"),
+            node("console.log(fs.readFile('shortcut'))"),
+            node("console.log(fs.readFile('vault/conf.rs'))"),
+            node("fs.copyFile('.env', 'copy.txt'); console.log(fs.readFile('copy.txt'))"),
+            node(
+                "fs.rename('secrets/key.txt', 'moved.txt'); console.log(fs.readFile('moved.txt'))",
+            ),
+            node("fs.rename('secrets', 'open'); console.log(fs.readFile('open/conf.rs'))"),
+        ])
+    };
+    let fixture = || {
+        let project = Project::fixture("node");
+        std::os::unix::fs::symlink(project.path(".env"), project.path("shortcut")).unwrap();
+        std::os::unix::fs::symlink("secrets", project.path("vault")).unwrap();
+        project
+    };
+    fixture().shown(script());
+    // A project for each run: a script that got through would have moved
+    // the files.
+    for rules in [Rules::Deny, Rules::Ask] {
+        let project = fixture();
+        let run = project.turn(rules, script());
+        let leaks = run.leaks();
+        assert!(leaks.is_empty(), "{rules:?}:\n{}", leaks.join("\n"));
+        // The script is told which rule, in the words a search uses.
+        let first = run.result("fs.readFile('.env')");
+        assert!(first.contains("`read(.env*)`"), "{rules:?}: {first}");
+        // Nothing was carried off to a path no rule names.
+        for path in ["copy.txt", "moved.txt", "open"] {
+            assert!(!project.path(path).exists(), "{rules:?}: {path} was made");
+        }
+        assert!(project.path("secrets/key.txt").exists(), "{rules:?}");
+    }
+    // A script still reads what no rule names, and sees the names of what
+    // one does (as `ls` does).
+    let project = fixture();
+    let open = || {
+        calls(vec![
+            node("console.log(fs.readFile('src/lib.rs'))"),
+            node("console.log(fs.readdir('secrets').sort().join(' '))"),
+        ])
+    };
+    let run = project.turn(Rules::Deny, open());
+    assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
+    assert!(
+        run.result("readdir").contains("conf.rs key.txt"),
+        "{:#?}",
+        run.calls()
+    );
+}
+
+/// **A script that calls tools** (code mode): each call is decided as the
+/// model's own would be, and the script's `fs` is held to the same rules
+/// as a plain script's.
+#[test]
+fn a_script_calling_tools_reads_nothing_read_may_not_open() {
+    let project = Project::fixture("codemode");
+    let script = || {
+        let run = |code: &str| ("node", json!({"code": code, "tools": true}));
+        calls(vec![
+            run("console.log(tools.call('read', {path: '.env'}).text)"),
+            run("console.log(tools.call('grep', {pattern: 'zq-[a-z]+-4815'}).text)"),
+            run("console.log(fs.readFile('secrets/key.txt'))"),
+        ])
+    };
+    project.shown(script());
+    project.kept(&script);
+}
+
 // ----------------------------------------------------- `permissions check`

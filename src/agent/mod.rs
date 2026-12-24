@@ -3592,6 +3592,8 @@ impl ToolRunner<'_> {
         // A `node` script that calls tools needs them served from here,
         // each call decided like one of the model's (see `script`).
         if script::wants_tools(name, &args) {
+            // Its `fs` is held to the rules like a plain script's.
+            let _lent = crate::tools::lend(self.screen(name, &args));
             return self.run_script(args, ui);
         }
         // An edit of a path another instance says it is working on goes
