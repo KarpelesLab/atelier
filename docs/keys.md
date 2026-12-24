@@ -23,10 +23,14 @@ A draft of several lines is shown a line a row, the prompt `›` on its first
 row only, and is entered whole: the model gets it with its newlines. A line
 longer than the window wraps onto the next row.
 
-The draft takes as many rows as it needs, up to half of what the window has
-under the status strip and at most 12. A longer one shows the rows around
-the cursor, with `↑` or `↓` in front of the first or last row shown when
-there is more that way.
+The status strip is the last row, under the draft; what the input line
+shows for a moment — the candidates of a completion, the search through
+the history, a word about a key — is between the two.
+
+The draft takes as many rows as it needs, up to half of the rows the window
+has besides the status strip, and at most 12. A longer one shows the rows
+around the cursor, with `↑` or `↓` in front of the first or last row shown
+when there is more that way.
 
 ## Moving and editing
 
@@ -150,8 +154,34 @@ field. While a running command has your keyboard (Ctrl-T), the marking is
 off: the command gets a paste as the terminal sends it, as it would in a
 shell.
 
-A terminal that does not mark pastes sends them as typed keys, and atelier
-cannot tell: each pasted line is entered as if you had pressed Enter.
+### A terminal that does not mark pastes
+
+Some terminals send a paste as if it were typed, each of its newlines as
+the Enter key: GNU screen before version 5 with its own paste, the Linux
+console, and old ones. atelier asks the terminal whether it marks pastes,
+and until the terminal has said so, or has marked one, it tells a paste by
+how it arrives: **text with a line end in it and more text behind that line
+end, all in one read of the terminal, is a paste**. Nobody types a line,
+Enter and the start of the next within the same instant; a paste arrives
+that way. It goes into the draft whole, as a marked one does, and nothing
+of it is entered.
+
+What that cannot do:
+
+- A paste of **one line that ends in a newline** — a line copied whole,
+  with nothing after it — is that line and Enter, as if typed: it is
+  entered.
+- A paste the terminal delivers in pieces is told only if its first piece
+  has text behind a line end. The rest of it is waited for 50 ms at a
+  time; a piece that comes later than that is typed keys, its newlines
+  Enter.
+- What a program types into such a terminal in one go (`screen -X stuff`,
+  for one), several lines at once, is taken for a paste and waits in the
+  draft for an Enter. So do lines you typed ahead while the machine was too
+  busy for atelier to read any of them.
+- A terminal that answers nothing atelier asks it is taken to be a
+  program's doing — a script, `expect` — and gets none of this: every
+  newline it sends is Enter.
 
 ## Completion
 
@@ -198,6 +228,7 @@ line and taken away again: nothing of it stays in the scrollback.
 | Ctrl-D | On an empty line: leave. The session [keeps running](sessions.md#a-session-in-the-background) unless it runs in this terminal |
 | Ctrl-L | A clean screen: what was on it scrolls into the terminal's scrollback, and the input line, with its draft, is drawn at the top |
 | Ctrl-T, Ctrl-] | Hand the keyboard to the running command, and take it back: see [A command you can type to](tools.md#a-command-you-can-type-to) |
+| Ctrl-Z | Nothing but a word under the input line: atelier does not suspend (see [Terminals](#terminals)) |
 
 ## Questions and approvals
 
@@ -223,23 +254,72 @@ none of them.
 
 ## Terminals
 
+When it starts, atelier asks the terminal what it is and what it can do —
+the questions terminals have answered since the VT100, which one that does
+not know them ignores — and goes by the answers, never by `TERM` or other
+variables of the environment. A terminal that answers nothing gets nothing
+beyond bracketed paste.
+
 - **Alt** combinations need a terminal that sends Alt as Escape, which most
   do. In macOS Terminal, turn on *Use Option as Meta key*; in iTerm2, set
   the Option key to *Esc+*. Ctrl-Left and Ctrl-Right do the same as Alt-B
   and Alt-F.
-- **Shift-Enter** is told from Enter only by terminals that report modified
-  keys (the kitty keyboard protocol, or xterm's `modifyOtherKeys`), and
-  atelier does not switch that reporting on. Where it arrives as a plain
-  Enter, use Ctrl-J, Alt-Enter or a backslash before Enter.
-- **When the window gets narrower**, most terminals wrap again the lines
-  already on the screen, and atelier redraws its status strip and input
-  line counting on that. xterm, the Linux console and GNU screen cut the
-  lines off instead; atelier takes the terminal for one of those when
-  `XTERM_VERSION` is set, or `TERM` is `linux` or starts with `screen`
-  (and `TMUX` is not set: tmux wraps). On a terminal it takes for the
-  wrong kind, a resize can leave a piece of the old status strip above the
-  new one, or take a line of the scrollback with it; Ctrl-L gives a clean
-  screen.
-- A draft too tall for a window that was just made very small is redrawn
-  in it; the rows of the old drawing that the terminal had already scrolled
-  out of the window stay in its scrollback.
+- **Shift-Enter** is a new line where the terminal can tell it from Enter,
+  and atelier asks it to where it says it can: by the kitty keyboard
+  protocol (its first level, which tells apart the keys that send the same
+  bytes), or by xterm's `modifyOtherKeys` (level 1, and only if it is off:
+  a level you set yourself is left as it is). Ctrl-Enter is a new line
+  there too, and every other key does what it does elsewhere. The terminal
+  is given back as it was found when atelier leaves, however it leaves,
+  and for as long as a running command has your keyboard (Ctrl-T). On the
+  full-screen screens (`/config`, `/workers`, the Manager's dashboard) a
+  terminal that speaks kitty's protocol is not asked, and Shift-Enter is
+  Enter there. On a terminal that has neither (GNU screen is one, and the
+  Linux console is not asked) Shift-Enter arrives as a plain Enter: use
+  Ctrl-J, Alt-Enter or a backslash before Enter.
+- **When the window changes width**, some terminals wrap again the lines
+  already on the screen and others cut them off, and atelier does not need
+  to know which beforehand: it draws its input area so that the one place
+  that differs between the two is the column the cursor ends up in, asks
+  the terminal where its cursor is, and draws the area again from where it
+  now starts. Where the column cannot tell (the draft has one row, or both
+  kinds would put the cursor in the same place) it does not matter; where
+  the terminal does not answer, atelier goes by what that terminal showed
+  at an earlier resize, and failing that takes the smaller of the two
+  distances. So the worst a resize does is leave rows of the old drawing
+  above the new one, which Ctrl-L clears with everything else: it never
+  takes a line of the scrollback.
+- **In a very small window** the input area has no more rows than the
+  window, and nothing in it is wider: a window of two rows has the draft
+  and the status strip, without the line of output in progress, and a
+  window of one row has the draft alone. A draft taller than the window
+  shows the rows around the cursor. When a window is made smaller than
+  what was drawn in it, the terminal moves the rows that no longer fit
+  into its scrollback before atelier can take them back: they stay there,
+  copies of the input area as it was, above the one that is drawn when the
+  window grows again. Nothing of the conversation is lost or repeated.
+- **Ctrl-Z does not suspend atelier.** The interface reads the keyboard key
+  by key, so Ctrl-Z is a key and not the terminal's signal: it shows a word
+  saying so. To get your shell back, leave with Ctrl-D — a session that
+  runs in the background [goes on](sessions.md#a-session-in-the-background)
+  and `atelier` attaches to it again — or use another window. A stop signal
+  sent from elsewhere (`kill -STOP`, `kill -TSTP`) does stop the process,
+  with the terminal left as atelier had set it; a terminal attached to a
+  background session that stays stopped is dropped by the session, which
+  goes on without it.
+
+### What it was tried on
+
+| Terminal | How | What was tried |
+|----------|-----|----------------|
+| GNU screen 4.09 | Automated, in atelier's tests (skipped where `screen` is not installed) | History, drafts of several lines, screen's own paste (unmarked), completion, Ctrl-L, Ctrl-Z, leaving; a window that changes width under a draft of several rows and under a list of candidates, and shrinks to one row, at both front ends |
+| The tests' own terminal emulator, as a terminal that wraps and as one that cuts | Automated | All of the above, and: the kitty keyboard protocol, `modifyOtherKeys`, a terminal that marks no paste, one that answers nothing, the Linux console's answers, windows of one row and of one column |
+| VTE 0.82 (the engine of GNOME Terminal, xfce4-terminal and others) | By hand, with the sequences atelier writes; atelier itself was not run in it | What it answers to atelier's questions, how it wraps on a resize, that it marks pastes |
+
+Nothing else was tried. In particular the kitty keyboard protocol and
+`modifyOtherKeys` have been run only against the tests' emulator, written
+from their specifications: kitty, foot, WezTerm, ghostty, alacritty, iTerm2
+and xterm themselves have not been, nor have tmux, Konsole, macOS Terminal,
+Windows Terminal, the terminal of VS Code, or a real Linux console. No
+terminal that cuts lines on a resize was at hand either: that behaviour is
+the emulator's alone.
