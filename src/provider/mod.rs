@@ -772,7 +772,7 @@ fn read_stream(
         // Such an answer ends with `stop` like any other.
         out.finish_reason = Some("refusal".to_string());
     }
-    if out.finish_reason.as_deref() == Some("length") {
+    if out.finish() == Finish::Length {
         // Even valid JSON can be a fragment of the intended tool batch.
         out.tool_calls.clear();
         out.content.push_str(TRUNCATION_NOTE);
@@ -1306,8 +1306,13 @@ mod tests {
     fn the_finish_reason_of_a_stream_comes_back_as_data() {
         let (done, _, _) = read_with(&sse(&content(&["ok"]), "stop"), false);
         assert_eq!(done.finish(), Finish::Done);
-        let (cut, _, _) = read_with(&sse(&content(&["half an ans"]), "length"), false);
-        assert_eq!(cut.finish(), Finish::Length);
+        // Whatever the endpoint calls its output limit, the answer is cut
+        // the same way: marked, for the model to see next turn.
+        for limit in ["length", "max_tokens"] {
+            let (cut, _, _) = read_with(&sse(&content(&["half an ans"]), limit), false);
+            assert_eq!(cut.finish(), Finish::Length, "{limit}");
+            assert_eq!(cut.content, format!("half an ans{TRUNCATION_NOTE}"));
+        }
         // A filtered answer keeps what was written of it, unmarked: the
         // reason is the data.
         let (filtered, _, _) = read_with(&sse(&content(&["so far"]), "content_filter"), false);
