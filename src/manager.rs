@@ -51,6 +51,7 @@ use crate::{coord, own};
 const USAGE: &str = "\
 usage: atelier manager [list | --json]
        atelier manager order [--no-wait] [--] <order...>
+       atelier manager agent [status | stop [--force]]
        atelier manager mcp [--no-approvals]
 
 Open the live session dashboard. Enter opens the selected session.
@@ -62,6 +63,8 @@ and keeps at it when the dashboard is closed.
 Use list for a text snapshot, or --json for a machine-readable snapshot.
 With redirected input or output, the default is list.
 order gives the Manager agent an order from a shell and prints its reply.
+agent says what the Manager agent is doing and what it last said; agent stop
+closes it when it is idle, and with --force whatever it is doing.
 mcp serves the same controls to an agent, as MCP tools on stdin/stdout.";
 
 #[derive(Default, Serialize)]
@@ -376,6 +379,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
         [s] if s == "--help" || s == "-h" => println!("{USAGE}"),
         [s, rest @ ..] if s == "mcp" => return mcp::run(rest),
         [s, rest @ ..] if s == "order" => return agent::order(rest),
+        [s, rest @ ..] if s == "agent" => return agent::command(rest),
         _ => {
             eprintln!("{USAGE}");
             return Ok(crate::headless::EXIT_USAGE);

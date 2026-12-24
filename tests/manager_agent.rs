@@ -621,6 +621,154 @@ fn it_does_not_manage_itself() {
     end(&home);
 }
 
+// ------------------------------------------- the agent, from the shell
+
+/// `atelier manager agent …` for the operator whose project is `home`, to
+/// its end: its exit status, what it printed and what it said.
+fn agent_command(mock: &Mock, home: &Path, args: &[&str]) -> (i32, String, String) {
+    let mut all = vec!["manager", "agent"];
+    all.extend_from_slice(args);
+    ordered(atelier(mock, home, home, &all))
+}
+
+/// `atelier manager agent` says what the Manager agent is doing — by its
+/// exit status too — and prints what it last said, without giving an order
+/// or starting anything; `atelier manager agent stop` closes it when it is
+/// idle and leaves it otherwise; `--force` ends it whatever it is doing.
+/// The sessions it directed go on.
+#[test]
+fn the_shell_says_what_it_is_doing_and_ends_it() {
+    let mock = model();
+    let home = project("shell");
+    let mut repl = Piped::repl(&mock, &home, &home);
+    let dir = path(&home);
+
+    // Not running: said, and nothing is started to say it.
+    for args in [&[][..], &["status"]] {
+        let (code, out, err) = agent_command(&mock, &home, args);
+        assert_eq!(code, 3, "{out}\n{err}");
+        assert_eq!(out, "");
+        has(&err, "the Manager agent is not running");
+    }
+    let (code, out, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    has(&err, "the Manager agent is not running");
+    assert!(agent(&home).is_none());
+    assert_eq!(mock.requests(), 0);
+
+    // Idle: its last reply, whole, on standard output.
+    let (code, out, err) = order(&mock, &home, &["anything", "new?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let pid = agent_pid(&home);
+    wait_until("the agent's own turn to be over", || {
+        agent_row(&mock, &home)["state"] == "idle"
+    });
+    let requests = mock.requests();
+    let (code, out, err) = agent_command(&mock, &home, &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out, "heard: anything new?\n");
+    has(
+        &err,
+        &format!("the Manager agent is idle (pid {pid}, model mock"),
+    );
+    assert_eq!(mock.requests(), requests);
+    assert_eq!(agent_pid(&home), pid);
+
+    // Working: said, with its turn; closing it is refused, and it works on.
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": dir, "text": "please hold" } },
+        { "tool": "session_wait", "arguments": { "sessions": [dir] } },
+    ]));
+    let (code, _, err) = order(&mock, &home, &["--no-wait", &plan]);
+    assert_eq!(code, 0, "{err}");
+    wait_until("the command to start", || home.join("started").exists());
+    let (code, out, err) = agent_command(&mock, &home, &["status"]);
+    assert_eq!(code, 4, "{out}\n{err}");
+    has(
+        &err,
+        &format!("the Manager agent is working, on turn 2 (pid {pid}, "),
+    );
+    has(&err, "STEPS: ");
+    let (code, out, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    has(&err, &format!("the Manager agent (pid {pid}) was not closed"));
+    has(&err, "It was left as it is");
+    has(&err, "`atelier manager agent stop --force`");
+    assert!(alive(pid));
+    assert_eq!(agent_row(&mock, &home)["state"], "working");
+
+    // Forced, it ends where it is; the session it directed goes on.
+    let (code, out, err) = agent_command(&mock, &home, &["stop", "--force"]);
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    has(
+        &err,
+        &format!("stopped the Manager agent (pid {pid}): its turn 2 was cut short"),
+    );
+    has(&err, "The sessions it directed go on");
+    assert!(!alive(pid));
+    assert!(agent(&home).is_none());
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(alive(repl.pid()));
+    std::fs::write(home.join("go"), "").unwrap();
+    repl.wait_for("done: hold");
+
+    // Waiting for the operator: said, with what it asks; and closing it
+    // would drop the question, so that takes --force too.
+    let plan = steps(json!([
+        {
+            "tool": "ask",
+            "arguments": { "question": "Which project first?", "options": ["api", "site"] },
+        },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let asking = agent_pid(&home);
+    assert_ne!(asking, pid);
+    let (code, out, err) = agent_command(&mock, &home, &[]);
+    assert_eq!((code, out.as_str()), (5, ""), "{err}");
+    has(&err, "the Manager agent is waiting for your answer");
+    has(&err, "It asks: Which project first?");
+    has(&err, "  1. api\n  2. site");
+    let (code, _, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!(code, 1, "{err}");
+    has(&err, "was not closed");
+    assert!(alive(asking));
+    let (code, _, err) = agent_command(&mock, &home, &["stop", "--force"]);
+    assert_eq!(code, 0, "{err}");
+    has(&err, "the question it was waiting on was dropped");
+    assert!(!alive(asking) && agent(&home).is_none());
+
+    // Idle, it is closed for the asking; the next order has it back with
+    // the conversation it had.
+    let (code, out, err) = order(&mock, &home, &["and", "now?"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    has(&out, "heard: and now?");
+    let idle = agent_pid(&home);
+    let (code, out, err) = agent_command(&mock, &home, &["stop"]);
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    has(&err, &format!("closed the Manager agent (pid {idle})"));
+    has(&err, "the next order starts it again");
+    assert!(!alive(idle) && agent(&home).is_none());
+    let last = mock.bodies().pop().unwrap();
+    has(&last, "anything new?");
+    has(&last, "Which project first?");
+
+    // What it does not know is a usage error, and does nothing.
+    for args in [&["status", "--force"][..], &["end"], &["stop", "now"]] {
+        let (code, _, err) = agent_command(&mock, &home, args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        has(&err, "usage: atelier manager agent [status]");
+    }
+    let (code, out, _) = agent_command(&mock, &home, &["--help"]);
+    assert_eq!(code, 0);
+    has(&out, "atelier manager agent stop [--force]");
+    assert!(agent(&home).is_none());
+
+    assert_eq!(repl.finish(), 0, "{}", repl.stderr());
+    assert!(ateliers_in(&agent_dir(&home)).is_empty());
+    assert!(ateliers_in(&home).is_empty());
+}
+
 // ------------------------------------------------------------- the news
 
 /// A session the Manager agent sent work to finishes, or stops to ask,

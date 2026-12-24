@@ -55,6 +55,8 @@ running:
   sessions while it works. If you leave with **q** before it says so, it
   gives the order first and then closes.
 - From a shell, [`atelier manager order`](#atelier-manager-order).
+  [`atelier manager agent`](#atelier-manager-agent) says what it is doing
+  and what it last said, and closes it.
 - In its own conversation: select its row and press Enter. What you type
   there is an order like the others, and you see everything it does.
 
@@ -75,7 +77,8 @@ what it asks you. Select it with ↑ from the first session.
   sessions that wait, and **w** finds it. Press Enter and answer. While it
   waits for your answer it takes no order.
 - **x** then **y** closes it when it is idle, like any background session.
-  The next order starts it again, with the conversation it had.
+  The next order starts it again, with the conversation it had. From a
+  shell that is [`atelier manager agent stop`](#atelier-manager-agent).
 
 ### `atelier manager order`
 
@@ -110,6 +113,60 @@ what is waiting.
 
 An order given during a turn is added to it, and the command waits for the
 end of the turn that takes it up.
+
+### `atelier manager agent`
+
+```sh
+atelier manager agent               # what it is doing, and what it last said
+atelier manager agent stop          # close it, if it is idle
+atelier manager agent stop --force  # end it now, whatever it is doing
+```
+
+**`atelier manager agent`** (or `atelier manager agent status`) says what
+the Manager agent is doing, on standard error, and prints what it last said
+on standard output: the reply of its last turn when it is idle, or what the
+turn in progress has said so far. It gives no order and starts nothing: when
+the Manager agent is not running, it says so. The exit status is the state,
+for a script:
+
+```text
+$ atelier manager agent
+atelier: the Manager agent is idle (pid 4127, model qwen3-coder:30b, backend openai)
+The API project's test passes again; the other two are waiting on nothing.
+```
+
+| Exit status | |
+|---|---|
+| 0 | It is idle. Its last reply is on standard output — nothing, when it has said nothing yet or its last turn failed, which standard error then says |
+| 3 | It is not running |
+| 4 | A turn is in progress. Standard error has its number and the start of the order; standard output has what the turn has said so far |
+| 5 | It waits for your answer: a question of its own, or a tool call one of [your rules](#what-it-may-do) says to ask about. Standard error has what it asks. Answer in the dashboard — Enter on its row |
+| 1 | It could not be asked: it is starting or ending, or its session did not answer |
+| 2 | A usage error |
+
+To read the whole reply the command attaches to the Manager agent's
+session for a moment, as a terminal that only looks does. With
+[`[session] idle_exit`](sessions.md#when-it-ends-by-itself) set, that
+starts its time again from zero.
+
+**`atelier manager agent stop`** closes the Manager agent if it is idle,
+as **x** on its row does: no turn in progress, nothing asked of you, no
+terminal on its conversation. Otherwise it is left exactly as it is, and
+the command says why. **`--force`** ends it now, whatever it is doing, as
+`/stop` in its conversation does: its turn is cut short, what it asked you
+is dropped unanswered, and every terminal on its conversation is told. A
+session that cannot let go within two seconds ends where it is.
+
+Either way its conversation is saved, the sessions it directs go on, and
+the next order starts it again with the conversation it had — not with the
+turn that was cut. What it was waiting to hear of those sessions is not
+kept: it is told of a session it sends work to after that.
+
+| Exit status | |
+|---|---|
+| 0 | The Manager agent is not running any more: it was closed or stopped and its process has ended, or it was not running |
+| 1 | It is still running, or is not known to have ended: it was not idle and `--force` was not given, it refused, or its process had not ended ten seconds after it said it would |
+| 2 | A usage error |
 
 ### What it is
 

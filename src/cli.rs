@@ -37,6 +37,7 @@ usage: atelier [--continue | --resume ID | --fork ID] [--mode MODE]
        atelier acp [--mode MODE] [--max-turns N]
        atelier manager [list | --json]
        atelier manager order [--no-wait] [--] <order...>
+       atelier manager agent [status | stop [--force]]
        atelier manager mcp [--no-approvals]
        atelier update | coordinator [status|stop]
        atelier local [status|download|update|stop]

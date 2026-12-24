@@ -42,6 +42,14 @@
 //! [`give`] is the one way in for the dashboard and the shell: it starts
 //! the agent when it is not running ([`ensure`]), then starts a turn with
 //! the order, or adds the order to the turn in progress.
+//!
+//! # Looking at it, and ending it
+//!
+//! `atelier manager agent` ([`command`]) is the rest of what a shell can
+//! do: say what the agent is doing and what it last said ([`look`]),
+//! which starts nothing, and end it ([`end`]) — when it is idle, as the
+//! dashboard's `x` does, or whatever it is doing, as `/stop` in its
+//! conversation does.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -580,6 +588,240 @@ pub(super) fn order(args: &[String]) -> Result<u8> {
         Err(e) => {
             eprintln!("atelier: {e:#}");
             Ok(EXIT_ERROR)
+        }
+    }
+}
+
+/// Exit status of `atelier manager agent`: the Manager agent is not
+/// running.
+pub(crate) const EXIT_NOT_RUNNING: u8 = 3;
+/// Exit status of `atelier manager agent`: a turn of its is in progress.
+pub(crate) const EXIT_WORKING: u8 = 4;
+/// Exit status of `atelier manager agent`: it waits for the operator's
+/// answer.
+pub(crate) const EXIT_ASKING: u8 = 5;
+
+/// How long a Manager agent that said it will end has to show it.
+const GONE: Duration = Duration::from_secs(10);
+
+const AGENT_USAGE: &str = "\
+usage: atelier manager agent [status]
+       atelier manager agent stop [--force]
+
+status (the default) says what the Manager agent is doing, on standard error,
+and prints what it last said on standard output: the reply of its last turn,
+or what the turn in progress has said so far. It gives no order and starts
+nothing.
+
+stop closes the Manager agent if it is idle: no turn in progress, nothing
+asked of you, no terminal on its conversation. Otherwise it is left as it is.
+The sessions it directs go on either way, and the next order starts it again
+with the conversation it had.
+
+  --force   end it now, whatever it is doing: its turn is cut short and what
+            it asked you is dropped, as /stop in its conversation does
+
+Exit status of status: 0 it is idle; 3 it is not running; 4 a turn is in
+progress; 5 it waits for your answer; 1 it could not be asked.
+Exit status of stop: 0 it is not running any more (or was not running);
+1 it was left running, or is not known to have ended.
+2 for a usage error.";
+
+/// `atelier manager agent …`, to the exit status.
+pub(super) fn command(args: &[String]) -> Result<u8> {
+    use crate::headless::{EXIT_ERROR, EXIT_USAGE};
+    let usage = |said: &str| {
+        eprintln!("atelier: {said}\n\n{AGENT_USAGE}");
+        Ok(EXIT_USAGE)
+    };
+    let mut verb = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{AGENT_USAGE}");
+                return Ok(0);
+            }
+            "--force" => force = true,
+            "status" | "stop" if verb.is_none() => verb = Some(arg.as_str()),
+            other => return usage(&format!("unknown argument '{other}'")),
+        }
+    }
+    let ended = match verb {
+        Some("stop") => end(force),
+        _ if force => return usage("--force goes with stop"),
+        _ => look(),
+    };
+    Ok(ended.unwrap_or_else(|e| {
+        eprintln!("atelier: {e:#}");
+        EXIT_ERROR
+    }))
+}
+
+/// What the Manager agent is doing, in a few words, and with whom.
+fn doing(live: &Live, status: &Value) -> String {
+    let mut about = vec![format!("pid {}", live.record.pid)];
+    for key in ["model", "backend"] {
+        if let Some(value) = status[key].as_str().filter(|v| !v.is_empty()) {
+            about.push(format!("{key} {}", super::clean(value)));
+        }
+    }
+    about.join(", ")
+}
+
+/// `atelier manager agent status`: say what the Manager agent is doing, on
+/// standard error, and print what it last said on standard output. Starts
+/// nothing. The exit status is the state.
+fn look() -> Result<u8> {
+    let Some(live) = find()? else {
+        eprintln!(
+            "atelier: the Manager agent is not running. `atelier manager order` starts it."
+        );
+        return Ok(EXIT_NOT_RUNNING);
+    };
+    let Some(status) = live.status.as_ref() else {
+        bail!(
+            "the Manager agent (pid {}) is not answering: it may be starting, or ending",
+            live.record.pid
+        );
+    };
+    let about = doing(&live, status);
+    // Attached for the time it takes to read: its board excerpt is only
+    // the start of what it said.
+    let mut link = Link::open(&live.record)?;
+    if let Some(request) = link.pending().first() {
+        let asked = asked(request);
+        link.close();
+        eprintln!(
+            "atelier: the Manager agent is waiting for your answer ({about}). {asked}\nAnswer \
+             in Atelier Manager (`atelier manager`: Enter on the Manager agent)."
+        );
+        return Ok(EXIT_ASKING);
+    }
+    let (code, reply) = match link.turn {
+        Some(turn) => {
+            let said = link.said();
+            let order = status["prompt"].as_str().unwrap_or_default();
+            let order = match order.trim().is_empty() {
+                true => String::new(),
+                false => format!(": {}", brief(order, 200)),
+            };
+            eprintln!("atelier: the Manager agent is working, on turn {turn} ({about}){order}");
+            (EXIT_WORKING, said)
+        }
+        None => {
+            let reply = last_reply(&mut link).unwrap_or_default();
+            let last = match status["error"].as_str().filter(|e| !e.trim().is_empty()) {
+                Some(error) => format!(". Its last turn failed: {}", brief(error, 400)),
+                None if reply.trim().is_empty() => ". It has said nothing yet".to_string(),
+                None => String::new(),
+            };
+            eprintln!("atelier: the Manager agent is idle ({about}){last}");
+            (0, reply)
+        }
+    };
+    link.close();
+    if !reply.trim().is_empty() {
+        println!("{}", reply.trim());
+    }
+    Ok(code)
+}
+
+/// `text` on one line, cut to `max` characters.
+fn brief(text: &str, max: usize) -> String {
+    let text = super::clean(text.trim());
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
+}
+
+/// `atelier manager agent stop`: close the Manager agent if it is idle —
+/// or, with `force`, end it whatever it is doing — and see it gone. The
+/// exit status says whether it is.
+#[cfg(tui)]
+fn end(force: bool) -> Result<u8> {
+    use crate::headless::EXIT_ERROR;
+    let Some(live) = find()? else {
+        eprintln!("atelier: the Manager agent is not running.");
+        return Ok(0);
+    };
+    let pid = live.record.pid;
+    let gone = |within: Duration| {
+        let deadline = Instant::now() + within;
+        while link::alive(&live.record) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    };
+    let again = "Its conversation is saved, and the next order starts it again with it. The \
+                 sessions it directed go on.";
+    if !force {
+        if let Err(e) = link::close(&live.record) {
+            eprintln!(
+                "atelier: the Manager agent (pid {pid}) was not closed: {e:#}. It closes only \
+                 when it is idle: no turn in progress, nothing asked of you, no terminal on \
+                 its conversation. It was left as it is. `atelier manager agent stop --force` \
+                 ends it now, whatever it is doing."
+            );
+            return Ok(EXIT_ERROR);
+        }
+        if !gone(GONE) {
+            eprintln!(
+                "atelier: the Manager agent (pid {pid}) is closing, and its process has not \
+                 ended yet."
+            );
+            return Ok(EXIT_ERROR);
+        }
+        eprintln!("atelier: closed the Manager agent (pid {pid}). {again}");
+        return Ok(0);
+    }
+    // What goes with it, as it stood a moment ago.
+    let status = live.status.as_ref();
+    let mut cut = Vec::new();
+    if let Some(turn) = status.and_then(|s| s["turn"].as_u64()) {
+        cut.push(format!("its turn {turn} was cut short"));
+    }
+    if let Some(kind) = status.and_then(|s| s["pending"]["kind"].as_str()) {
+        cut.push(format!("the {kind} it was waiting on was dropped"));
+    }
+    let cut = match cut.is_empty() {
+        true => "it was idle".to_string(),
+        false => cut.join(", and "),
+    };
+    let link = Link::open(&live.record)?;
+    let grace = link.stop().map_err(|e| match link::refusal(&e) {
+        Some(_) => anyhow::anyhow!("the Manager agent (pid {pid}) refused to stop: {e:#}"),
+        None => anyhow::anyhow!(
+            "the Manager agent (pid {pid}) is not confirmed to have stopped: {e:#}. Look with \
+             `atelier manager agent` before asking again"
+        ),
+    })?;
+    // It lets go within its grace, or ends where it is right after.
+    if !gone(grace + GONE) {
+        eprintln!(
+            "atelier: the Manager agent (pid {pid}) was told to stop, and its process has not \
+             ended yet."
+        );
+        return Ok(EXIT_ERROR);
+    }
+    eprintln!("atelier: stopped the Manager agent (pid {pid}): {cut}. {again}");
+    Ok(0)
+}
+
+#[cfg(not(tui))]
+fn end(_: bool) -> Result<u8> {
+    match find()? {
+        Some(_) => bail!(
+            "this build has no terminal interface, which hosts background sessions: it cannot \
+             end one"
+        ),
+        None => {
+            eprintln!("atelier: the Manager agent is not running.");
+            Ok(0)
         }
     }
 }
