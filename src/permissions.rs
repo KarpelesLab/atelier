@@ -3563,9 +3563,7 @@ mod tests {
     #[cfg(unix)]
     impl Linked {
         fn new(name: &str) -> Linked {
-            let dir =
-                std::env::temp_dir().join(format!("atelier-perm-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = crate::testdir::dir(name);
             std::fs::create_dir_all(dir.join("real")).unwrap();
             // As a session names its project: links resolved.
             let dir = dir.canonicalize().unwrap();

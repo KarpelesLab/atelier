@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -219,7 +219,8 @@ enum Rules {
 }
 
 /// A project directory of the test's own, with everything atelier keeps
-/// for it next to it. Removed when dropped.
+/// for it next to it: in this test process's directory, which goes when
+/// the process does.
 struct Project(PathBuf);
 
 /// What the model was sent in a run.
@@ -311,17 +312,11 @@ impl Run {
 }
 
 impl Project {
-    /// A directory of the test's own, under the temporary directory the
-    /// environment names.
+    /// A directory of the test's own.
     fn new(name: &str) -> Project {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "atelier-readrules-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create the project");
+        #[path = "support/tmp.rs"]
+        mod tmp;
+        let dir = tmp::dir(name);
         // As atelier names it: the working directory, symlinks resolved.
         Project(dir.canonicalize().expect("the project's real path"))
     }
@@ -516,18 +511,6 @@ impl Project {
         assert!(out.status.success(), "permissions check failed: {stderr}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         stdout.lines().map(str::to_string).collect()
-    }
-}
-
-impl Drop for Project {
-    fn drop(&mut self) {
-        for kept in ["", "state", "run", "data", "home", "config"] {
-            let dir = match kept {
-                "" => self.0.clone(),
-                extension => self.0.with_extension(extension),
-            };
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }
 
