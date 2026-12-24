@@ -359,6 +359,9 @@ struct Outcome {
     /// generated (0 when the endpoint doesn't report usage).
     context_tokens: u32,
     output_tokens: u64,
+    /// Why the prompt's last turn ended, where the session knows (see
+    /// [`Session::stop_reason`]): the `result` event's `stop_reason`.
+    stop_reason: Option<&'static str>,
 }
 
 impl Outcome {
@@ -372,6 +375,7 @@ impl Outcome {
             duration_ms: 0,
             context_tokens: 0,
             output_tokens: 0,
+            stop_reason: None,
         }
     }
 }
@@ -420,6 +424,7 @@ fn run_prompt(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         context_tokens,
         output_tokens: output_after.saturating_sub(output_before),
+        stop_reason: session.stop_reason().map(|reason| reason.name()),
     }
 }
 
@@ -522,6 +527,9 @@ fn result_event(o: &Outcome, approvals: Vec<Value>) -> Value {
     });
     if let Some(m) = o.end.message() {
         v["error"] = Value::from(m);
+    }
+    if let Some(reason) = o.stop_reason {
+        v["stop_reason"] = Value::from(reason);
     }
     if let Some(s) = &o.structured {
         v["structured"] = s.clone();
@@ -856,6 +864,7 @@ mod tests {
                 duration_ms: 7,
                 context_tokens: 15,
                 output_tokens: 5,
+                stop_reason: Some("end_turn"),
             },
             Vec::new(),
         );
@@ -870,6 +879,7 @@ mod tests {
                 "num_steps": 2,
                 "duration_ms": 7,
                 "usage": {"context_tokens": 15, "output_tokens": 5},
+                "stop_reason": "end_turn",
             })
         );
         // What was decided about its approvals is there when there was any.
@@ -879,6 +889,8 @@ mod tests {
         assert_eq!(limit["is_error"], true);
         assert!(limit["error"].as_str().unwrap().contains("--max-turns"));
         assert!(limit.get("structured").is_none());
+        // A prompt that ended before any turn has no stop reason to give.
+        assert!(limit.get("stop_reason").is_none());
         assert_eq!(limit["approvals"], json!([denied]));
     }
 

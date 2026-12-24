@@ -88,7 +88,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::agent::{self, Approval, Dispatch, Session, StepLimit, Ui};
+use crate::agent::{self, Approval, Dispatch, PromptBlocked, Session, StepLimit, StopReason, Ui};
 use crate::events;
 use crate::mcp;
 use crate::permissions::Mode;
@@ -1360,22 +1360,6 @@ fn replay(shared: &Shared, current: &Current, client: Client) {
     }
 }
 
-/// What the error of a prompt that a `user_prompt` hook blocked starts
-/// with (see `Session::hook_prompt`): the prompt never reached the
-/// conversation.
-const BLOCKED: &str = "prompt blocked by a user_prompt hook";
-
-/// Whether the answer the turn ended on was cut off by the model's output
-/// limit: read back from the answer as the session keeps it, which is then
-/// marked (see [`crate::provider::TRUNCATION_NOTE`]). Never with a CLI
-/// backend, whose answers atelier does not keep.
-fn cut_short(session: &Session) -> bool {
-    let transcript = session.transcript();
-    let last = transcript.last().filter(|item| item["type"] == "assistant");
-    let text = last.and_then(|item| item["text"].as_str());
-    text.is_some_and(|text| text.ends_with(crate::provider::TRUNCATION_NOTE))
-}
-
 /// Run one prompt and return its stop reason, or why it failed.
 fn run_prompt(
     shared: &Shared,
@@ -1421,16 +1405,18 @@ fn run_prompt(
         // Cancelled, however the turn then ended: the client must be able
         // to tell a cancellation it asked for from a failure.
         _ if ui.stopped || ui.interrupted() => Ok("cancelled"),
-        // A turn whose last answer the model could not finish.
-        Ok(()) if expanded.is_some() && cut_short(session) => Ok("max_tokens"),
+        // A turn: why it ended is the session's to say — the provider's
+        // finish reason, carried as data to the end of the turn.
+        Ok(()) if expanded.is_some() => {
+            let reason = session.stop_reason().unwrap_or(StopReason::EndTurn);
+            Ok(reason.name())
+        }
+        // A command that was no prompt.
         Ok(()) => Ok("end_turn"),
         Err(e) if e.is::<StepLimit>() => Ok("max_turn_requests"),
         // A hook refused the prompt: it is not part of the conversation,
         // which is what `refusal` tells the client. Why is for the user.
-        Err(e)
-            if e.chain()
-                .any(|cause| cause.to_string().starts_with(BLOCKED)) =>
-        {
+        Err(e) if e.is::<PromptBlocked>() => {
             ui.notice(&format!("{e:#}"));
             Ok("refusal")
         }
@@ -1731,6 +1717,11 @@ impl Ui for AcpUi<'_> {
     /// Something went wrong beside the answer. A client that shows notices
     /// gets one; for one that doesn't, the specification's fallback: the
     /// conversation, where the user is looking.
+    /// The prompt's stop reason (`max_tokens`, `refusal`) says it, and the
+    /// client shows that its own way: a paragraph of ours would say it
+    /// twice.
+    fn stopped_short(&mut self, _why: &str) {}
+
     fn notice(&mut self, text: &str) {
         if self.client.notices || self.scope == Scope::Idle {
             return self

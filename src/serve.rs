@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::agent::{self, Approval, Dispatch, Session, StepLimit, Ui};
+use crate::agent::{self, Approval, Dispatch, Session, StepLimit, StopReason, Ui};
 use crate::events;
 use crate::permissions::{Decision, Policy, Runs};
 use crate::rpc::{self, Failure, Id, Reply, Scope as Asked, Why, Wire, lock};
@@ -951,12 +951,12 @@ impl Server {
         // An image that can't be read ends the turn before the model is
         // asked anything: sending the prompt without it would answer a
         // different question.
-        let (result, steps) = match self.session.stage_images(images) {
+        let (result, steps, stop) = match self.session.stage_images(images) {
             Ok(_) => {
                 let result = self.session.send(text, &mut ui);
-                (result, self.session.steps())
+                (result, self.session.steps(), self.session.stop_reason())
             }
-            Err(e) => (Err(e), 0),
+            Err(e) => (Err(e), 0, None),
         };
         let (status, error) = match &result {
             Ok(()) if ui.stopped => ("interrupted", None),
@@ -977,6 +977,15 @@ impl Server {
         });
         if let Some(error) = error {
             ended["error"] = Value::from(error);
+        }
+        // Why the turn ended, where the session knows. A turn the client
+        // interrupted was cancelled, whatever its last answer ended with.
+        let stop = match status {
+            "interrupted" => Some(StopReason::Cancelled),
+            _ => stop,
+        };
+        if let Some(stop) = stop {
+            ended["stop_reason"] = Value::from(stop.name());
         }
         let undelivered = self.release();
         if !undelivered.is_empty() {

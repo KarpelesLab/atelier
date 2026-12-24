@@ -269,12 +269,49 @@ pub struct Completion {
     /// `stream_options.include_usage`. Some servers omit this.
     pub usage: Option<Usage>,
     /// The last non-null `finish_reason` seen across streamed chunks (e.g.
-    /// `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`). `None` if
-    /// the provider never sent one.
+    /// `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`), or
+    /// `"refusal"` for an answer the model gave as a refusal. `None` if the
+    /// provider never sent one. [`Completion::finish`] sorts it.
     pub finish_reason: Option<String>,
     /// The caller stopped the stream early (see [`stream_chat`]): `content`
     /// is partial and `tool_calls` is empty.
     pub interrupted: bool,
+}
+
+/// Why a model stopped writing, in the classes atelier tells apart. This is
+/// what travels from a provider's answer to the end of the turn, so that no
+/// one downstream has to read the reason back out of the answer's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    /// It was done, or wants tools run: `stop`, `tool_calls`, any reason
+    /// not listed below, and no reason given.
+    Done,
+    /// Its output limit cut it short: `length` (chat completions),
+    /// `max_tokens`, `max_output_tokens`, `model_context_window_exceeded`.
+    Length,
+    /// The provider's content filter stopped it, or the model declined to
+    /// answer: `content_filter`, `refusal`, `safety`.
+    Refused,
+}
+
+impl Finish {
+    /// The class of the finish reason `reason`, as any provider names it.
+    pub fn of(reason: Option<&str>) -> Self {
+        match reason.map(str::to_ascii_lowercase).as_deref() {
+            Some(
+                "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded",
+            ) => Finish::Length,
+            Some("content_filter" | "refusal" | "safety") => Finish::Refused,
+            _ => Finish::Done,
+        }
+    }
+}
+
+impl Completion {
+    /// Why the model stopped (see [`Finish`]).
+    pub fn finish(&self) -> Finish {
+        Finish::of(self.finish_reason.as_deref())
+    }
 }
 
 /// Token usage for a completion, as reported on the final SSE chunk when the
@@ -589,6 +626,8 @@ fn read_stream(
     let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
     // The last non-null `finish_reason` seen across chunks.
     let mut finish_reason: Option<String> = None;
+    // The model answered with a refusal (`delta.refusal`).
+    let mut refused = false;
 
     // What the answer holds besides text, when calls written as text count.
     let mut filter = text_calls.then(|| dialect::TextCalls::new(tools));
@@ -666,8 +705,12 @@ fn read_stream(
         {
             flow = on_event(StreamEvent::Reasoning(r));
         }
-        if let Some(c) = &delta.content
-            && !c.is_empty()
+        // A refusal is what the model has to say in place of an answer:
+        // shown and kept as one, and remembered for what it is.
+        let refusal = delta.refusal.as_deref().filter(|r| !r.is_empty());
+        refused |= refusal.is_some();
+        let said = delta.content.as_deref().filter(|c| !c.is_empty());
+        if let Some(c) = said.or(refusal)
             && flow.is_continue()
         {
             if let Some(filter) = &mut filter {
@@ -725,6 +768,10 @@ fn read_stream(
         }
     }
     out.finish_reason = finish_reason;
+    if refused && out.finish() == Finish::Done {
+        // Such an answer ends with `stop` like any other.
+        out.finish_reason = Some("refusal".to_string());
+    }
     if out.finish_reason.as_deref() == Some("length") {
         // Even valid JSON can be a fragment of the intended tool batch.
         out.tool_calls.clear();
@@ -857,6 +904,10 @@ struct Delta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    /// OpenAI's field for an answer the model declines to give: text, in
+    /// place of `content`.
+    #[serde(default)]
+    refusal: Option<String>,
     #[serde(default)]
     tool_calls: Vec<DeltaToolCall>,
 }
@@ -1235,6 +1286,42 @@ mod tests {
         let data = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
         let chunk: ChatChunk = serde_json::from_str(data).expect("valid chunk");
         assert_eq!(chunk.choices[0].finish_reason, None);
+    }
+
+    #[test]
+    fn finish_reasons_are_sorted_whatever_the_provider_calls_them() {
+        for length in ["length", "max_tokens", "MAX_TOKENS", "max_output_tokens"] {
+            assert_eq!(Finish::of(Some(length)), Finish::Length, "{length}");
+        }
+        for refused in ["content_filter", "refusal", "SAFETY"] {
+            assert_eq!(Finish::of(Some(refused)), Finish::Refused, "{refused}");
+        }
+        for done in ["stop", "tool_calls", "end_turn", "function_call", "eos"] {
+            assert_eq!(Finish::of(Some(done)), Finish::Done, "{done}");
+        }
+        assert_eq!(Finish::of(None), Finish::Done);
+    }
+
+    #[test]
+    fn the_finish_reason_of_a_stream_comes_back_as_data() {
+        let (done, _, _) = read_with(&sse(&content(&["ok"]), "stop"), false);
+        assert_eq!(done.finish(), Finish::Done);
+        let (cut, _, _) = read_with(&sse(&content(&["half an ans"]), "length"), false);
+        assert_eq!(cut.finish(), Finish::Length);
+        // A filtered answer keeps what was written of it, unmarked: the
+        // reason is the data.
+        let (filtered, _, _) = read_with(&sse(&content(&["so far"]), "content_filter"), false);
+        assert_eq!(filtered.finish(), Finish::Refused);
+        assert_eq!(filtered.content, "so far");
+        // A refusal is the model's answer, and ends with `stop`.
+        let refusal = [
+            json!({"refusal": "I can't "}),
+            json!({"refusal": "help with that."}),
+        ];
+        let (refused, _, _) = read_with(&sse(&refusal, "stop"), false);
+        assert_eq!(refused.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(refused.finish(), Finish::Refused);
+        assert_eq!(refused.content, "I can't help with that.");
     }
 
     #[test]

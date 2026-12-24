@@ -331,6 +331,8 @@ struct ResponsesAccum {
     content: String,
     usage: Option<Usage>,
     incomplete: Option<String>,
+    /// The model answered with a refusal (`response.refusal.delta`).
+    refused: bool,
     /// Tool calls in stable insertion order (i.e. output-item order).
     calls: Vec<RespToolCall>,
 }
@@ -363,6 +365,15 @@ impl ResponsesAccum {
         match ev.r#type.as_str() {
             "response.output_text.delta" => {
                 if !ev.delta.is_empty() {
+                    self.content.push_str(&ev.delta);
+                    on_event(StreamEvent::Content(&ev.delta));
+                }
+            }
+            // A refusal is what the model has to say in place of an answer:
+            // shown and kept as one, and remembered for what it is.
+            "response.refusal.delta" => {
+                if !ev.delta.is_empty() {
+                    self.refused = true;
                     self.content.push_str(&ev.delta);
                     on_event(StreamEvent::Content(&ev.delta));
                 }
@@ -459,6 +470,7 @@ impl ResponsesAccum {
 
     /// Keep partial text and usage, but never run a truncated tool call.
     fn finish(mut self) -> Completion {
+        let refused = self.refused;
         let finish_reason = self.incomplete.map(|reason| {
             self.calls.clear();
             if reason == "max_output_tokens" {
@@ -466,9 +478,16 @@ impl ResponsesAccum {
                 "length".into()
             } else {
                 self.content.push_str("\n\n[response incomplete]");
-                "incomplete".into()
+                // The one other reason the API names, kept as it is so the
+                // turn can say what stopped the answer.
+                match reason.as_str() {
+                    "content_filter" => reason,
+                    _ => "incomplete".into(),
+                }
             }
         });
+        // A refusal completes like any answer; nothing else says it was one.
+        let finish_reason = finish_reason.or_else(|| refused.then(|| "refusal".to_string()));
         let tool_calls = self
             .calls
             .into_iter()
@@ -815,6 +834,39 @@ mod tests {
         assert!(out.content.ends_with(super::super::TRUNCATION_NOTE));
         assert!(out.tool_calls.is_empty());
         assert_eq!(out.usage.unwrap().completion_tokens, 5);
+    }
+
+    #[test]
+    fn a_filtered_or_refused_answer_says_so_in_its_finish_reason() {
+        use super::super::Finish;
+        let fold = |frames: &[&str]| {
+            let mut accum = ResponsesAccum::default();
+            for raw in frames {
+                let event = serde_json::from_str(raw).unwrap();
+                accum.handle_event(&event, &mut |_| {}).unwrap();
+            }
+            accum.finish()
+        };
+        let filtered = fold(&[
+            r#"{"type":"response.output_text.delta","delta":"so far"}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+        ]);
+        assert_eq!(filtered.finish_reason.as_deref(), Some("content_filter"));
+        assert_eq!(filtered.finish(), Finish::Refused);
+
+        let refused = fold(&[
+            r#"{"type":"response.refusal.delta","delta":"I can't help with that."}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+        ]);
+        assert_eq!(refused.finish(), Finish::Refused);
+        assert_eq!(refused.content, "I can't help with that.");
+
+        let cut = fold(&[
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ]);
+        assert_eq!(cut.finish(), Finish::Length);
+        let plain = fold(&[r#"{"type":"response.completed","response":{}}"#]);
+        assert_eq!(plain.finish(), Finish::Done);
     }
 
     /// A `response.failed` frame surfaces the nested error message as an `Err`.

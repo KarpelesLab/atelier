@@ -259,6 +259,9 @@ pub struct Bridge {
     /// The final answer of the last turn that completed, until collected by
     /// [`Bridge::take_answer`] (for `turn_end` hooks).
     answer: Option<String>,
+    /// The `stop_reason` of the `result` that ended the awaited turn
+    /// (`end_turn`, `max_tokens`, `refusal`, …), if claude gave one.
+    stop: Option<String>,
 }
 
 /// Progress of the turn [`Bridge::turn`] is waiting on.
@@ -450,6 +453,7 @@ impl Bridge {
             reports: Vec::new(),
             steps: 0,
             answer: None,
+            stop: None,
         })
     }
 
@@ -484,6 +488,13 @@ impl Bridge {
     /// The awaited turn's final answer, if it completed since the last call.
     pub fn take_answer(&mut self) -> Option<String> {
         self.answer.take()
+    }
+
+    /// Why claude said the awaited turn stopped — its `result`'s
+    /// `stop_reason`, the model's own for the last answer — if a turn ended
+    /// since the last call and claude said.
+    pub fn take_stop(&mut self) -> Option<String> {
+        self.stop.take()
     }
 
     /// Whether the child is still running.
@@ -753,10 +764,12 @@ impl Bridge {
                 text,
                 output_tokens,
                 empty,
+                stop,
             } => {
                 self.output += output_tokens;
                 match turn {
                     Some(st) if st.started => {
+                        self.stop = stop;
                         if is_error {
                             st.error = Some(text.unwrap_or_else(|| "turn failed".into()));
                         } else {
@@ -1182,6 +1195,8 @@ enum Event {
         /// claude's closing summary once all work has settled
         /// (`num_turns: 0`), rather than the end of an actual turn.
         empty: bool,
+        /// Why the model stopped (`stop_reason`), when claude says.
+        stop: Option<String>,
     },
 }
 
@@ -1297,6 +1312,7 @@ fn parse_event(v: &Value) -> Vec<Event> {
             text: s(&v["result"]).or_else(|| s(&v["subtype"])),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
             empty: v["num_turns"].as_u64() == Some(0),
+            stop: s(&v["stop_reason"]),
         }],
         _ => Vec::new(),
     }
@@ -1562,7 +1578,7 @@ mod tests {
 
     #[test]
     fn parses_result() {
-        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":2,"usage":{"output_tokens":42}}"#;
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","stop_reason":"end_turn","num_turns":2,"usage":{"output_tokens":42}}"#;
         assert_eq!(
             parse_line(ok),
             vec![Event::Result {
@@ -1570,8 +1586,15 @@ mod tests {
                 text: Some("done".into()),
                 output_tokens: 42,
                 empty: false,
+                stop: Some("end_turn".into()),
             }]
         );
+        // Why the model stopped is carried as claude gives it.
+        let cut = r#"{"type":"result","subtype":"success","is_error":false,"result":"half","stop_reason":"max_tokens","num_turns":1}"#;
+        assert!(matches!(
+            &parse_line(cut)[..],
+            [Event::Result { stop: Some(why), .. }] if why == "max_tokens"
+        ));
         let err = r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#;
         assert_eq!(
             parse_line(err),
@@ -1580,6 +1603,7 @@ mod tests {
                 text: Some("error_max_turns".into()),
                 output_tokens: 0,
                 empty: false,
+                stop: None,
             }]
         );
         let settled = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0}"#;

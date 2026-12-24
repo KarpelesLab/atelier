@@ -2246,6 +2246,48 @@ fn a_cut_off_answer_and_a_refused_prompt_have_stop_reasons_of_their_own() {
     assert!(sent.contains("half an ans"), "{sent}");
 }
 
+/// An answer the provider's content filter stopped, and one the model gave
+/// as a refusal, end as `refusal` too: the provider's finish reason, not
+/// anything in the text, says which. Unlike a prompt a hook blocked, both
+/// stay in the conversation.
+#[test]
+fn an_answer_the_provider_filtered_or_the_model_declined_ends_as_refusal() {
+    let mock = Mock::scripted(|n, _| match n {
+        0 => {
+            let end = json!({"choices": [{"index": 0, "delta": {},
+                "finish_reason": "content_filter"}]});
+            sse(&[text_frame("so far"), format!("data: {end}\n\n")])
+        }
+        1 => {
+            let declined = json!({"choices": [{"index": 0,
+                "delta": {"refusal": "I can't help with that."}}]});
+            let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+            sse(&[format!("data: {declined}\n\n"), format!("data: {end}\n\n")])
+        }
+        _ => answer("whole"),
+    });
+    let dir = unique_dir("refused");
+    let mut client = Client::open(&mock, &dir, &[], json!({}));
+
+    let prompt = client.prompt("say the first thing");
+    assert_eq!(client.stopped(&prompt), "refusal");
+    // The answer as far as it went, and nothing of ours added to it: the
+    // stop reason is the client's to show.
+    assert_eq!(client.text(), "so far");
+
+    let prompt = client.prompt("say the second thing");
+    assert_eq!(client.stopped(&prompt), "refusal");
+    assert_eq!(client.text(), "so farI can't help with that.");
+
+    // An answer that ends as answers do is none, whatever came before it.
+    let prompt = client.prompt("say a third");
+    assert_eq!(client.stopped(&prompt), "end_turn");
+    let sent = mock.body(2);
+    for kept in ["say the first thing", "so far", "I can't help with that."] {
+        assert!(sent.contains(kept), "{kept}: {sent}");
+    }
+}
+
 /// One session per directory holds for a saved session as for a new one:
 /// in a directory another atelier owns, `session/load` and
 /// `session/resume` fail as `session/new` does there, naming the owner —

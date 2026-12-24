@@ -174,6 +174,13 @@ pub trait Ui {
     /// An out-of-band notice (errors, status). Used by the TUI.
     #[allow(dead_code)]
     fn notice(&mut self, text: &str);
+    /// The turn's answer is not all of what the model had to say — its
+    /// output limit or the provider's filter ended it — and `why` says
+    /// which. A notice by default; an interface whose protocol carries the
+    /// turn's stop reason to something that shows it may say nothing here.
+    fn stopped_short(&mut self, why: &str) {
+        self.notice(why);
+    }
     /// A note from the parallel "subconscious" reviewer, surfaced in the main
     /// dialog after tool calls. Default no-op for interfaces without it.
     fn subconscious(&mut self, _text: &str) {}
@@ -247,6 +254,62 @@ impl std::fmt::Display for StepLimit {
 }
 
 impl std::error::Error for StepLimit {}
+
+/// The error a prompt ends with when a `user_prompt` hook blocked it, with
+/// the hook's reason: the prompt never reached the model and is not part of
+/// the conversation. Callers tell it from a failure by downcasting.
+#[derive(Debug)]
+pub struct PromptBlocked(pub String);
+
+impl std::fmt::Display for PromptBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "prompt blocked by a user_prompt hook: {}", self.0)
+    }
+}
+
+impl std::error::Error for PromptBlocked {}
+
+/// Why a turn ended, as far as the session knows: kept as data from where
+/// it is learnt — the provider's finish reason, the CLI backend's result,
+/// the step limit — to the end of the turn ([`Session::stop_reason`]), so
+/// that the interfaces which report it need not read it out of the answer.
+/// The names are the Agent Client Protocol's, used by every interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model finished its answer.
+    EndTurn,
+    /// The model's output limit cut the answer short.
+    MaxTokens,
+    /// The provider's content filter stopped the answer, the model declined
+    /// to give one, or a `user_prompt` hook blocked the prompt.
+    Refusal,
+    /// The step limit (`--max-turns`) was reached first.
+    MaxTurnRequests,
+    /// The user stopped the turn.
+    Cancelled,
+}
+
+impl StopReason {
+    /// The name it is reported under.
+    pub fn name(self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::Refusal => "refusal",
+            StopReason::MaxTurnRequests => "max_turn_requests",
+            StopReason::Cancelled => "cancelled",
+        }
+    }
+
+    /// What a model stopping for `finish` ends a turn with.
+    fn of(finish: provider::Finish) -> Self {
+        match finish {
+            provider::Finish::Done => StopReason::EndTurn,
+            provider::Finish::Length => StopReason::MaxTokens,
+            provider::Finish::Refused => StopReason::Refusal,
+        }
+    }
+}
 
 /// The user's answer to a tool-approval prompt.
 pub enum Approval {
@@ -1162,6 +1225,8 @@ pub struct Session {
     /// The user was warned that quitting stops claude's background tasks; a
     /// second quit goes ahead.
     quit_warned: bool,
+    /// Why the last turn ended (see [`Session::stop_reason`]).
+    stop: Option<StopReason>,
     /// The model server on this machine, while this session uses it (see
     /// [`crate::local`]): held so the server knows it has a user.
     local: Option<crate::local::Local>,
@@ -1324,6 +1389,7 @@ impl Session {
             codex_thread: None,
             claude_restart: false,
             quit_warned: false,
+            stop: None,
             local: None,
             coord: None,
             peer_pending: Vec::new(),
@@ -1777,6 +1843,18 @@ impl Session {
     /// usage reports, with visible tool rounds as a fallback for capped turns.
     pub fn steps(&self) -> u32 {
         self.steps
+    }
+
+    /// Why the last [`send`](Self::send) ended: the model finished, its
+    /// output limit or the provider's filter cut the answer, the step limit
+    /// was reached, the user stopped it. `None` before the first, and after
+    /// one that failed for a reason that is none of these (the error says).
+    ///
+    /// With the Claude backend this is what claude's `result` reported
+    /// (`stop_reason`); the Codex backend says no more than that a turn
+    /// completed, which is [`StopReason::EndTurn`].
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop
     }
 
     /// Cap the model requests a single prompt may make (`--max-turns`). A
@@ -2330,7 +2408,32 @@ impl Session {
             crate::own::turn(true);
         }
         let point = (own && !self.unsaved).then(|| self.begin_point());
+        self.stop = None;
         let result = self.send_inner(user_input, ui);
+        self.stop = match &result {
+            Ok(()) if ui.interrupted() => Some(StopReason::Cancelled),
+            // What the last answer's finish reason said; a backend that
+            // gives none ended its turn.
+            Ok(()) => Some(self.stop.unwrap_or(StopReason::EndTurn)),
+            Err(e) if e.is::<StepLimit>() => Some(StopReason::MaxTurnRequests),
+            Err(e) if e.is::<PromptBlocked>() => Some(StopReason::Refusal),
+            Err(_) => None,
+        };
+        // An answer that is not all of what the model had to say looks, as
+        // it streams, like one that is: say which it was. (A subagent's goes
+        // to its parent, marked in the text.)
+        if result.is_ok() && self.child.is_none() {
+            match self.stop {
+                Some(StopReason::MaxTokens) => ui.stopped_short(
+                    "the answer was cut short: the model reached its output token limit",
+                ),
+                Some(StopReason::Refusal) => ui.stopped_short(
+                    "the answer was stopped: the provider's content filter cut it, or the \
+                     model declined to answer",
+                ),
+                _ => {}
+            }
+        }
         if let Some(point) = point
             && let Err(e) =
                 point.and_then(|point| self.end_point(point, user_input, result.is_ok(), ui))
@@ -2550,6 +2653,7 @@ impl Session {
                 let mut content = completion.content;
                 content.push_str("\n\n[stopped by the user]");
                 self.history.push(Message::assistant(content));
+                self.stop = Some(StopReason::Cancelled);
                 return self.end_turn(ui);
             }
 
@@ -2559,6 +2663,8 @@ impl Session {
             ));
 
             if completion.tool_calls.is_empty() {
+                // The answer the turn ends on: why it ended is the turn's.
+                self.stop = Some(StopReason::of(completion.finish()));
                 ui.turn_end();
                 self.collect_reviews(ui);
                 // A subagent's or a standalone run's conversation ends
@@ -2906,12 +3012,17 @@ impl Session {
 
         let (bridge, mut runner) = self.parts();
         let bridge = bridge.expect("launched above");
+        // Whatever a turn before this one left: this turn's is wanted.
+        bridge.take_stop();
         let result = bridge.turn(content, ui, &mut runner);
         // Only relaunch (next turn, resuming) if the child actually died; a
         // live one may be running background work.
         let dead = !bridge.is_alive();
         // Added up: a `turn_end` hook may run several turns for one prompt.
         let (steps, answer) = (bridge.take_steps(), bridge.take_answer());
+        // What claude said its turn stopped for, sorted like a provider's.
+        let stop = bridge.take_stop();
+        self.stop = stop.map(|reason| StopReason::of(provider::Finish::of(Some(&reason))));
         self.steps += steps;
         self.cli_answer = answer;
         self.sync_claude();
@@ -3122,7 +3233,7 @@ impl Session {
         let added = self
             .hooks
             .user_prompt(prompt, &mut |m| ui.notice(m))
-            .map_err(|why| anyhow::anyhow!("prompt blocked by a user_prompt hook: {why}"))?;
+            .map_err(|why| anyhow::Error::new(PromptBlocked(why)))?;
         let context: Vec<String> = self.hook_context.take().into_iter().chain(added).collect();
         if context.is_empty() {
             return Ok(prompt.to_string());
@@ -5344,6 +5455,56 @@ mod tests {
         };
         let tool = session.tools.get(name).expect("a registered tool");
         tool.call(&mut ctx, serde_json::json!({}))
+    }
+
+    /// Why a turn ended is named the way the Agent Client Protocol names
+    /// it, whatever the model's provider — or claude — called it.
+    #[test]
+    fn a_turns_stop_reason_is_named_from_the_finish_reason() {
+        let named = |reason: Option<&str>| StopReason::of(provider::Finish::of(reason)).name();
+        assert_eq!(named(Some("stop")), "end_turn");
+        assert_eq!(named(None), "end_turn");
+        assert_eq!(named(Some("length")), "max_tokens");
+        assert_eq!(named(Some("content_filter")), "refusal");
+        // The Claude backend's: Anthropic's names for the same things.
+        assert_eq!(named(Some("end_turn")), "end_turn");
+        assert_eq!(named(Some("max_tokens")), "max_tokens");
+        assert_eq!(named(Some("refusal")), "refusal");
+        assert_eq!(StopReason::MaxTurnRequests.name(), "max_turn_requests");
+        assert_eq!(StopReason::Cancelled.name(), "cancelled");
+    }
+
+    /// A prompt a `user_prompt` hook blocks fails with an error that says so
+    /// as data, and the turn's stop reason is `refusal`; a step limit that
+    /// is reached is `max_turn_requests`. Neither asks the model anything.
+    #[test]
+    #[cfg(unixlike)]
+    fn a_blocked_prompt_and_a_spent_step_limit_are_stop_reasons_not_messages() {
+        let (mut session, root) = scratch_session("stop-reasons");
+        let _cleared = Cleared(root.clone());
+        assert_eq!(session.stop_reason(), None, "before any turn");
+
+        session.set_max_steps(Some(0));
+        let mut ui = Quiet::default();
+        let err = session.send("anything", &mut ui).unwrap_err();
+        assert!(err.is::<StepLimit>(), "{err:#}");
+        assert_eq!(session.stop_reason(), Some(StopReason::MaxTurnRequests));
+        session.set_max_steps(None);
+
+        set_hooks(
+            &mut session,
+            &root,
+            &[("user_prompt", "echo not that >&2; exit 2")],
+        );
+        let err = session.send("anything", &mut ui).unwrap_err();
+        let blocked = err.downcast_ref::<PromptBlocked>();
+        let why = &blocked.expect("a blocked prompt").0;
+        assert!(why.contains("not that"), "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            format!("prompt blocked by a user_prompt hook: {why}")
+        );
+        assert_eq!(session.stop_reason(), Some(StopReason::Refusal));
     }
 
     /// What a connected MCP server changes reaches a running session when
