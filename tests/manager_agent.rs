@@ -940,6 +940,11 @@ fn its_stop_waits_for_a_client_that_is_leaving_and_for_an_agent_slow_to_answer()
     assert!(alive(pid));
     assert_eq!(agent_pid(&home), pid);
     drop(client);
+    wait_until("the agent to have seen the client go", || {
+        agent(&home)
+            .and_then(|owner| owner_status(&owner))
+            .is_some_and(|status| status["remotes"] == 0)
+    });
 
     // An agent that does not answer for a while — its process held up, as
     // on a machine with too much to do: the command waits, and the agent

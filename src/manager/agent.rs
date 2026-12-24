@@ -856,8 +856,10 @@ fn end(force: bool) -> Result<u8> {
         // client that is leaving, an answer that is slow to come. (A
         // request that was not answered may have been taken all the same:
         // the agent then ends, or says it takes no client any more.)
+        // (Each has its own time, from when it was first found in the
+        // way; and all of it has an end.)
         let asked = Instant::now();
-        let mut waiting = "";
+        let mut waiting = ("", asked);
         let kept = loop {
             let Err(e) = link::close(&live.record) else {
                 break None;
@@ -887,16 +889,18 @@ fn end(force: bool) -> Result<u8> {
                 // Whatever it was has passed, or is nothing it tells of.
                 InTheWay::Nothing => (Some(format!("{e:#}")), LEAVING, ""),
             };
-            if asked.elapsed() >= patience {
-                break Some(why);
+            if wait != waiting.0 {
+                waiting = (wait, Instant::now());
+                if !wait.is_empty() {
+                    eprintln!(
+                        "atelier: the Manager agent (pid {pid}) has not closed yet: {wait}. \
+                         Waiting up to {} s for that.",
+                        patience.as_secs()
+                    );
+                }
             }
-            if wait != waiting && !wait.is_empty() {
-                eprintln!(
-                    "atelier: the Manager agent (pid {pid}) has not closed yet: {wait}. \
-                     Waiting up to {} s for that.",
-                    patience.as_secs()
-                );
-                waiting = wait;
+            if waiting.1.elapsed() >= patience || asked.elapsed() >= GONE + LEAVING {
+                break Some(why);
             }
             std::thread::sleep(Duration::from_millis(100));
         };
