@@ -2710,6 +2710,7 @@ fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
     let sent = Arc::clone(&leaving);
     let mock = Mock::concurrent(Arc::new(move |_, body, stream| {
         let reply = if body.contains("You are atelier's approval reviewer") {
+            // The call is with the reviewer, until `shutdown` is sent.
             asked.store(true, Ordering::SeqCst);
             hold_until(|| leaving.load(Ordering::SeqCst));
             answer(
@@ -2723,12 +2724,14 @@ fn shutdown_first_reports_what_the_reviewer_decided_for_a_background_agent() {
             let prompted = messages.last().is_some_and(|m| m["role"] == "user");
             match (system.contains("general-purpose agent"), prompted) {
                 (true, true) => tool_call("call_1", "bash", json!({"command": "echo one > a.txt"})),
+                // No report: at work until it is stopped.
                 (true, false) => return drip(stream),
                 (false, true) => tool_call(
                     "call_task",
                     "task",
                     json!({"agent": "general", "prompt": "make a.txt", "background": true}),
                 ),
+                // Its last answer, once the reviewer has been asked.
                 (false, false) => {
                     hold_until(|| asked.load(Ordering::SeqCst));
                     answer("parent done")

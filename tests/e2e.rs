@@ -8611,6 +8611,7 @@ fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
             let system = system_message(body);
             let results = messages_of(&request(body), "tool").len();
             let answer = if system.contains(REVIEWER_MARKER) {
+                // The call is with the reviewer, until the turn is over.
                 asked.store(true, Ordering::SeqCst);
                 hold_until(|| turn_over.exists());
                 text_response(&verdict("allow", "low", "writes the file the task names"))
@@ -8621,6 +8622,7 @@ fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
                         "bash",
                         serde_json::json!({"command": "echo made > made.txt"}),
                     ),
+                    // No report: at work until it is stopped.
                     _ => return drip(to),
                 }
             } else {
@@ -8634,6 +8636,7 @@ fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
                             "background": true,
                         }),
                     ),
+                    // Its last answer, once the reviewer has been asked.
                     _ => {
                         hold_until(|| asked.load(Ordering::SeqCst));
                         text_response("parent done")
