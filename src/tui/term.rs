@@ -30,6 +30,8 @@ pub const REVERSE: &str = "\x1b[7m";
 pub const CLEAR_DOWN: &str = "\x1b[J";
 pub const CLEAR_SCREEN: &str = "\x1b[2J";
 pub const CLEAR_LINE: &str = "\x1b[2K";
+/// Clear from the cursor to the end of its row.
+pub const CLEAR_TO_END: &str = "\x1b[K";
 pub const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
 pub const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
 /// Bracketed paste: the terminal marks what is pasted, so that it arrives

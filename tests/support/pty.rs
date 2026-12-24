@@ -591,13 +591,21 @@ impl Screen {
                 self.col = (col - 1).min(self.cols - 1);
             }
             b'J' => match numbers[0] {
-                0 => {
+                0 if (self.row, self.col) != (0, 0) => {
                     let at = self.top + self.row;
                     self.lines.truncate(at + 1);
                     if let Some(row) = self.lines.get_mut(at) {
                         row.cells.truncate(self.col);
                         row.wrapped = false;
                     }
+                }
+                // The whole screen — which a clearing from its first cell
+                // is too. As GNU screen has it, the strictest there is:
+                // what was on the main screen is kept, every row of it,
+                // above the window.
+                _ if self.main.is_none() => {
+                    self.lines.resize(self.top + self.rows, Row::default());
+                    self.top += self.rows;
                 }
                 _ => self.lines.truncate(self.top),
             },

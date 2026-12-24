@@ -2298,12 +2298,18 @@ impl Renderer {
             }
             None => 0,
         };
+        // Cleared from the second column of its first row, and then that
+        // row: never from the first cell of the window, where the region
+        // starts at times. A terminal may take that for a clearing of the
+        // whole screen, and keep what was on it — GNU screen puts all of
+        // it in its scrollback, a copy of the live region at every key.
         write!(
             out,
-            "{}{}{}",
+            "{}{}{}\r{}",
             term::move_up(up),
-            term::move_to_column(0),
-            term::CLEAR_DOWN
+            term::move_to_column(1),
+            term::CLEAR_DOWN,
+            term::CLEAR_TO_END
         )?;
 
         // Flush committed lines — printed once here, then immutable scrollback.
