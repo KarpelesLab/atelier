@@ -936,6 +936,113 @@ fn it_is_told_when_a_session_it_sent_work_to_is_done_or_asks() {
     end(&home);
 }
 
+/// `[manager] wake_max`, from the operator's file to what the agent does:
+/// news of the sessions it sent work to starts that many turns without the
+/// operator and no more, and the agent's conversation says, when the next
+/// news comes, that it waits and why. The key is read each time there is
+/// news: raised while the agent runs, what waited is told; set to 0, the
+/// next news starts no turn.
+#[test]
+fn news_starts_no_more_turns_than_the_operator_s_cap() {
+    let mock = model();
+    let home = project("cap");
+    let work = project("cap-work");
+    configure(&home, "[manager]\nwake_max = 1\n");
+    let mut first = Piped::repl(&mock, &home, &home);
+    let mut second = Piped::repl(&mock, &home, &work);
+    let (one, two) = (path(&home), path(&work));
+    // The turns nobody typed, as the model was given them.
+    let woken = |mock: &Mock| -> Vec<String> {
+        let prompts = mock.prompts();
+        let news = prompts.iter().filter(|p| p.contains("Nobody typed this"));
+        news.cloned().collect()
+    };
+
+    // Work that outlasts the order's turn, in two sessions.
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": one, "text": "please hold" } },
+        { "tool": "session_send", "arguments": { "session": two, "text": "please hold" } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    wait_until("both commands to start", || {
+        home.join("started").exists() && work.join("started").exists()
+    });
+    let pid = agent_pid(&home);
+
+    // The operator looks on, in the agent's conversation.
+    let mut manager = Term::start(&mock, &home, &home, &["manager"]);
+    manager.wait_for("Manager agent");
+    manager.keys(UP);
+    manager.wait_for("directs your sessions");
+    manager.keys(b"\r");
+    manager.wait_for("remote control of the session");
+
+    // The first ends: a turn nobody typed, and the last there may be.
+    std::fs::write(home.join("go"), "").unwrap();
+    manager.wait_for("(1 of 1 without you: what comes next waits for your word)");
+    wait_until("the turn the news started to end", || {
+        woken(&mock).len() == 1 && agent_row(&mock, &home)["state"] == "idle"
+    });
+    has(&woken(&mock)[0], one);
+
+    // The second ends: its news waits, and the conversation says so, once.
+    std::fs::write(work.join("go"), "").unwrap();
+    second.wait_for("done: hold");
+    manager.wait_for(
+        "news is waiting and starts no turn: 1 turn was started without you, which is as many \
+         as may be ([manager] wake_max = 1). It is told after your next word",
+    );
+    assert_eq!(woken(&mock).len(), 1, "{:?}", woken(&mock));
+    assert_eq!(agent_row(&mock, &home)["state"], "idle");
+
+    // The cap is raised while the agent runs: what waited is told.
+    configure(&home, "[manager]\nwake_max = 2\n");
+    manager.wait_for("(2 of 2 without you: what comes next waits for your word)");
+    wait_until("the turn the news started to end", || {
+        woken(&mock).len() == 2 && agent_row(&mock, &home)["state"] == "idle"
+    });
+    has(&woken(&mock)[1], two);
+    has(&woken(&mock)[1], "last reply, its start: done: hold");
+    assert_eq!(
+        manager.text().matches("news is waiting and starts no turn").count(),
+        1,
+        "{}",
+        manager.text()
+    );
+
+    // An order is the operator's word: the count starts again. With the
+    // cap at 0, no news starts a turn at all.
+    for dir in [&*home, &*work] {
+        std::fs::remove_file(dir.join("go")).unwrap();
+        std::fs::remove_file(dir.join("started")).unwrap();
+    }
+    let plan = steps(json!([
+        { "tool": "session_send", "arguments": { "session": one, "text": "again hold" } },
+    ]));
+    let (code, out, err) = order(&mock, &home, &[&plan]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    wait_until("the command to start", || home.join("started").exists());
+    configure(&home, "[manager]\nwake_max = 0\n");
+    std::fs::write(home.join("go"), "").unwrap();
+    first.wait_for("done: hold");
+    manager.wait_for("news is waiting and starts no turn: [manager] wake_max = 0");
+    assert_eq!(woken(&mock).len(), 2, "{:?}", woken(&mock));
+
+    // One agent all along; the operator leaves its conversation.
+    assert_eq!(agent_pid(&home), pid);
+    manager.keys(b"\x04");
+    manager.wait_for("Back in Manager");
+    manager.keys(b"q");
+    assert_eq!(manager.exit(), 0);
+    assert_eq!(woken(&mock).len(), 2, "{:?}", woken(&mock));
+
+    assert_eq!(first.finish(), 0, "{}", first.stderr());
+    assert_eq!(second.finish(), 0, "{}", second.stderr());
+    end(&home);
+    assert!(ateliers_in(&work).is_empty());
+}
+
 // ------------------------------------------------------ left to itself
 
 /// A [`Project`] that goes with its test whether it passed or not: what
