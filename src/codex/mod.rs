@@ -106,6 +106,56 @@ const ROLE_FEATURES_OFF: &[&str] = &[
     "tool_suggest",
 ];
 
+/// What a thread with a role is opened without that no feature switches
+/// off: settings of their own in the thread's configuration, each a path
+/// and the value that turns it off.
+///
+/// - `tools.experimental_request_user_input`: Codex's question to the user
+///   (the `message_user` namespace, `request_user_input` and its `_async`
+///   form). The session has atelier's `ask`.
+/// - `agents.enabled`: Codex's own agents (`collaboration.*`,
+///   `list_agent_models`, and what it tells the model about being one),
+///   which a model's entry in Codex's catalog brings in whatever the
+///   `multi_agent` features say.
+/// - `skills.include_instructions`: the list of Codex's skills, which are
+///   instructions for a shell this session does not have.
+///
+/// A Codex that refuses one of them is asked again without them
+/// ([`settings_refused`]).
+///
+/// Two things are not here, because Codex 0.179.0 has no setting for them:
+///
+/// - Its tools for the resources of MCP servers (`list_mcp_resources`,
+///   `list_mcp_resource_templates`, `read_mcp_resource`), which it offers
+///   to every thread that has an MCP server — this one has atelier's
+///   relay — and to a model of its catalog even without one. They reach
+///   the servers of the thread, which is the relay alone, and the relay
+///   has no resources.
+/// - What a model's entry in Codex's catalog alone decides: its code mode
+///   (`exec`, `wait`), `apply_patch`, `send_message_to_user_async`,
+///   `tool_search`. Only another catalog (`model_catalog_json`) takes
+///   those away. What they would change, the read-only sandbox refuses.
+///
+/// See docs/codex.md for what was tried.
+const ROLE_SETTINGS_OFF: &[(&[&str], bool)] = &[
+    (
+        &["tools", "experimental_request_user_input", "enabled"],
+        false,
+    ),
+    (&["agents", "enabled"], false),
+    (&["skills", "include_instructions"], false),
+];
+
+/// Whether Codex refused to open a thread because of its configuration,
+/// from the error it answered with (`failed to load configuration: …`).
+/// A Codex from before `agents.enabled` does, for one: it reads every key
+/// of `agents` as the name of an agent role, and `enabled = false` is not
+/// one (`invalid type: boolean `false`, expected struct AgentRoleToml in
+/// `agents``).
+fn settings_refused(error: &str) -> bool {
+    error.contains("configuration")
+}
+
 /// A session Codex is opened for that is no coding session: it speaks from
 /// instructions of its own, and works with the tools atelier relays and
 /// none of Codex's.
@@ -301,6 +351,13 @@ impl Bridge {
                     for feature in RELAY_ONLY_FLAGS.iter().chain(ROLE_FEATURES_OFF) {
                         params["config"]["features"][feature] = false.into();
                     }
+                    for (path, value) in ROLE_SETTINGS_OFF {
+                        let mut at = &mut params["config"];
+                        for key in *path {
+                            at = &mut at[*key];
+                        }
+                        *at = (*value).into();
+                    }
                 }
             }
             for name in servers.keys() {
@@ -341,7 +398,20 @@ impl Bridge {
         } else {
             "thread/start"
         };
-        let reply = self.request(method, params)?;
+        let reply = match self.request(method, params.clone()) {
+            // A Codex that does not take [`ROLE_SETTINGS_OFF`] is asked
+            // again without them, as it was opened before they were
+            // known. What must hold is checked below either way.
+            Err(e) if matches!(own, Some(Own::Role(_))) && settings_refused(&format!("{e:#}")) => {
+                if let Some(config) = params["config"].as_object_mut() {
+                    for (path, _) in ROLE_SETTINGS_OFF {
+                        config.remove(path[0]);
+                    }
+                }
+                self.request(method, params)?
+            }
+            reply => reply?,
+        };
         let restricted = reply["sandbox"]["type"] == "readOnly"
             && reply["sandbox"]["networkAccess"] == false
             && reply["approvalPolicy"] == "never";
@@ -626,5 +696,17 @@ mod tests {
                 .iter()
                 .all(|flag| !ROLE_FEATURES_OFF.contains(flag))
         );
+        // What no feature switches off is a setting, each in a table that
+        // holds nothing else of the thread's, so that a Codex that refuses
+        // one can be asked again without the tables.
+        for (path, off) in ROLE_SETTINGS_OFF {
+            assert!(!off && path.len() >= 2, "{path:?}");
+            assert!(!["mcp_servers", "features", "web_search"].contains(&path[0]));
+        }
+        assert!(settings_refused(
+            "codex thread/start: failed to load configuration: invalid type: boolean `false`, \
+             expected struct AgentRoleToml\nin `agents`\n"
+        ));
+        assert!(!settings_refused("codex thread/start timed out"));
     }
 }

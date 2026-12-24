@@ -1527,6 +1527,12 @@ fn the_manager_tools_reach(backend: &str, script: &str) {
             }
             assert_eq!(config["web_search"], "disabled", "{config}");
             assert_eq!(config["mcp_servers"]["other"], json!({"enabled": false}));
+            // What no feature switches off: its question to the user, its
+            // own agents, the list of its skills.
+            let asks = &config["tools"]["experimental_request_user_input"];
+            assert_eq!(asks["enabled"], false, "{config}");
+            assert_eq!(config["agents"]["enabled"], false, "{config}");
+            assert_eq!(config["skills"]["include_instructions"], false);
             // The thread is kept: this is a conversation, not a review.
             assert!(params.get("ephemeral").is_none(), "{params}");
             // Each turn states both again.
@@ -1639,6 +1645,74 @@ fn the_manager_tools_reach_claude_through_the_relay() {
 #[test]
 fn the_manager_tools_reach_codex_through_the_relay() {
     the_manager_tools_reach("codex", CODEX);
+}
+
+/// A `codex app-server` from before `agents.enabled`: it reads the key as
+/// the name of an agent role and refuses the thread's configuration, in
+/// the words of Codex 0.179.0 for a key of `agents` it does not know. Asked
+/// again, it opens the thread and answers one turn.
+const CODEX_OLDER: &str = r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line
+read -r line
+echo '{"id":2,"result":{"config":{"mcp_servers":{}}}}'
+IFS= read -r open
+printf '%s\n' "$open" > "$here/cli-refused"
+echo '{"id":3,"error":{"code":-32600,"message":"failed to load configuration: invalid type: boolean `false`, expected struct AgentRoleToml\nin `agents`\n"}}'
+IFS= read -r open
+printf '%s\n' "$open" > "$here/cli-args"
+echo '{"id":4,"result":{"thread":{"id":"abc"},"model":"mock","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"}}'
+IFS= read -r turn
+echo '{"id":5,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/completed","params":{"threadId":"abc","turnId":"t","item":{"type":"agentMessage","id":"a","text":"relayed"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"t","status":"completed"}}}'
+read -r line || exit 0
+"#;
+
+/// A Codex that refuses what a session with a role switches off besides
+/// its features — its question to the user, its own agents, the list of
+/// its skills — is asked again without those settings, and the Manager
+/// agent works on it as it did before they were known: everything else it
+/// is opened with is the same, and the sandbox is confirmed as ever.
+#[test]
+fn a_codex_that_refuses_the_role_s_settings_is_opened_without_them() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = model();
+    let home = project("older-codex");
+    let cli: PathBuf = home.join("cli");
+    std::fs::write(&cli, CODEX_OLDER).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cmd = order_command(&mock, &home, &["relay", "this"]);
+    cmd.env("ATELIER_BACKEND", "codex")
+        .env("ATELIER_CODEX_BIN", &cli);
+    let (code, out, err) = ordered(cmd);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out, "relayed\n");
+
+    let asked = |file: &str| -> Value {
+        let open: Value = serde_json::from_str(&written(&home, file)).unwrap();
+        assert_eq!(open["method"], "thread/start", "{open}");
+        open["params"].clone()
+    };
+    let (first, second) = (asked("cli-refused"), asked("cli-args"));
+    assert_eq!(first["config"]["agents"]["enabled"], false, "{first}");
+    // The second time: the same thread, less the three settings.
+    let mut less = first.clone();
+    for table in ["tools", "agents", "skills"] {
+        assert!(less["config"].as_object_mut().unwrap().remove(table).is_some());
+    }
+    assert_eq!(second, less);
+    assert_eq!(second["sandbox"], "read-only", "{second}");
+    assert_eq!(second["config"]["features"]["shell_tool"], false);
+    assert_eq!(second["config"]["web_search"], "disabled");
+    assert!(second["config"]["mcp_servers"]["atelier"].is_object());
+
+    end(&home);
 }
 
 /// A `codex app-server` that does not confirm what it was asked for: its

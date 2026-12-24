@@ -146,11 +146,49 @@ what atelier's tools may do:
   network access and an approval policy that grants no escalation: what the
   sandbox refuses is refused, and Codex cannot ask for more.
 - Codex's native tools are switched off: the shell, image viewing, its own
-  agents and goals, apps, plugins, hooks and web search. Its configured MCP
-  servers are disabled for the thread. What is left to the model is
-  atelier's relay, Codex's tools for listing and reading the resources of
-  the MCP servers that remain (the relay), and its question to the user.
+  agents and goals, apps, plugins, hooks and web search, and its question
+  to the user — the session has atelier's `ask` for that. The list of
+  Codex's skills is left out of what the model is told. Its configured MCP
+  servers are disabled for the thread.
 - A native request that reaches atelier all the same is refused.
+
+Codex still offers the model some tools of its own, which atelier cannot
+take away. With Codex CLI 0.179.0:
+
+- **The MCP resource tools** — `list_mcp_resources`,
+  `list_mcp_resource_templates`, `read_mcp_resource`. Codex adds them to
+  every thread that has an MCP server, and atelier's relay is one; to a
+  model of its own catalog it offers them even without a server. No
+  feature, configuration key or key of a server's entry removes them, and
+  a server that declares no resources is no exception. They reach only
+  the servers enabled for the thread, which is the relay alone, and the
+  relay has no resources: the two lists come back empty, and a read
+  fails with `method not found`.
+- **What the model's entry in Codex's model catalog brings.** The catalog
+  decides how a model is given its tools, and that wins over the features
+  atelier switches off. A model of the code-mode kind (most of the
+  catalog) is given `exec`, which runs JavaScript that calls the tools —
+  with no file system and no network of its own — and `wait`, with
+  `apply_patch` and a clock inside `exec`, and
+  `send_message_to_user_async`; the relay's tools are then called through
+  `exec`. Other catalog models are given `apply_patch` and `tool_search`.
+  A model the catalog does not know gets none of these. `apply_patch`
+  changes nothing here: the read-only sandbox refuses the write, and the
+  approval policy lets Codex ask for nothing (`patch rejected: writing is
+  blocked by read-only sandbox`).
+
+Two ways around that exist, and atelier takes neither. A replacement
+catalog (`model_catalog_json`) with every model's tool settings cleared
+removes the second group, but it would have to be a copy of the catalog
+bundled with Codex, which lags the one a signed-in Codex fetches; a model
+missing from it runs with generic settings, without its reasoning effort.
+Codex's experimental `isolatedDynamicTools` offers the model exactly the
+tools it is handed, but only on a thread that is not kept, without MCP,
+and with Codex's base instructions replaced.
+
+A Codex that refuses the settings for its question, its agents and its
+skills — one that predates them — is opened without those three, and with
+everything else above.
 
 If Codex cannot report its configured servers, or does not confirm the
 sandbox and the approval policy — its own configuration or a managed
@@ -166,7 +204,11 @@ and a local mock Responses API, including a read through the relay,
 streaming, token usage and immediate resume. A separate review check
 verified the effort setting, relay reads and JSON output against a local
 mock Responses API. What a [session with a role](#a-session-with-a-role)
-is opened with was checked with Codex CLI 0.179.0 the same way: the request
-to the model carried the role as developer instructions and offered the
-relay's tools, the MCP resource tools and the question to the user, and no
-other. These checks used no account.
+is opened with was checked with Codex CLI 0.179.0 the same way, for a
+model its catalog does not know and for two it does (one of the code-mode
+kind, one not): the request to the model carried the role as developer
+instructions, and offered the relay's tools, the MCP resource tools, and
+for the catalog models what is listed above — no question to the user, no
+agents, no skills. A patch through `apply_patch` was refused by the
+sandbox in both catalog models, and the resource tools answered as said.
+These checks used no account.
