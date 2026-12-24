@@ -40,6 +40,10 @@ type BodyResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 /// What the mock runs per request: handed both the index and the body.
 type AnyResponder = Arc<dyn Fn(usize, &str) -> Vec<u8> + Send + Sync>;
 
+/// The same, answering on the connection itself: it writes the response
+/// there — in one go or, to hold the request open, in pieces.
+type Writer = Arc<dyn Fn(usize, &str, &mut TcpStream) + Send + Sync>;
+
 /// A background mock OpenAI-compatible server. Accepts connections until
 /// dropped; each connection is answered by the `Responder`, which is handed a
 /// monotonically increasing request index so one mock can script a multi-step
@@ -66,6 +70,23 @@ impl Mock {
     }
 
     fn start_by_body(responder: AnyResponder) -> Mock {
+        let whole: Writer = Arc::new(move |n, body, to| {
+            let _ = to.write_all(&responder(n, body));
+        });
+        Mock::serve(whole, false)
+    }
+
+    /// A mock that answers every request on a thread of its own, so that
+    /// one answer can wait for another request to arrive: what orders an
+    /// exchange between a session and an agent it does not wait for.
+    #[cfg(unix)]
+    fn concurrent(responder: Writer) -> Mock {
+        Mock::serve(responder, true)
+    }
+
+    /// The server: `responder` answers one request after the other, or —
+    /// `concurrent` — each as it comes.
+    fn serve(responder: Writer, concurrent: bool) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().expect("local addr").port();
         // Non-blocking accept so the loop can poll the stop flag and shut down
@@ -82,25 +103,33 @@ impl Mock {
         let heads = Arc::new(Mutex::new(Vec::new()));
         let heads_thread = Arc::clone(&heads);
         let handle = thread::spawn(move || {
-            let counter = AtomicUsize::new(0);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let mut answering = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let (counter, responder) = (Arc::clone(&counter), Arc::clone(&responder));
+                        let (bodies, heads) =
+                            (Arc::clone(&bodies_thread), Arc::clone(&heads_thread));
                         // Ignore per-connection errors: a flaky/aborted
                         // connection must never bring the server down.
-                        let _ = handle_conn(
-                            stream,
-                            &counter,
-                            &responder,
-                            &bodies_thread,
-                            &heads_thread,
-                        );
+                        let answer = move || {
+                            let _ = handle_conn(stream, &counter, &responder, &bodies, &heads);
+                        };
+                        if concurrent {
+                            answering.push(thread::spawn(answer));
+                        } else {
+                            answer();
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
+            }
+            for answer in answering {
+                let _ = answer.join();
             }
         });
 
@@ -158,7 +187,7 @@ fn is_oxinfer_probe(head: &str) -> bool {
 fn handle_conn(
     stream: TcpStream,
     counter: &AtomicUsize,
-    responder: &AnyResponder,
+    responder: &Writer,
     bodies: &Mutex<Vec<String>>,
     heads: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -200,8 +229,7 @@ fn handle_conn(
     bodies.lock().unwrap().push(body.clone());
     let n = counter.fetch_add(1, Ordering::SeqCst);
 
-    let response = responder(n, &body);
-    writer.write_all(&response)?;
+    responder(n, &body, &mut writer);
     writer.flush()?;
     // Close-delimited body: the provider reads the SSE stream until EOF.
     let _ = writer.shutdown(Shutdown::Write);
@@ -5318,6 +5346,35 @@ fn busy_step(since: Instant, n: usize) -> Vec<u8> {
     )
 }
 
+/// In an answer of [`Mock::concurrent`]: wait for `done` before giving it.
+/// For [`PATIENCE`] at most — the answer is then given all the same, and
+/// the test fails by what it finds.
+#[cfg(unix)]
+fn hold_until(done: impl Fn() -> bool) {
+    let since = Instant::now();
+    while !done() && since.elapsed() < PATIENCE {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An answer that does not end by itself, for an agent that is to be at
+/// work until it is stopped: a piece of text every few milliseconds for as
+/// long as it is listened to. An agent told to stop sees that at the
+/// stream's next piece, as Ctrl-C is seen, and hangs up; past [`PATIENCE`]
+/// the stream just ends.
+#[cfg(unix)]
+fn drip(to: &mut TcpStream) {
+    let piece = serde_json::json!({"choices":[{"index":0,"delta":{"content":"."}}]});
+    let since = Instant::now();
+    let mut sent = to.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    );
+    while sent.is_ok() && since.elapsed() < PATIENCE {
+        sent = to.write_all(format!("data: {piece}\n\n").as_bytes());
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Background agents 1 — within a turn. `task` with `background: true`
 /// returns at once with the agent's id, and the parent goes on with other
 /// work (here: reads, one step after the other, for as long as the agent
@@ -8534,54 +8591,62 @@ fn a_worktree_subagent_is_held_by_the_sessions_path_rules_wherever_it_runs() {
 /// `approval` event — after the line naming the agent, before the
 /// `result` that closes the stream — and in `json`, where the result is
 /// all there is on stdout, an entry of its `approvals`.
+///
+/// The order is the mock's and a hook's, not the clock's. The parent gets
+/// its last answer once the agent's call is with the reviewer. The reviewer
+/// answers once that turn is over — a `turn_end` hook says so, after the
+/// turn's last look at its agents — and the hook keeps the run where it is
+/// until the call it allowed has run. From there the agent is in a request
+/// that does not end by itself: it is at work when the run stops it.
 #[cfg(unix)]
 #[test]
 fn a_verdict_given_after_the_last_turn_still_reaches_the_output() {
     for format in ["stream-json", "json"] {
-        let over = Arc::new(AtomicBool::new(false));
-        let parent_done = Arc::clone(&over);
-        let mock = Mock::by_body(Arc::new(move |body| {
+        // Declared before whatever works in it, so that it goes last.
+        let scratch = Scratch(unique_dir(&format!("reviewer-late-{format}")));
+        let dir = scratch.0.clone();
+        let turn_over = dir.join("turn-over");
+        let asked = AtomicBool::new(false);
+        let mock = Mock::concurrent(Arc::new(move |_, body, to| {
             let system = system_message(body);
-            if system.contains(REVIEWER_MARKER) {
-                // Not before the parent has its last answer, and then a
-                // moment more: the turn is over when the verdict is given.
-                let since = Instant::now();
-                while !over.load(Ordering::SeqCst) && since.elapsed() < PATIENCE {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                thread::sleep(Duration::from_millis(400));
-                return text_response(&verdict("allow", "low", "writes the file the task names"));
-            }
             let results = messages_of(&request(body), "tool").len();
-            if system.contains(GENERAL_MARKER) {
-                return match results {
+            let answer = if system.contains(REVIEWER_MARKER) {
+                asked.store(true, Ordering::SeqCst);
+                hold_until(|| turn_over.exists());
+                text_response(&verdict("allow", "low", "writes the file the task names"))
+            } else if system.contains(GENERAL_MARKER) {
+                match results {
                     0 => json_tool_call(
                         "call_bash",
                         "bash",
                         serde_json::json!({"command": "echo made > made.txt"}),
                     ),
-                    _ => text_response("CHILD-REPORT"),
-                };
-            }
-            match results {
-                0 => json_tool_call(
-                    "call_task",
-                    "task",
-                    serde_json::json!({
-                        "agent": "general",
-                        "prompt": "make the file made.txt",
-                        "background": true,
-                    }),
-                ),
-                _ => {
-                    parent_done.store(true, Ordering::SeqCst);
-                    text_response("parent done")
+                    _ => return drip(to),
                 }
-            }
+            } else {
+                match results {
+                    0 => json_tool_call(
+                        "call_task",
+                        "task",
+                        serde_json::json!({
+                            "agent": "general",
+                            "prompt": "make the file made.txt",
+                            "background": true,
+                        }),
+                    ),
+                    _ => {
+                        hold_until(|| asked.load(Ordering::SeqCst));
+                        text_response("parent done")
+                    }
+                }
+            };
+            let _ = to.write_all(&answer);
         }));
-        let scratch = Scratch(unique_dir(&format!("reviewer-late-{format}")));
-        let dir = scratch.0.clone();
-        std::fs::write(dir.join("atelier.toml"), reviewer_toml("")).unwrap();
+        // The hook waits for the agent's file, and not for ever: a run that
+        // was killed leaves no shell behind.
+        let hook = "\n[[hooks]]\nevent = \"turn_end\"\ncommand = \"echo > turn-over; n=0; \
+                    until [ -e made.txt ] || [ $n -ge 1000 ]; do sleep 0.02; n=$((n+1)); done\"\n";
+        std::fs::write(dir.join("atelier.toml"), reviewer_toml("") + hook).unwrap();
         trust_project(&dir);
         let out = run_atelier_setenv(
             &mock.base_url(),
