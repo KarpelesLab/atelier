@@ -217,9 +217,22 @@ kept: it is told of a session it sends work to after that.
 A [background session](#background-sessions) of your own, on the same
 machinery as any project's: a process that keeps running when the dashboard
 is closed, a conversation that is saved and resumed, terminals that attach
-and leave. It runs until you close it — **x** on its row, or `/stop` in its
-conversation — and is not restarted after a reboot: the next order starts
-it.
+and leave. It runs until you close it — **x** on its row,
+[`atelier manager agent stop`](#atelier-manager-agent), or `/stop` in its
+conversation — and what ends any background session
+[ends it too](#background-sessions): a logout on a machine set up to end
+your processes then, a reboot, and, if you set
+[`[session] idle_exit`](sessions.md#when-it-ends-by-itself), being left
+alone that long. It is not left alone while a session it sent work to is
+still at it, or while it has news of one that it has not acted on. Nothing
+starts it again but an order: the next one does, with the conversation it
+had.
+
+[`/restart`](sessions.md#when-atelier-is-updated-under-it) in its
+conversation starts it again on the atelier that is installed now, in the
+same conversation, and what comes back is the Manager agent: on its row,
+with its tools, and the one the next order goes to. What it was waiting to
+hear of the sessions it sent work to is not carried over.
 
 Its directory is atelier's, not a project: `manager` in atelier's
 [state directory](sessions.md#where-atelier-keeps-a-projects-state)
@@ -403,7 +416,10 @@ A print run using the option claims the project while it runs.
 ## Background sessions
 
 A background session runs in its own local process, with no terminal of
-its own: every terminal on it is a remote. It is the session plain
+its own: every terminal on it is a remote. The process is in a session of
+its own in the system's sense, with no controlling terminal, so the
+terminal or the dashboard that started it can close or hang up without
+ending it. It is the session plain
 `atelier` starts at a terminal
 ([A session in the background](sessions.md#a-session-in-the-background)),
 and the one Manager starts with **n** or **h**. Manager lists both, opens
@@ -434,7 +450,26 @@ has a terminal on it, is left alone (`Cannot close · session is busy or has
 attached clients`). From a terminal on the session, `/stop` ends it at
 once, whatever it is doing. Manager cannot close a session that runs in a
 terminal's own process (`atelier --foreground`), or a program's.
-Sessions do not restart automatically after the host reboots.
+
+Three things end a background session without you asking, or keep it from
+coming back:
+
+- **A logout**, on a machine set up to end a user's processes then: it
+  ends the session as it ends everything else of yours.
+  [Troubleshooting](troubleshooting.md#it-ended-when-i-logged-out) has how
+  to tell, and how to start a session that is spared.
+- **[`[session] idle_exit`](sessions.md#when-it-ends-by-itself)**, if you
+  set it: the session ends by itself once nobody has been attached to it
+  and nothing has run in it for that long. The dashboard shows the time
+  left, and looking at the dashboard does not count as attaching.
+- **A reboot.** Sessions do not restart automatically after the host
+  reboots.
+
+[`/restart`](sessions.md#when-atelier-is-updated-under-it), typed at a
+terminal on the session — the one Enter opens from the dashboard is one —
+starts it again on the atelier that is installed now, in the same
+conversation. The terminal comes back to it by itself, and the dashboard
+lists it under its new process ID.
 
 Claude and Codex keep their own transcripts. For these backends a
 background session keeps up to 64 KiB of the latest reply in memory for clients

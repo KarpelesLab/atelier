@@ -188,6 +188,13 @@ with. A session with a terminal is not told that anyone looked. (A session
 started by a version of atelier that did not yet list its requests there is
 attached to, once per request, to read it.)
 
+For the same reason listing, like `session_wait`, does not keep a session
+from [ending by itself](sessions.md#when-it-ends-by-itself) where
+`[session] idle_exit` is set: only being attached does, and the tools that
+attach — see [The protocol](#the-protocol) — start that time again from
+zero at each call. The time a session has left is not in the list; the
+dashboard and `atelier manager list` show it.
+
 The [Manager agent's](manager.md#the-manager-agent) session is on the list
 when it runs, named `Manager agent` and marked as such.
 
@@ -212,7 +219,12 @@ title.
 Starts a [background session](manager.md#background-sessions): a process
 of its own with no terminal, with the project's own backend, trust and
 permission settings and the server's environment. `atelier` in that
-directory attaches a terminal to it.
+directory attaches a terminal to it. The process is in a session of its
+own in the system's sense, with no controlling terminal: it outlives the
+server, the client and the terminal they ran in. It does not outlive a
+logout on a machine set up to end a user's processes then, or a reboot,
+and with [`[session] idle_exit`](sessions.md#when-it-ends-by-itself) set
+it ends by itself once it has been left alone that long.
 Without `resume` or `fork` it continues the directory's current
 conversation if there is one. It returns once the session takes work. A
 session that has not said it is ready within 60 seconds is reported as an
@@ -304,6 +316,12 @@ A timeout is an ordinary result that says who is still working; the call
 can be repeated. With no session named and none working or waiting, the
 call returns at once.
 
+A session that is restarted while it is watched
+([`/restart`](sessions.md#when-atelier-is-updated-under-it), at a terminal
+on it) ends and comes back as another process: the wait reports it as
+ended (`Ended: … is no longer running`). Its pid has changed; its
+directory names the session that came back.
+
 ### `session_answer`
 
 | Parameter | | |
@@ -392,7 +410,10 @@ jobs. To keep an agent from stopping sessions at all, leave this tool out
 of what your client lets it call: it is a tool of its own for that reason.
 
 Refused, with nothing stopped, for every kind of session but `background`,
-and for one that is not answering.
+and for one that is not answering. A background session started by a
+version of atelier from before `/stop` — its `initialize` does not list
+`stop` among its `capabilities` — answers that it does not know the
+request: the result says it refused, and it goes on.
 
 ## Approvals
 
@@ -530,8 +551,9 @@ permission rules are read when it starts
 - **Send images**, or anything but text.
 - **Choose the backend, model or permissions of a session it starts.** The
   project's configuration decides, as for any session started there.
-- **Start anything but a background session on this machine**, or restart
-  sessions after a reboot.
+- **Start anything but a background session on this machine**, restart
+  sessions after a reboot, or start one again on a newer atelier
+  (`/restart` is typed at a terminal on the session).
 - **Read the history of a Claude- or Codex-backed session**, or anything of
   a `view only` session beyond the board.
 - **Serve two calls at once.** Calls are answered in the order they arrive;
