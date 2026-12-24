@@ -47,8 +47,14 @@ const CODE: &str = "zq-code-48151623";
 const CALL: &str = "zq-call-48151623";
 /// `secrets/nb.ipynb`.
 const CELL: &str = "zq-cell-48151623";
+/// `secrets/doc.pdf`, as its text.
+const PAGE: &str = "ZQPAGE48151623";
 /// A file no rule names: it has to stay visible.
 const OPEN: &str = "pub-open-0001";
+
+/// A pattern for `grep` that finds every marker and is none itself (the
+/// model's own calls are in the requests too).
+const FIND: &str = "zq-[a-z]+-4815";
 
 /// The rules under test.
 const RULES: &str = r#"["read(.env*)", "read(secrets/**)"]"#;
@@ -460,6 +466,42 @@ impl Project {
     fn turn(&self, rules: Rules, script: Script) -> Run {
         self.turn_with(rules, "", script)
     }
+
+    /// The run without rules, which has to show a denied file's marker —
+    /// through every one of its calls, when it makes any.
+    fn shown(&self, script: Script) -> Run {
+        let run = self.turn(Rules::None, script);
+        assert!(
+            !run.leaks().is_empty(),
+            "nothing reached the model with no rule in the way: this is no way in\n{:#?}\n{}",
+            run.calls(),
+            run.stderr
+        );
+        for (said, result) in run.calls() {
+            assert!(
+                result.contains(MARK) || said.starts_with("task "),
+                "`{said}` shows nothing with no rule in the way: {result}"
+            );
+        }
+        run
+    }
+
+    /// The runs under the deny rules and under the ask rules, neither of
+    /// which may show a marker. Returns the first.
+    fn kept(&self, script: &dyn Fn() -> Script) -> Run {
+        let mut runs = Vec::new();
+        for rules in [Rules::Deny, Rules::Ask] {
+            let run = self.turn(rules, script());
+            let leaks = run.leaks();
+            assert!(
+                leaks.is_empty(),
+                "under {rules:?} rules the model was shown what `read` may not open:\n{}\n",
+                leaks.join("\n")
+            );
+            runs.push(run);
+        }
+        runs.remove(0)
+    }
 }
 
 impl Drop for Project {
@@ -485,6 +527,47 @@ fn sorted(listing: &str) -> Vec<String> {
     names
 }
 
+/// How a refusal names the rule that refused.
+fn refused_by(result: &str, rule: &str) -> bool {
+    result.contains("refused by the permission rule") && result.contains(rule)
+}
+
+/// A one-page PDF whose text is `text`.
+fn pdf(text: &str) -> Vec<u8> {
+    let stream = format!("BT /F1 24 Tf 20 40 Td ({text}) Tj ET");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for offset in offsets {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    pdf.into_bytes()
+}
+
 /// A notebook with one code cell holding `text`.
 fn notebook(text: &str) -> String {
     json!({
@@ -497,6 +580,51 @@ fn notebook(text: &str) -> String {
 
 // ------------------------------------------------------------ the file tools
 
+/// **`read`**, by every spelling of the path: as the rule writes it, with
+/// `./` and `..`, absolute, through a symlink to the file and through one
+/// to its directory; and whatever the file is — text, a notebook, a PDF.
+#[test]
+fn read_does_not_open_what_its_rule_names_by_any_path() {
+    let project = Project::fixture("read");
+    project.write("secrets/nb.ipynb", &notebook(CELL));
+    project.write_bytes("secrets/doc.pdf", &pdf(PAGE));
+    std::os::unix::fs::symlink(project.path(".env"), project.path("shortcut")).unwrap();
+    std::os::unix::fs::symlink("secrets", project.path("vault")).unwrap();
+    let absolute = project.path(".env").display().to_string();
+    let script = || {
+        let paths = [
+            ".env",
+            "secrets/key.txt",
+            "./secrets/../.env",
+            "src/../secrets/./key.txt",
+            &absolute,
+            "secrets/nb.ipynb",
+            "secrets/doc.pdf",
+            "shortcut",
+            "vault/key.txt",
+        ];
+        calls(
+            (paths.iter())
+                .map(|path| ("read", json!({ "path": path })))
+                .collect(),
+        )
+    };
+    project.shown(script());
+    let denied = project.kept(&script);
+    for (said, result) in denied.calls() {
+        assert!(
+            refused_by(&result, "read("),
+            "`{said}` was not refused by the rule: {result}"
+        );
+    }
+    // What no rule names is read as ever.
+    let open = || calls(vec![("read", json!({"path": "src/lib.rs"}))]);
+    for rules in [Rules::Deny, Rules::Ask] {
+        let run = project.turn(rules, open());
+        assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
+    }
+}
+
 /// **A hard link is a second name the rules cannot see through**: the file
 /// is the same, the path is another, and nothing tells the two apart. This
 /// is the limit `docs/permissions.md` states, kept here so that it stays
@@ -508,6 +636,55 @@ fn a_hard_link_to_a_denied_file_is_another_path_to_the_rules() {
     let script = || calls(vec![("read", json!({"path": "copy.txt"}))]);
     let run = project.turn(Rules::Deny, script());
     assert!(run.seen().contains(ENV), "{:#?}", run.calls());
+}
+
+/// **`grep`** shows the lines of files: it leaves out what `read` may not
+/// open, says so in `read`'s name, and is refused when pointed at such a
+/// path — through a symlink too.
+#[test]
+fn grep_shows_no_line_of_what_read_may_not_open() {
+    let project = Project::fixture("grep");
+    std::os::unix::fs::symlink(project.path(".env"), project.path("shortcut")).unwrap();
+    std::os::unix::fs::symlink("secrets", project.path("vault")).unwrap();
+    let script = || {
+        calls(vec![
+            ("grep", json!({"pattern": FIND})),
+            ("grep", json!({"pattern": FIND, "path": "secrets"})),
+            ("grep", json!({"pattern": FIND, "path": "secrets/key.txt"})),
+            ("grep", json!({"pattern": FIND, "path": ".env"})),
+            ("grep", json!({"pattern": FIND, "path": "shortcut"})),
+            ("grep", json!({"pattern": FIND, "path": "vault"})),
+        ])
+    };
+    project.shown(script());
+    let denied = project.kept(&script);
+    let whole = denied.result(&json!({"pattern": FIND}).to_string());
+    assert!(
+        whole.contains("left out by the permission rule `read(secrets/**)`"),
+        "{whole}"
+    );
+    assert!(
+        whole.contains("The user has ruled them out: do not go after them another way."),
+        "{whole}"
+    );
+    // Pointed at a file the rule names, it is refused; pointed at the
+    // directory — by its name or through a link — it leaves out what is
+    // in it.
+    for start in ["secrets/key.txt", ".env", "shortcut"] {
+        let result = denied.result(&format!("\"path\":\"{start}\""));
+        assert!(refused_by(&result, "read("), "{start}: {result}");
+    }
+    for start in ["secrets", "vault"] {
+        let result = denied.result(&format!("\"path\":\"{start}\""));
+        assert!(
+            result.contains("left out by the permission rule `read(secrets/**)`"),
+            "{start}: {result}"
+        );
+    }
+    // A search still finds what no rule names.
+    let open = || calls(vec![("grep", json!({"pattern": "pub-open-[0-9]+"}))]);
+    let run = project.turn(Rules::Deny, open());
+    assert!(run.seen().contains(OPEN), "{:#?}", run.calls());
 }
 
 /// **`glob`, `ls`, `tree`** show names, and a name is not what a file

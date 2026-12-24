@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use super::{Entry, Mode, Policy, Reach, Subject, WALK_TOOLS, json_pattern, path_glob};
+use super::{Entry, FOLD_CASE, Mode, Policy, Reach, Subject, WALK_TOOLS, json_pattern};
 
 /// Why a rule keeps a path out of a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,26 +73,46 @@ struct Hidden {
     /// ([`Screen::moved`]): a path under the first directory is held
     /// against the rule as the same path under the second.
     moved: Option<(PathBuf, PathBuf)>,
+    /// For a walk that starts through a symlink: the start as the call
+    /// wrote it, and where that leads. A path under the first is held
+    /// against the rule under the second as well — the walk follows no
+    /// link below its start, so that is where the file is.
+    led: Option<(PathBuf, PathBuf)>,
+}
+
+/// `path` under `to`, when it is under `from`.
+fn under(path: &Path, (from, to): &(PathBuf, PathBuf)) -> Option<PathBuf> {
+    let below = path.strip_prefix(from).ok()?;
+    Some(match below.as_os_str().is_empty() {
+        true => to.clone(),
+        false => to.join(below),
+    })
 }
 
 impl Hidden {
     /// Whether the rule names `path`, as the walk came to it.
     fn names(&self, path: &Path) -> bool {
-        let there = self.moved.as_ref().and_then(|(from, to)| {
-            let below = path.strip_prefix(from).ok()?;
-            Some(match below.as_os_str().is_empty() {
-                true => to.clone(),
-                false => to.join(below),
-            })
-        });
+        let there = self.moved.as_ref().and_then(|moved| under(path, moved));
         let path = there.as_deref().unwrap_or(path);
-        self.matchers.iter().any(|m| m.is_match(path))
+        let real = self.led.as_ref().and_then(|led| under(path, led));
+        (self.matchers.iter())
+            .any(|m| m.is_match(path) || real.as_deref().is_some_and(|real| m.is_match(real)))
     }
 
+    /// The rule `rule`, which names the paths `globs` match — as a deny or
+    /// an ask rule is read ([`Policy::restricting`]). `None` when one of
+    /// them is no glob: a rule that names half of what it says is not put
+    /// up as if it named all of it.
     fn built(globs: &[String], rule: String, why: Why) -> Option<Hidden> {
         let matchers: Vec<GlobMatcher> = globs
             .iter()
-            .filter_map(|g| GlobBuilder::new(g).literal_separator(true).build().ok())
+            .filter_map(|g| {
+                GlobBuilder::new(g)
+                    .literal_separator(true)
+                    .case_insensitive(FOLD_CASE)
+                    .build()
+                    .ok()
+            })
             .map(|g| g.compile_matcher())
             .collect();
         (!matchers.is_empty() && matchers.len() == globs.len()).then_some(Hidden {
@@ -101,6 +121,7 @@ impl Hidden {
             why,
             count: AtomicUsize::new(0),
             moved: None,
+            led: None,
         })
     }
 }
@@ -210,6 +231,7 @@ impl Screen {
                     "rule": rule.rule,
                     "asks": rule.why == Why::Asks,
                     "moved": rule.moved.as_ref().map(|(from, to)| [from, to]),
+                    "led": rule.led.as_ref().map(|(from, to)| [from, to]),
                 })
             })
             .collect();
@@ -229,13 +251,16 @@ impl Screen {
                 false => Why::Denied,
             };
             let mut hidden = Hidden::built(&globs?, rule["rule"].as_str()?.to_string(), why)?;
-            hidden.moved = match &rule["moved"] {
-                serde_json::Value::Null => None,
-                moved => Some((
-                    PathBuf::from(moved[0].as_str()?),
-                    PathBuf::from(moved[1].as_str()?),
-                )),
+            // A pair of paths, or nothing: anything else is not a screen.
+            let pair = |pair: &serde_json::Value| match pair {
+                serde_json::Value::Null => Some(None),
+                pair => Some(Some((
+                    PathBuf::from(pair[0].as_str()?),
+                    PathBuf::from(pair[1].as_str()?),
+                ))),
             };
+            hidden.moved = pair(&rule["moved"])?;
+            hidden.led = pair(&rule["led"])?;
             Some(hidden)
         });
         let rules: Vec<Hidden> = rules.collect::<Option<_>>()?;
@@ -262,7 +287,10 @@ impl Policy {
         if !applies(tool) {
             return None;
         }
-        let Subject::Walk { start, reach, .. } = Subject::of(tool, args, root) else {
+        let Subject::Walk {
+            start, led, reach, ..
+        } = Subject::of(tool, args, root)
+        else {
             return None;
         };
         if reach == Reach::Itself {
@@ -275,28 +303,22 @@ impl Policy {
                     continue;
                 };
                 // One written for the JSON arguments names no path, and one
-                // that matches the start has decided the call.
-                if json_pattern(pattern) || self.path_match(pattern, &start, root) {
+                // that matches the start — as written, or where it leads —
+                // has decided the call.
+                let at_start = [Some(&start), led.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|start| self.names_path(pattern, start, root));
+                if json_pattern(pattern) || at_start {
                     continue;
                 }
-                let Some(glob) = path_glob(pattern, root, self.home.as_deref()) else {
+                let rule = format!("`{}` ({})", entry.rule.text, entry.source.describe(root));
+                let Some(mut hidden) = Hidden::built(&self.restricting(pattern, root), rule, why)
+                else {
                     continue;
                 };
-                let matchers: Vec<GlobMatcher> = [glob.clone(), format!("{glob}/**")]
-                    .iter()
-                    .filter_map(|g| GlobBuilder::new(g).literal_separator(true).build().ok())
-                    .map(|g| g.compile_matcher())
-                    .collect();
-                if matchers.is_empty() {
-                    continue;
-                }
-                rules.push(Hidden {
-                    matchers,
-                    rule: format!("`{}` ({})", entry.rule.text, entry.source.describe(root)),
-                    why,
-                    count: AtomicUsize::new(0),
-                    moved: None,
-                });
+                hidden.led = led.clone().map(|led| (start.clone(), led));
+                rules.push(hidden);
             }
         };
         add(&self.deny, tool, Why::Denied);

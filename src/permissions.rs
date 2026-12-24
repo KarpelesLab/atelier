@@ -528,12 +528,15 @@ enum Subject {
         /// Every reading of the line a restrictive rule is tried on.
         forms: Vec<String>,
     },
-    /// Absolute, lexically normalized.
-    Paths(Vec<PathBuf>),
+    /// The paths a file tool's call names.
+    Paths(Vec<Spot>),
     /// What a directory tool reads.
     Walk {
         /// Where it starts: absolute, lexically normalized.
         start: PathBuf,
+        /// Where that leads, when it is reached through a symlink (see
+        /// [`Spot::led`]).
+        led: Option<PathBuf>,
         /// What of the paths below `start` it reads too.
         reach: Reach,
         /// The arguments, for a pattern written for them (see
@@ -546,6 +549,65 @@ enum Subject {
     },
     Json(String),
 }
+
+/// A path a call names, as the rules read it.
+///
+/// An allow rule is matched against the path as it is written — the same
+/// reading as [`tools::confine`]. A deny or an ask rule is about a *file*,
+/// and holds for it by whatever name the call reaches it: the path as
+/// written, and where that leads when a symlink is on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Spot {
+    /// Absolute and lexically normalized.
+    written: PathBuf,
+    /// The same file with every symlink on the way resolved, when that is
+    /// another path ([`led_to`]).
+    led: Option<PathBuf>,
+}
+
+impl Spot {
+    /// `path` as a call of a tool rooted at `root` names it.
+    fn of(root: &Path, path: &str) -> Self {
+        let written = absolute(root, path);
+        Spot {
+            led: led_to(&written),
+            written,
+        }
+    }
+
+    /// The path as written, then where it leads.
+    fn both(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.written.as_path()).chain(self.led.as_deref())
+    }
+}
+
+/// Where the absolute `path` leads when a symlink is on the way to it: the
+/// same path with its links resolved — those of the nearest directory above
+/// it that exists, for a file that is not there yet. `None` when that is
+/// `path` as it is written, which is the usual case.
+///
+/// A second *name* for a file is all this can find. A hard link is a second
+/// name too, and nothing tells it from the first: the rules cannot see
+/// through one (see `docs/permissions.md`).
+pub(crate) fn led_to(path: &Path) -> Option<PathBuf> {
+    for above in path.ancestors() {
+        let Ok(real) = std::fs::canonicalize(above) else {
+            continue;
+        };
+        let rest = path.strip_prefix(above).ok()?;
+        let real = match rest.as_os_str().is_empty() {
+            true => real,
+            false => real.join(rest),
+        };
+        return (real != path).then_some(real);
+    }
+    None
+}
+
+/// Whether deny and ask rules match paths without regard to case: on the
+/// systems whose usual file system opens `.env` when asked for `.ENV`.
+/// Elsewhere a name in another case is another file, and a rule says so.
+const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
 
 /// How far below the path it starts from a directory tool reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -579,13 +641,14 @@ impl Subject {
                     .map(|p| vec![p.to_string()])
                     .unwrap_or_default()
             };
-            Subject::Paths(named.iter().map(|p| absolute(root, p)).collect())
+            Subject::Paths(named.iter().map(|p| Spot::of(root, p)).collect())
         } else if WALK_TOOLS.contains(&tool) {
             // Exactly what the tools read: `path`, and without one the
             // project root.
             let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let start = absolute(root, path);
             Subject::Walk {
+                led: led_to(&start),
                 // A file has nothing below it, and `ls` lists one
                 // directory. Anything else — a path that is not there
                 // included — is taken for a directory that is read through.
@@ -843,6 +906,7 @@ impl Policy {
     /// what it matches or reaches.
     pub fn decide_as(&self, tool: &str, args: &Value, root: &Path, runs: Runs) -> Verdict {
         let subject = Subject::of(tool, args, root);
+        let shown = shown(tool, &subject);
         for (list, decision) in [(&self.deny, Decision::Deny), (&self.ask, Decision::Ask)] {
             // What a screen leaves out need not refuse the call.
             let start_only = runs == Runs::Here && decision == Decision::Deny;
@@ -850,7 +914,7 @@ impl Policy {
             let below = runs == Runs::Elsewhere;
             let hit = list.iter().find(|e| {
                 (e.rule.names(tool) && self.restricts(&e.rule, &subject, root, start_only))
-                    || self.keeps_from_grep(&e.rule, tool, &subject, root, below)
+                    || self.read_keeps(&e.rule, &shown, root, below)
             });
             if let Some(entry) = hit {
                 return Verdict {
@@ -863,40 +927,41 @@ impl Policy {
         self.allowed(tool, &subject, root)
     }
 
-    /// Whether `rule` is one of `read`'s that keeps a `grep` call from
-    /// running unasked. `grep` shows what files hold, so a file `read` may
-    /// not open — or only after asking — is not searched either: the rule
-    /// catches a `grep` pointed at the very path it names. What it names
-    /// *below* the start is left out of the search by whoever runs it (see
-    /// [`screen`]) — unless nothing is (`below`), and then the rule catches
-    /// the call for that too.
-    fn keeps_from_grep(
-        &self,
-        rule: &Rule,
-        tool: &str,
-        subject: &Subject,
-        root: &Path,
-        below: bool,
-    ) -> bool {
-        let (Some(pattern), Subject::Walk { start, reach, .. }) = (&rule.pattern, subject) else {
+    /// Whether `rule` is one of `read`'s that keeps a call from running
+    /// unasked, for what the call would show (`shown`, see [`shown`]). A
+    /// file `read` may not open — or only after asking — is not shown by
+    /// another tool either: the rule catches a call pointed at the very
+    /// path it names, however the call spells it. What it names *below* a
+    /// path a search starts from is left out of the search by whoever runs
+    /// it (see [`screen`]) — unless nothing is (`below`): then the rule
+    /// catches the call for that too.
+    fn read_keeps(&self, rule: &Rule, shown: &[(Spot, Reach)], root: &Path, below: bool) -> bool {
+        let Some(pattern) = rule.pattern.as_deref() else {
             return false;
         };
-        tool == "grep"
-            && rule.names("read")
+        rule.names("read")
             && !json_pattern(pattern)
-            && (self.path_match(pattern, start, root)
-                || (below && self.reaches(pattern, start, *reach, root)))
+            && shown.iter().any(|(spot, reach)| {
+                spot.both().any(|path| {
+                    self.names_path(pattern, path, root)
+                        || (below && self.reaches(pattern, path, *reach, root))
+                })
+            })
     }
 
     /// For a directory tool's call that a deny or ask `rule` catches only
     /// through what is below its start: a note saying so — the call is not
     /// itself what the rule names, and one started elsewhere may be fine.
     fn reach_note(&self, tool: &str, rule: &Rule, subject: &Subject, root: &Path) -> Vec<String> {
-        let (Some(pattern), Subject::Walk { start, .. }) = (&rule.pattern, subject) else {
+        let (Some(pattern), Subject::Walk { start, led, .. }) = (&rule.pattern, subject) else {
             return Vec::new();
         };
         // The start itself: by this tool's rule, or by one of `read`'s.
-        if json_pattern(pattern) || self.path_match(pattern, start, root) {
+        let at_start = [Some(start), led.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|path| self.names_path(pattern, path, root));
+        if json_pattern(pattern) || at_start {
             return Vec::new();
         }
         let from = match start.strip_prefix(root) {
@@ -918,13 +983,20 @@ impl Policy {
         };
         match subject {
             Subject::Bash { forms, .. } => forms.iter().any(|f| bash_match(pattern, f)),
-            Subject::Paths(paths) => paths.iter().any(|p| self.path_match(pattern, p, root)),
+            Subject::Paths(paths) => (paths.iter())
+                .flat_map(Spot::both)
+                .any(|p| self.names_path(pattern, p, root)),
             Subject::Walk { json, .. } if json_pattern(pattern) => wild(pattern, json),
             // The start, or anything the call would come to.
-            Subject::Walk { start, reach, .. } => {
-                self.path_match(pattern, start, root)
-                    || (!start_only && self.reaches(pattern, start, *reach, root))
-            }
+            Subject::Walk {
+                start, led, reach, ..
+            } => [Some(start), led.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|path| {
+                    self.names_path(pattern, path, root)
+                        || (!start_only && self.reaches(pattern, path, *reach, root))
+                }),
             Subject::Url { url, host } => url_match(pattern, url, host.as_deref()),
             Subject::Json(json) => wild(pattern, json),
         }
@@ -994,7 +1066,7 @@ impl Policy {
             Subject::Paths(paths) => {
                 let found: Vec<Option<&Entry>> = paths
                     .iter()
-                    .map(|path| find(&|p| self.path_match(p, path, root)))
+                    .map(|path| find(&|p| self.path_match(p, &path.written, root)))
                     .collect();
                 match found.first() {
                     Some(Some(first)) if found.iter().all(Option::is_some) => {
@@ -1003,7 +1075,9 @@ impl Policy {
                     _ => verdict(Decision::Default, None, Vec::new()),
                 }
             }
-            Subject::Walk { start, reach, json } => {
+            Subject::Walk {
+                start, reach, json, ..
+            } => {
                 let covered = |p: &str| match (json_pattern(p), reach) {
                     (true, _) => wild(p, json),
                     (false, Reach::Itself) => self.path_match(p, start, root),
@@ -1026,6 +1100,34 @@ impl Policy {
         }
     }
 
+    /// Whether the path glob `pattern` of a deny or an ask rule names the
+    /// absolute `path`. Such a rule is read more widely than an allow rule
+    /// ([`path_match`](Self::path_match)), since it is about a file and
+    /// not about a spelling: a directory it writes out that is a symlink
+    /// also stands for where the link leads ([`real_variant`]), and on a
+    /// system whose files answer to any case, so does the rule
+    /// ([`FOLD_CASE`]). The caller holds `path` both ways too ([`Spot`]).
+    fn names_path(&self, pattern: &str, path: &Path, root: &Path) -> bool {
+        named(&self.restricting(pattern, root), path, FOLD_CASE)
+    }
+
+    /// The globs a deny or an ask rule's path `pattern` stands for: the
+    /// pattern, what is under it — a pattern naming a directory covers
+    /// that — and both again where the pattern is spelled through a
+    /// symlink.
+    fn restricting(&self, pattern: &str, root: &Path) -> Vec<String> {
+        let Some(glob) = path_glob(pattern, root, self.home.as_deref()) else {
+            return Vec::new();
+        };
+        let real = real_variant(&glob);
+        let mut globs = Vec::new();
+        for glob in [Some(glob), real].into_iter().flatten() {
+            globs.push(format!("{glob}/**"));
+            globs.push(glob);
+        }
+        globs
+    }
+
     /// Whether the path glob `pattern` matches the absolute `path`.
     fn path_match(&self, pattern: &str, path: &Path, root: &Path) -> bool {
         let Some(glob) = path_glob(pattern, root, self.home.as_deref()) else {
@@ -1043,9 +1145,15 @@ impl Policy {
     /// Whether the path glob `pattern` could match something a tool that
     /// reads `reach` below the directory `dir` would come to.
     fn reaches(&self, pattern: &str, dir: &Path, reach: Reach, root: &Path) -> bool {
+        let Some(glob) = path_glob(pattern, root, self.home.as_deref()) else {
+            return false;
+        };
+        let real = real_variant(&glob);
         reach != Reach::Itself
-            && path_glob(pattern, root, self.home.as_deref())
-                .is_some_and(|glob| glob_reaches(&glob, dir, reach == Reach::All))
+            && [Some(glob), real]
+                .iter()
+                .flatten()
+                .any(|glob| glob_reaches(glob, dir, reach == Reach::All))
     }
 
     /// Whether the path glob `pattern` covers the directory `dir` and all
@@ -1105,7 +1213,7 @@ impl Policy {
             }
             Subject::Paths(paths) => paths
                 .iter()
-                .filter_map(|p| p.to_str())
+                .filter_map(|p| p.written.to_str())
                 .map(|p| format!("{tool}({})", globset::escape(p)))
                 .collect(),
             // The directory it started from, which covers what is below.
@@ -1302,6 +1410,66 @@ fn json_pattern(pattern: &str) -> bool {
     pattern.contains('"')
 }
 
+/// Whether one of `globs` matches the absolute `path`; with `fold`, in any
+/// case.
+fn named(globs: &[String], path: &Path, fold: bool) -> bool {
+    globs.iter().any(|glob| {
+        GlobBuilder::new(glob)
+            .literal_separator(true)
+            .case_insensitive(fold)
+            .build()
+            .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+    })
+}
+
+/// The absolute glob `glob` as it reads where the directories it spells
+/// out lead: a rule written `~/.ssh/**` in a home that is a symlink names
+/// the same files as one written with the home's real path, and a call may
+/// reach them by either. `None` when the glob spells out no symlink — and
+/// for one that starts with a wildcard, which names no directory.
+fn real_variant(glob: &str) -> Option<String> {
+    let mut literal = PathBuf::from("/");
+    let mut parts = glob.split('/').filter(|part| !part.is_empty()).peekable();
+    // As far as the glob is plain names. An escaped character ends that as
+    // well: such a directory is left as it is written.
+    while let Some(part) =
+        parts.next_if(|part| !part.contains(['*', '?', '[', ']', '{', '}', '\\']))
+    {
+        literal.push(part);
+    }
+    let real = globset::escape(led_to(&literal)?.to_str()?);
+    let rest: Vec<&str> = parts.collect();
+    Some(match rest.is_empty() {
+        true => real,
+        false => format!("{}/{}", real.trim_end_matches('/'), rest.join("/")),
+    })
+}
+
+/// The files a call of `tool` would show the contents of, by the paths its
+/// arguments name, and how far below each it reads: what `read`'s deny and
+/// ask rules are held against, since a file `read` may not open is not
+/// shown by another tool either ([`Policy::read_keeps`]).
+///
+/// `read` itself is not here: its own rules are its subject. `grep` shows
+/// the lines of what it searches.
+fn shown(tool: &str, subject: &Subject) -> Vec<(Spot, Reach)> {
+    match (tool, subject) {
+        (
+            "grep",
+            Subject::Walk {
+                start, led, reach, ..
+            },
+        ) => {
+            let spot = Spot {
+                written: start.clone(),
+                led: led.clone(),
+            };
+            vec![(spot, *reach)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Whether the absolute glob `glob` could match a path below the directory
 /// `dir`: at any depth (`deep`), or one of its entries. Both are read one
 /// path component at a time: a `**` component stands for any number of
@@ -1320,6 +1488,7 @@ fn glob_reaches(glob: &str, dir: &Path, deep: bool) -> bool {
     let fits = |part: &str, name: &str| {
         GlobBuilder::new(part)
             .literal_separator(true)
+            .case_insensitive(FOLD_CASE)
             .build()
             .map_or(true, |g| g.compile_matcher().is_match(name))
     };
@@ -3101,8 +3270,8 @@ mod tests {
         assert_eq!(walk(&p, "grep", Some("src/lib")), Allow);
     }
 
-    /// A file has nothing below it, and a link is read as it is written —
-    /// both as `read` has them.
+    /// A file has nothing below it, and a link leads where `read` has it
+    /// lead.
     #[test]
     fn a_walk_reads_files_and_links_as_read_does() {
         let dir = crate::testdir::root().join(format!("atelier-perm-walk-{}", std::process::id()));
@@ -3124,16 +3293,161 @@ mod tests {
         // One that is not there is taken for a directory.
         assert_eq!(decide(&p, "grep", "missing.txt"), Deny);
 
-        // Symlinks are not followed: a rule sees the path as written.
+        // A deny rule is about the file, by whatever name a call reaches
+        // it: through a link to the directory, or to the file.
         #[cfg(unix)]
         {
+            std::os::unix::fs::symlink(dir.join("real/key.pem"), dir.join("key")).unwrap();
             let p = policy(&[], &[], &["grep(real/**)", "read(real/**)"]);
             assert_eq!(decide(&p, "grep", "real"), Deny);
             assert_eq!(decide(&p, "read", "real/key.pem"), Deny);
-            assert_eq!(decide(&p, "grep", "link"), NoRule);
-            assert_eq!(decide(&p, "read", "link/key.pem"), NoRule);
+            assert_eq!(decide(&p, "read", "link/key.pem"), Deny);
+            assert_eq!(decide(&p, "read", "key"), Deny);
+            assert_eq!(decide(&p, "grep", "key"), Deny);
+            assert_eq!(decide(&p, "grep", "link"), Deny);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of this test's own with `real/key.pem`, `link` → `real`
+    /// and `key` → `real/key.pem`. Removed when dropped.
+    #[cfg(unix)]
+    struct Linked(PathBuf);
+
+    #[cfg(unix)]
+    impl Linked {
+        fn new(name: &str) -> Linked {
+            let dir =
+                std::env::temp_dir().join(format!("atelier-perm-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("real")).unwrap();
+            // As a session names its project: links resolved.
+            let dir = dir.canonicalize().unwrap();
+            std::fs::write(dir.join("real/key.pem"), "x").unwrap();
+            std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(dir.join("real/key.pem"), dir.join("key")).unwrap();
+            Linked(dir)
+        }
+
+        fn decide(&self, p: &Policy, tool: &str, path: &str) -> Decision {
+            p.decide(tool, &json!({ "path": path }), &self.0).decision
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A deny or an ask rule names a file, not a spelling of its path: a
+    /// symlink on the way to the file does not take the call past it, in
+    /// the call's path or in the rule's.
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_that_restricts_holds_where_a_symlink_leads() {
+        let dir = Linked::new("links");
+        let p = policy(&[], &["write(real/**)"], &["read(real/**)"]);
+        for path in ["real/key.pem", "link/key.pem", "key", "./link/../key"] {
+            assert_eq!(dir.decide(&p, "read", path), Deny, "{path}");
+            assert_eq!(dir.decide(&p, "write", path), Ask, "{path}");
+            // The other file tools have no rule here.
+            assert_eq!(dir.decide(&p, "edit", path), NoRule, "{path}");
+        }
+        // A file that is not there yet, in a directory reached by a link.
+        assert_eq!(dir.decide(&p, "read", "link/new.pem"), Deny);
+        assert_eq!(dir.decide(&p, "write", "link/sub/new.pem"), Ask);
+        assert_eq!(dir.decide(&p, "read", "other/new.pem"), NoRule);
+        // The absolute path, and the rule written with one.
+        let absolute = dir.0.join("link/key.pem").display().to_string();
+        assert_eq!(dir.decide(&p, "read", &absolute), Deny);
+        let rule = format!("read({}/real/**)", dir.0.display());
+        let p = policy(&[], &[], &[&rule]);
+        assert_eq!(dir.decide(&p, "read", "link/key.pem"), Deny);
+        // A rule that spells the path through the link names the same
+        // files: the directory, and the file the link `key` is.
+        let p = policy(&[], &[], &["read(link/**)"]);
+        assert_eq!(dir.decide(&p, "read", "real/key.pem"), Deny);
+        assert_eq!(dir.decide(&p, "read", "link/key.pem"), Deny);
+        assert_eq!(dir.decide(&p, "read", "key"), Deny);
+        let p = policy(&[], &[], &["read(./key)"]);
+        assert_eq!(dir.decide(&p, "read", "real/key.pem"), Deny);
+        assert_eq!(dir.decide(&p, "read", "link/key.pem"), Deny);
+        // The refusal names the rule as it is written.
+        let verdict = p.decide("read", &json!({"path": "link/key.pem"}), &dir.0);
+        assert_eq!(verdict.by.unwrap().rule, "read(./key)");
+        // A bare name is a name in any directory, and names no file but
+        // those called so: the link, not what it leads to by its own name.
+        let p = policy(&[], &[], &["read(key)"]);
+        assert_eq!(dir.decide(&p, "read", "key"), Deny);
+        assert_eq!(dir.decide(&p, "read", "real/key.pem"), NoRule);
+    }
+
+    /// An allow rule lets through what it spells and no more: where a link
+    /// leads is not what the user allowed, and is not allowed for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_rule_is_not_widened_by_a_symlink() {
+        let dir = Linked::new("allow");
+        let p = policy(&["write(real/**)", "grep(real/**)"], &[], &[]);
+        assert_eq!(dir.decide(&p, "write", "real/key.pem"), Allow);
+        assert_eq!(dir.decide(&p, "write", "link/key.pem"), NoRule);
+        assert_eq!(dir.decide(&p, "write", "key"), NoRule);
+        assert_eq!(dir.decide(&p, "grep", "real"), Allow);
+        assert_eq!(dir.decide(&p, "grep", "link"), NoRule);
+        let p = policy(&["write(link/**)"], &[], &[]);
+        assert_eq!(dir.decide(&p, "write", "link/key.pem"), Allow);
+        assert_eq!(dir.decide(&p, "write", "real/key.pem"), NoRule);
+        // And a deny rule holds over an allow rule that spells the path
+        // another way.
+        let p = policy(&["read(link/**)"], &[], &["read(real/**)"]);
+        assert_eq!(dir.decide(&p, "read", "link/key.pem"), Deny);
+    }
+
+    /// A search started through a link comes to paths the rules do not
+    /// spell: a rule that names the directory the link leads to refuses
+    /// the search, and one that names files below it has them left out.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_through_a_symlink_is_held_to_where_it_leads() {
+        let dir = Linked::new("search");
+        std::fs::write(dir.0.join("real/notes.txt"), "x").unwrap();
+        let grep = |p: &Policy, path: &str, runs: Runs| {
+            p.decide_as("grep", &json!({"pattern": "x", "path": path}), &dir.0, runs)
+        };
+        // The directory itself: refused, by either name.
+        let p = policy(&[], &[], &["read(real)"]);
+        for start in ["real", "link"] {
+            assert_eq!(grep(&p, start, Runs::Here).decision, Deny, "{start}");
+        }
+        // Files below it: the search runs and leaves them out, by either
+        // name — and is refused where nothing would leave them out.
+        let p = policy(&[], &[], &["read(real/*.pem)", "grep(real/*.pem)"]);
+        for start in ["real", "link"] {
+            assert_eq!(grep(&p, start, Runs::Here).decision, NoRule, "{start}");
+            assert_eq!(grep(&p, start, Runs::Elsewhere).decision, Deny, "{start}");
+            let args = json!({"pattern": "x", "path": start});
+            let screen = p.screen("grep", &args, &dir.0, Mode::AutoEdit).unwrap();
+            assert!(screen.hides(&dir.0.join(start).join("key.pem")), "{start}");
+            assert!(
+                !screen.hides(&dir.0.join(start).join("notes.txt")),
+                "{start}"
+            );
+            // The process of a subagent is handed the same screen.
+            let wired = screen::Screen::from_wire(&screen.wire()).unwrap();
+            assert!(wired.hides(&dir.0.join(start).join("key.pem")), "{start}");
+            assert!(
+                !wired.hides(&dir.0.join(start).join("notes.txt")),
+                "{start}"
+            );
+        }
+        // An ask rule of `read` that names where the link leads asks, and
+        // the yes covers the directory.
+        let p = policy(&[], &["read(real)"], &[]);
+        assert_eq!(grep(&p, "link", Runs::Here).decision, Ask);
+        let args = json!({"pattern": "x", "path": "link"});
+        assert!(p.screen("grep", &args, &dir.0, Mode::AutoEdit).is_none());
     }
 
     #[test]
