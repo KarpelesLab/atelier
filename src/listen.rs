@@ -40,7 +40,9 @@
 //! here or elsewhere). Its children then see their stdin end and leave on
 //! their own. What stays behind is harmless and cleaned up by the next
 //! listener: a socket file nobody answers on is removed, and a token file
-//! holds a token nothing accepts any more.
+//! holds a token nothing accepts any more — the next listener to write one
+//! removes those whose port nothing listens on ([`sweep_token_files`]), so
+//! listeners started on port 0 do not leave a file each.
 
 mod ws;
 
@@ -220,12 +222,14 @@ pub fn run(opts: Options, child_args: Vec<String>) -> Result<u8> {
             let given = token_from_env()?;
             let socket = TcpListener::bind(addr).with_context(|| format!("listening on {addr}"))?;
             let addr = socket.local_addr()?;
-            let (token, file) = match given {
-                Some(token) => (token, None),
+            // `_held`: the token file, open and locked for as long as this
+            // listener lives, which is what tells it from a dead one's.
+            let (token, file, _held) = match given {
+                Some(token) => (token, None, None),
                 None => {
                     let token = crate::oauth::random_b64url(32);
-                    let file = write_token_file(&token, addr.port())?;
-                    (token, Some(file))
+                    let (file, held) = write_token_file(&token, addr.port())?;
+                    (token, Some(file), Some(held))
                 }
             };
             announce(&json!({
@@ -298,10 +302,11 @@ fn token_from_env() -> Result<Option<String>> {
     Ok(Some(token.to_string()))
 }
 
-/// Write `token` where only the user can read it, and return the path:
+/// Write `token` where only the user can read it, and return the path —
 /// `serve-PORT.token` in atelier's runtime directory, so a client that
-/// knows the port can find it.
-fn write_token_file(token: &str, port: u16) -> Result<PathBuf> {
+/// knows the port can find it — with the file, locked: the listener keeps
+/// it for as long as it lives.
+fn write_token_file(token: &str, port: u16) -> Result<(PathBuf, std::fs::File)> {
     let dir = match crate::coord::runtime_dir() {
         Some(dir) => dir,
         // Per user on Windows; elsewhere HOME is all but always set.
@@ -315,6 +320,9 @@ fn write_token_file(token: &str, port: u16) -> Result<PathBuf> {
     builder
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
+    if let Some(listening) = listening_ports() {
+        sweep_token_files(&dir, &listening);
+    }
     let path = dir.join(format!("serve-{port}.token"));
     // Never written through what is there (a link, a file with other
     // permissions): removed, then created anew.
@@ -327,7 +335,57 @@ fn write_token_file(token: &str, port: u16) -> Result<PathBuf> {
         .open(&path)
         .with_context(|| format!("writing {}", path.display()))?;
     writeln!(file, "{token}").with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
+    // Not everywhere can a file be locked; the port still says it is ours.
+    let _ = file.try_lock();
+    Ok((path, file))
+}
+
+/// Remove the token files in `dir` of listeners that are gone. A listener
+/// is killed, never stopped, so it cannot remove its own. One that is still
+/// there has its port among `listening`, whatever version of atelier it is
+/// — and holds a lock on its file, which also tells of a listener whose
+/// ports this process cannot see (another network namespace sharing the
+/// directory). A file is removed only when both say nobody is there.
+fn sweep_token_files(dir: &std::path::Path, listening: &std::collections::HashSet<u16>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let port = name.to_str().and_then(|name| {
+            let port = name.strip_prefix("serve-")?.strip_suffix(".token")?;
+            port.parse::<u16>().ok()
+        });
+        let path = entry.path();
+        if port.is_none_or(|port| listening.contains(&port))
+            || !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        let held = std::fs::File::open(&path)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if !held {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The TCP ports something on this machine listens on, where the system
+/// says (Linux's `/proc/net/tcp`); `None` elsewhere, and then no token file
+/// is taken for a dead listener's.
+fn listening_ports() -> Option<std::collections::HashSet<u16>> {
+    let v4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    // Absent on a machine without IPv6.
+    let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    let ports = v4.lines().chain(v6.lines()).filter_map(|line| {
+        // `sl local_address rem_address st …`: the address as
+        // `<hex address>:<hex port>`, the state `0A` for a listener.
+        let mut fields = line.split_whitespace().skip(1);
+        let (local, _remote, state) = (fields.next()?, fields.next()?, fields.next()?);
+        let port = u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok()?;
+        (state == "0A").then_some(port)
+    });
+    Some(ports.collect())
 }
 
 /// Whether `presented` is the token, in time that says nothing of where
@@ -1009,6 +1067,63 @@ fn wait(child: &Mutex<Child>, patience: Duration) -> Option<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listener that was killed leaves its token file: the next one
+    /// removes it, and no other file.
+    #[test]
+    fn token_files_of_ports_nobody_listens_on_are_removed() {
+        let dir = crate::testdir::root().join("listen-token-sweep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listening = std::collections::HashSet::from([8123, 40000]);
+        let kept = [
+            "serve-8123.token",
+            "serve-40000.token",
+            // Not a token file of a port.
+            "serve-.token",
+            "serve-99999.token",
+            "serve-8124.token.bak",
+            "coordinator.sock",
+        ];
+        for name in kept.iter().chain(&["serve-8124.token", "serve-1.token"]) {
+            std::fs::write(dir.join(name), "t\n").unwrap();
+        }
+        // A directory by that name is not a file to remove.
+        std::fs::create_dir(dir.join("serve-7.token")).unwrap();
+        // A listener whose port cannot be seen from here holds its file.
+        std::fs::write(dir.join("serve-99.token"), "t\n").unwrap();
+        let held = std::fs::File::open(dir.join("serve-99.token")).unwrap();
+        held.try_lock().unwrap();
+        sweep_token_files(&dir, &listening);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected: Vec<String> = kept.iter().map(|name| name.to_string()).collect();
+        expected.extend(["serve-7.token".to_string(), "serve-99.token".to_string()]);
+        expected.sort();
+        assert_eq!(left, expected);
+        // Its listener gone, the file is like any other.
+        drop(held);
+        sweep_token_files(&dir, &listening);
+        assert!(!dir.join("serve-99.token").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A port is listened on from the moment it is bound to, which is
+    /// before a listener writes its token.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bound_port_is_among_those_listened_on() {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let ports = listening_ports().expect("this is Linux");
+        assert!(ports.contains(&port), "{port} not in {ports:?}");
+        if let Ok(v6) = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+            let port = v6.local_addr().unwrap().port();
+            assert!(listening_ports().unwrap().contains(&port));
+        }
+    }
 
     #[test]
     fn listen_takes_loopback_addresses_and_socket_paths_only() {
