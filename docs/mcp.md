@@ -597,6 +597,26 @@ batch from a server of any revision, on both transports, and never sends
 one: it has one request in flight per connection, so there is nothing to
 put in one.
 
+**Connections.** atelier speaks HTTP/1.1 to the server and keeps its
+connections: a call goes out on a connection an earlier one left, so a
+server reached over TLS costs a handshake when it is first used, not at
+every call. A connection is kept when the response on it has been read to
+its end:
+
+- a JSON body always is;
+- an event stream answering a call is read on once the call has its answer,
+  until the server ends it — which the protocol asks of a server once the
+  response is sent — for one second at most. The call does not wait for
+  that, and what else the stream brings is dealt with like the rest of it.
+
+A server that leaves such a stream open, that says `Connection: close`, or
+that does not say where a body ends, is connected to again for the next
+call. A kept connection that goes unused for about two minutes is closed,
+and one the server has closed in the meantime is replaced without the call
+failing: the request is sent again only if nothing of a response had
+arrived. The `GET` stream holds a connection of its own for as long as it
+lasts.
+
 **Timeouts.** A call that runs past `tool_timeout_secs` has its connection
 closed and is followed by `notifications/cancelled` (not waited for).
 
@@ -610,23 +630,19 @@ closed and is followed by `notifications/cancelled` (not waited for).
   and `prompts/list` is what is offered; a `nextCursor` is not followed.
 - Sending batches (see above), and cancelling a call other than by its
   timeout.
-- Reusing connections: each POST and each `GET` opens a connection of its
-  own (HTTP/1.1) and closes it when the response has been read, so a remote
-  server costs one TLS handshake per call. The HTTP client atelier uses
-  (`rsurl` 0.1.23) keeps connections alive only for a response it reads
-  whole before handing it over; a response read as it arrives is always
-  given a new connection, over HTTP/1.1 and HTTP/2 alike. And an MCP
-  response has to be read as it arrives: the server chooses, request by
-  request, between a JSON body and an event stream, may send requests of
-  its own on that stream which must be answered before the response comes,
-  and never ends the `GET` stream at all. Reuse waits for a client that can
-  take a connection from its pool for a streamed response and put it back
-  when the body has been read to its end.
+- HTTP/2, which would carry the `GET` stream and the calls on one
+  connection. The HTTP client atelier uses (`rsurl` 0.1.24) can do that,
+  but keeps such a connection for as long as the server does, with no limit
+  on idle time and no check that it is still alive: one that died unnoticed
+  — the network changed — would fail call after call until the operating
+  system gave up on it, minutes later.
 - The older HTTP+SSE transport of the `2024-11-05` revision (a `GET` that
   names a separate endpoint to POST to).
 
-None of this has been run against a remote MCP server yet: the tests play
-the server's part on a loopback port.
+Of all this, connecting, listing and calling a tool — with the connections
+kept from one to the next — have been run against one remote MCP server,
+over TLS, which answers on event streams. For the rest the tests play the
+server's part on a loopback port.
 
 ## Resources
 

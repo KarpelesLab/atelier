@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -261,6 +261,10 @@ pub(crate) struct HttpRequest {
     /// Header names lower-cased.
     pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
+    /// Which of the server's connections brought it: `1` for the first to
+    /// bring a request. Two requests with the same number came one after
+    /// the other on one connection.
+    pub(crate) connection: usize,
 }
 
 /// What a fake server answers.
@@ -291,7 +295,14 @@ impl HttpReply {
 
     /// Write the reply to `out`, which then has nothing more to say.
     pub(crate) fn send(&self, out: &mut TcpStream) {
-        write_reply(out, self);
+        write_reply(out, self, true);
+    }
+
+    /// Write the reply to `out` and leave the connection to the client for
+    /// its next request: for a server that keeps its connections
+    /// ([`FakeHttp::keeping`]).
+    pub(crate) fn send_keeping(&self, out: &mut TcpStream) {
+        write_reply(out, self, false);
     }
 }
 
@@ -309,21 +320,48 @@ impl HttpRequest {
 
 /// An SSE response a fake server writes event by event. It has no length:
 /// it ends when the handler returns and the connection closes, which is
-/// also what a stream that breaks looks like to the client.
-pub(crate) struct Sse<'a>(&'a mut TcpStream);
+/// also what a stream that breaks looks like to the client — or, written in
+/// chunks ([`Sse::chunked`]), when the server says so ([`Sse::end`]), the
+/// connection staying open.
+pub(crate) struct Sse<'a> {
+    out: &'a mut TcpStream,
+    chunked: bool,
+}
 
 impl<'a> Sse<'a> {
     /// Start the stream: the head, with `headers` after the content type.
     pub(crate) fn open(out: &'a mut TcpStream, headers: &[(&str, &str)]) -> Self {
+        Self::start(out, headers, false)
+    }
+
+    /// Start a stream that can end without the connection closing, for a
+    /// server that keeps its connections ([`FakeHttp::keeping`]).
+    pub(crate) fn chunked(out: &'a mut TcpStream, headers: &[(&str, &str)]) -> Self {
+        Self::start(out, headers, true)
+    }
+
+    fn start(out: &'a mut TcpStream, headers: &[(&str, &str)], chunked: bool) -> Self {
+        let framing = match chunked {
+            true => "Transfer-Encoding: chunked",
+            false => "Connection: close",
+        };
         let mut head =
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
-                .to_string();
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{framing}\r\n");
         for (k, v) in headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
-        let mut sse = Sse(out);
-        sse.raw(&format!("{head}\r\n"));
-        sse
+        head.push_str("\r\n");
+        // The head is not part of the body, so not in a chunk.
+        let _ = out.write_all(head.as_bytes());
+        let _ = out.flush();
+        Sse { out, chunked }
+    }
+
+    /// End a [`chunked`](Self::chunked) stream: the connection is the
+    /// client's again for its next request.
+    pub(crate) fn end(self) {
+        let _ = self.out.write_all(b"0\r\n\r\n");
+        let _ = self.out.flush();
     }
 
     /// One event carrying `message`, with an event id if `id` is given.
@@ -335,18 +373,27 @@ impl<'a> Sse<'a> {
     /// Anything else, as written: a `retry:` line, a comment, an event
     /// without data.
     pub(crate) fn raw(&mut self, text: &str) {
+        let bytes = match self.chunked {
+            true => format!("{:x}\r\n{text}\r\n", text.len()),
+            false => text.to_string(),
+        };
         // The client may have gone (a timeout test): nothing to do then.
-        let _ = self.0.write_all(text.as_bytes());
-        let _ = self.0.flush();
+        let _ = self.out.write_all(bytes.as_bytes());
+        let _ = self.out.flush();
     }
 }
 
 /// An HTTP/1.1 server on a loopback port, answering every request through
-/// one closure — each on a thread of its own, so a handler that sleeps (a
-/// slow server) doesn't hold up the next request. Stops when dropped.
+/// one closure — each connection on a thread of its own, so a handler that
+/// sleeps (a slow server) doesn't hold up the next request. Stops when
+/// dropped.
 pub(crate) struct FakeHttp {
     pub(crate) addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    /// How many connections have brought a request.
+    connections: Arc<AtomicUsize>,
+    /// The connections of a server that keeps them, to close when it stops.
+    kept: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl FakeHttp {
@@ -363,10 +410,33 @@ impl FakeHttp {
     pub(crate) fn raw(
         handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
     ) -> Self {
+        Self::start(false, handler)
+    }
+
+    /// A server that keeps its connections: when the handler returns, the
+    /// next request is read from the same connection, until the client or
+    /// the handler closes it. The handler leaves the connection in a state
+    /// to carry on with: a reply with its length
+    /// ([`HttpReply::send_keeping`]), or a stream that says where it ends
+    /// ([`Sse::chunked`], [`Sse::end`]).
+    pub(crate) fn keeping(
+        handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(true, handler)
+    }
+
+    fn start(
+        keep: bool,
+        handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        let kept: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let held = kept.clone();
         let handler = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -374,15 +444,39 @@ impl FakeHttp {
                     break;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let handler = handler.clone();
+                let (handler, counted) = (handler.clone(), counted.clone());
+                if keep && let Ok(ours) = stream.try_clone() {
+                    held.lock().unwrap().push(ours);
+                }
                 thread::spawn(move || {
-                    if let Some(request) = read_request(&mut stream) {
+                    let Ok(input) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut input = BufReader::new(input);
+                    let mut number = None;
+                    while let Some(mut request) = read_request(&mut input) {
+                        let first = || counted.fetch_add(1, Ordering::SeqCst) + 1;
+                        request.connection = *number.get_or_insert_with(first);
                         handler(&request, &mut stream);
+                        if !keep {
+                            break;
+                        }
                     }
                 });
             }
         });
-        Self { addr, stop }
+        Self {
+            addr,
+            stop,
+            connections,
+            kept,
+        }
+    }
+
+    /// How many connections have brought a request so far: what tells a
+    /// client that uses a connection again from one that opens another.
+    pub(crate) fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// An MCP server over Streamable HTTP: JSON-RPC requests go to
@@ -404,6 +498,13 @@ impl Drop for FakeHttp {
         self.stop.store(true, Ordering::SeqCst);
         // Wake the accept loop so it sees the flag.
         let _ = TcpStream::connect(self.addr);
+        // A server that stops closes the connections it kept. The client
+        // may be keeping them too, in a pool the whole test process shares:
+        // left open, one would still be answered by this server's handler
+        // if a later test's server were given the same port.
+        for connection in self.kept.lock().unwrap().drain(..) {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -431,9 +532,9 @@ pub(crate) fn mcp_reply(request: &HttpRequest, handler: &Handler) -> HttpReply {
 }
 
 /// Read one request: the head, then exactly `Content-Length` body bytes.
-/// `None` for a connection that sent nothing (the wake-up on drop).
-fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
+/// `None` for a connection that has nothing (more) to say: the wake-up on
+/// drop, a client that closed it.
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<HttpRequest> {
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut words = line.split_whitespace();
@@ -463,15 +564,20 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         target,
         headers,
         body,
+        // The caller's to say.
+        connection: 0,
     })
 }
 
-fn write_reply(stream: &mut TcpStream, reply: &HttpReply) {
+fn write_reply(stream: &mut TcpStream, reply: &HttpReply, close: bool) {
     let mut head = format!(
-        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} X\r\nContent-Length: {}\r\n",
         reply.status,
         reply.body.len()
     );
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
     for (k, v) in &reply.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }

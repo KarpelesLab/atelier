@@ -1029,6 +1029,12 @@ fn send_reader_retrying(
             // Fresh connection per request: reusing a pooled keep-alive
             // connection here can surface a spurious EAGAIN on the next send.
             .header("connection", "close")
+            // Over HTTP/1.1, where that header means something. Left to
+            // choose, `rsurl` (from 0.1.24) puts a streamed response on a
+            // shared HTTP/2 connection when the server offers one, which it
+            // keeps for as long as the server does: one that died unnoticed
+            // would fail request after request until the system gave up on it.
+            .http11_only()
             .body(body.to_vec());
         for (name, value) in headers {
             req = req.header(name, value);

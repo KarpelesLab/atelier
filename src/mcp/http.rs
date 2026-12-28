@@ -91,7 +91,43 @@
 //! a response that never starts, one that trickles. A request given up on
 //! has its connection shut and, unless it was `initialize`, is followed by
 //! `notifications/cancelled`. Nothing needs resetting afterwards: each
-//! message is its own HTTP exchange, so the next call starts clean.
+//! message is its own HTTP exchange, and a connection that was shut is not
+//! one the next exchange can be given, so the next call starts clean.
+//!
+//! # Connections
+//!
+//! Exchanges go over HTTP/1.1 and share connections: [`rsurl`] (0.1.24 and
+//! later) takes one from its keep-alive pool for the server's address and
+//! puts it back when the response has been read to the end the server gave
+//! it — its `Content-Length`, its last chunk — so a server reached over TLS
+//! costs a handshake when it is first used, not at every call. One that has
+//! sat unused for about two minutes is closed instead of used again, and
+//! one the server turns out to have closed meanwhile is replaced, the
+//! request being sent again only if nothing of a response had arrived.
+//!
+//! What that asks of this module is to read each response to its end:
+//!
+//! - a JSON body is read whole anyway;
+//! - a body that is not wanted — the answer to a notification, a refusal —
+//!   is read if the server said how long it is and that is short
+//!   ([`spare`]);
+//! - a stream that has given the response it was read for is read on
+//!   ([`Link::finish`]) until the server ends it, as it should then, for
+//!   [`LINGER`] at most and after the response has been handed over, so
+//!   the caller does not wait for it. What else it brings is dealt with
+//!   like the rest of the stream.
+//!
+//! A response left unfinished — a stream the server keeps open, a request
+//! given up on — has its connection closed, as does one whose end is the
+//! connection's (`Connection: close`, no length). The `GET` stream holds a
+//! connection for as long as it lasts.
+//!
+//! HTTP/2 is not asked for, although `rsurl` could put the `GET` stream and
+//! the POSTs on one connection: it keeps such a connection for as long as
+//! the server does, without a limit on idle time or a check that it is
+//! still alive, and re-sends only requests that are safe to repeat when a
+//! kept connection fails. One that died unnoticed — the network changed —
+//! would fail every call until the system gave up on it, minutes later.
 //!
 //! # What is not covered
 //!
@@ -99,21 +135,7 @@
 //!   and roots are refused, and their capabilities not declared.
 //! - Progress: `notifications/progress` is read and dropped (`live.rs` says
 //!   what is done with the other notifications).
-//! - Connection reuse: every exchange opens its own connection (HTTP/1.1)
-//!   and says `Connection: close`. `rsurl` 0.1.23 pools connections — its
-//!   HTTP/1.1 keep-alive pool and its HTTP/2 one — only behind
-//!   `Request::send`, which returns once the whole body is in memory. What
-//!   hands a body over as it arrives (`send_reader`, used here, and
-//!   `send_streaming` / `send_download`, over HTTP/1.1 and HTTP/2) dials for
-//!   each request and has nowhere to return the connection to. A response
-//!   here must be read as it arrives: whether it is JSON or a stream is the
-//!   server's choice per request, a stream may carry requests to answer
-//!   before the response, and the `GET` stream has no end. Using `send` for
-//!   the few exchanges that cannot stream (a notification, the `DELETE`)
-//!   would pool connections no tool call could use. What is missing is a
-//!   streamed response on a pooled connection, given back when the body has
-//!   been read to its end — or concurrent streams on one HTTP/2 connection,
-//!   which would carry the `GET` stream and the POSTs together.
+//! - HTTP/2 (see above).
 
 use std::io::{BufRead, BufReader, Read};
 use std::sync::mpsc::channel;
@@ -160,6 +182,17 @@ const LISTEN_ATTEMPTS: u32 = 5;
 
 /// The most bytes of one SSE line or one JSON body that are read.
 const MAX_MESSAGE_BYTES: u64 = 64 << 20;
+
+/// How long a stream that has given its response is still read for the
+/// server to end it, which is what leaves its connection to the next
+/// request (see the module docs).
+const LINGER: Duration = Duration::from_secs(1);
+
+/// The longest body nobody wants that is still read, for the same reason.
+const SPARE_BYTES: u64 = 64 << 10;
+
+/// A stream being read event by event.
+type Events = BufReader<rsurl::BodyReader>;
 
 /// Configuration for one Streamable-HTTP MCP server.
 pub struct HttpServer {
@@ -269,8 +302,17 @@ impl HttpConn {
         let (tx, rx) = channel();
         let (link, theirs, patience) = (self.link.clone(), stop.clone(), self.timeout);
         thread::spawn(move || {
+            let (outcome, rest) = match link.post(&msg, want.as_ref(), patience, &theirs) {
+                Ok((answer, rest)) => (Ok(answer), rest),
+                Err(e) => (Err(e), None),
+            };
             // Nobody is listening any more if the caller gave up.
-            let _ = tx.send(link.post(&msg, want.as_ref(), patience, &theirs));
+            let _ = tx.send(outcome);
+            // The caller has its answer: what the stream it came on still
+            // has to say is this thread's to read.
+            if let Some(rest) = rest {
+                link.finish(rest, &theirs);
+            }
         });
         match rx.recv_timeout(self.timeout) {
             Ok(outcome) => outcome,
@@ -280,7 +322,7 @@ impl HttpConn {
                     // Not waited for: the server may be past hearing it.
                     let link = self.link.clone();
                     thread::spawn(move || {
-                        link.post(&cancel, None, ASIDE_TIMEOUT, &Stop::default())
+                        let _ = link.post(&cancel, None, ASIDE_TIMEOUT, &Stop::default());
                     });
                 }
                 bail!(
@@ -428,7 +470,9 @@ impl Drop for HttpConn {
                 last_event_id: None,
                 patience: GOODBYE_TIMEOUT,
             };
-            let _ = link.open(&delete, &theirs);
+            if let Ok(resp) = link.open(&delete, &theirs) {
+                spare(resp);
+            }
             let _ = tx.send(());
         });
         if rx.recv_timeout(GOODBYE_TIMEOUT).is_err() {
@@ -558,6 +602,7 @@ impl Link {
             if let Some(refused) = &token
                 && let Some(fresh) = oauth::refresh(store, &self.url, refused)?
             {
+                spare(resp);
                 resp = self.send(out, Some(&fresh), stop)?;
             }
             if resp.status() == 401 {
@@ -581,9 +626,11 @@ impl Link {
             .connect_timeout(out.patience)
             .read_timeout(Some(out.patience))
             .cancel_token(stop.cancel.clone())
+            // On a connection kept from one exchange to the next (see the
+            // module docs for why not HTTP/2).
+            .http11_only()
             // The body is read as it comes off the wire, undecoded.
-            .header("accept-encoding", "identity")
-            .header("connection", "close");
+            .header("accept-encoding", "identity");
         req = match out.body {
             Some(body) => req
                 .header("content-type", "application/json")
@@ -613,14 +660,15 @@ impl Link {
 
     /// POST `msg`. For a request — `want` is its id — the response to it is
     /// returned, wherever the server put it: the body, a stream, or a
-    /// stream taken up again after it broke.
+    /// stream taken up again after it broke. With a response that came on a
+    /// stream comes the stream, for [`Self::finish`].
     fn post(
         &self,
         msg: &Value,
         want: Option<&Value>,
         patience: Duration,
         stop: &Stop,
-    ) -> Result<Option<Value>> {
+    ) -> Result<(Option<Value>, Option<Events>)> {
         let body = serde_json::to_vec(msg).context("encoding JSON-RPC message")?;
         let in_session = self.session().id.is_some();
         let post = Outgoing {
@@ -632,6 +680,7 @@ impl Link {
         let mut resp = self.open(&post, stop)?;
         let status = resp.status();
         if status == 404 && in_session {
+            spare(resp);
             return Err(anyhow!(SessionGone));
         }
         if !(200..300).contains(&status) {
@@ -647,15 +696,25 @@ impl Link {
             self.session().id = Some(id.to_string());
         }
         let Some(want) = want else {
-            return Ok(None);
+            // Not read for what it says: a compliant server says nothing.
+            spare(resp);
+            return Ok((None, None));
         };
 
         if is_event_stream(&resp) {
             let mut cursor = Cursor::default();
-            return match self.read_stream(resp, Some(want), &mut cursor, stop) {
-                Some(answer) => Ok(Some(answer)),
-                None => self.resume(want, cursor, patience, stop).map(Some),
+            let mut events = BufReader::new(resp);
+            let (answer, rest) = match self.read_stream(&mut events, Some(want), &mut cursor, stop)
+            {
+                Some(answer) => (answer, events),
+                None => {
+                    // The stream is over: its connection is not kept while
+                    // another is asked for the rest.
+                    drop(events);
+                    self.resume(want, cursor, patience, stop)?
+                }
             };
+            return Ok((Some(answer), Some(rest)));
         }
         // Anything else is taken for JSON — most servers that don't stream
         // just answer `application/json`, but a missing or odd content type
@@ -665,26 +724,44 @@ impl Link {
             serde_json::from_slice(&said).context("parsing JSON-RPC response body")?;
         match payload {
             Value::Array(_) => match self.incoming(&payload, Some(want), stop) {
-                Some(answer) => Ok(Some(answer)),
+                Some(answer) => Ok((Some(answer), None)),
                 None => bail!("no JSON-RPC response with id {want} in the server's batch"),
             },
-            single => Ok(Some(single)),
+            single => Ok((Some(single), None)),
         }
     }
 
-    /// Read the SSE stream `body` until the response whose id is `want`
+    /// Read `rest`, a stream that has given the response it was read for,
+    /// until the server ends it — it should, there — and deal with what
+    /// else it brings: a connection whose response was read to its end is
+    /// kept for the next request (see the module docs). A server that
+    /// leaves the stream open has it closed after [`LINGER`].
+    fn finish(&self, mut rest: Events, stop: &Arc<Stop>) {
+        let ended = Arc::new(Stop::default());
+        let (wait, theirs) = (ended.clone(), stop.clone());
+        // Reading cannot be given a time of its own, so the time is kept
+        // here, and the stream is shut when it is up.
+        thread::spawn(move || {
+            if wait.pause(LINGER) {
+                theirs.stop();
+            }
+        });
+        self.read_stream(&mut rest, None, &mut Cursor::default(), stop);
+        ended.stop();
+    }
+
+    /// Read the SSE stream `lines` until the response whose id is `want`
     /// arrives, which is returned, or until the stream ends — by its end, by
     /// an error, or by `stop` — which is `None`. Everything else that
     /// arrives is dealt with ([`Self::incoming`]), and `cursor` kept up to
     /// date for whoever reopens the stream.
     fn read_stream(
         &self,
-        body: impl Read,
+        lines: &mut impl BufRead,
         want: Option<&Value>,
         cursor: &mut Cursor,
         stop: &Stop,
     ) -> Option<Value> {
-        let mut lines = BufReader::new(body);
         let mut parser = SseParser::default();
         let mut line = Vec::new();
         loop {
@@ -742,15 +819,16 @@ impl Link {
 
     /// Take up the stream that was answering a POST and ended before the
     /// response whose id is `want`: `GET` with the last event id, as often
-    /// as it takes (see the module docs). Ends with the response, with a
-    /// server that will not resume the stream, or with `stop`.
+    /// as it takes (see the module docs). Ends with the response and the
+    /// stream that brought it, with a server that will not resume the
+    /// stream, or with `stop`.
     fn resume(
         &self,
         want: &Value,
         mut cursor: Cursor,
         patience: Duration,
         stop: &Stop,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Events)> {
         let ended = format!("the response stream ended before the response with id {want}");
         // Attempts in a row that brought no event.
         let mut idle = 0;
@@ -770,17 +848,23 @@ impl Link {
             };
             match self.open(&get, stop) {
                 Ok(resp) if is_event_stream(&resp) => {
-                    if let Some(answer) = self.read_stream(resp, Some(want), &mut cursor, stop) {
-                        return Ok(answer);
+                    let mut events = BufReader::new(resp);
+                    let answer = self.read_stream(&mut events, Some(want), &mut cursor, stop);
+                    if let Some(answer) = answer {
+                        return Ok((answer, events));
                     }
                 }
-                Ok(resp) if !is_passing(resp.status()) => bail!(
-                    "{ended}, and the server would not resume it (HTTP {})",
-                    resp.status()
-                ),
+                Ok(resp) => {
+                    let status = resp.status();
+                    spare(resp);
+                    if !is_passing(status) {
+                        bail!("{ended}, and the server would not resume it (HTTP {status})");
+                    }
+                    // Busy: try again while there is time.
+                }
                 Err(e) if e.downcast_ref::<LoginRequired>().is_some() => return Err(e),
-                // Not reached, or busy: try again while there is time.
-                Ok(_) | Err(_) => {}
+                // Not reached: try again while there is time.
+                Err(_) => {}
             }
             idle = if cursor.events > before { 0 } else { idle + 1 };
         }
@@ -805,13 +889,19 @@ impl Link {
             match self.open(&get, stop) {
                 Ok(resp) if is_event_stream(&resp) => {
                     opened = true;
-                    self.read_stream(resp, None, &mut cursor, stop);
+                    self.read_stream(&mut BufReader::new(resp), None, &mut cursor, stop);
                 }
-                // `405`: the server offers no stream. So does any other
-                // answer that is not one, unless it is a passing failure.
-                Ok(resp) if !is_passing(resp.status()) => return,
+                Ok(resp) => {
+                    let status = resp.status();
+                    spare(resp);
+                    // `405`: the server offers no stream. So does any other
+                    // answer that is not one, unless it is a passing failure.
+                    if !is_passing(status) {
+                        return;
+                    }
+                }
                 Err(e) if e.downcast_ref::<LoginRequired>().is_some() => return,
-                Ok(_) | Err(_) => {}
+                Err(_) => {}
             }
             idle = if cursor.events > before { 0 } else { idle + 1 };
             if !opened && idle >= LISTEN_ATTEMPTS {
@@ -834,6 +924,18 @@ fn is_event_stream(resp: &rsurl::BodyReader) -> bool {
 /// Whether `status` is a failure that may be gone at the next attempt.
 fn is_passing(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
+}
+
+/// Read the body of a response that is not wanted, if the server said how
+/// long it is and that is short: a connection whose response was read to
+/// its end is kept for the next request, any other is closed (see the module
+/// docs). A body of unknown length is not read — it may have no end.
+fn spare(mut resp: rsurl::BodyReader) {
+    let length = resp.header("content-length");
+    let length = length.and_then(|n| n.trim().parse::<u64>().ok());
+    if length.is_some_and(|n| n <= SPARE_BYTES) {
+        let _ = std::io::copy(&mut resp, &mut std::io::sink());
+    }
 }
 
 /// The whole of a body, up to [`MAX_MESSAGE_BYTES`].
@@ -984,6 +1086,38 @@ mod tests {
             handler(request, out);
         });
         (fake, log)
+    }
+
+    /// Like [`recording`], for a server that keeps its connections
+    /// ([`FakeHttp::keeping`]).
+    fn keeping(
+        handler: impl Fn(&HttpRequest, &mut TcpStream) + Send + Sync + 'static,
+    ) -> (FakeHttp, Log) {
+        let log = Log::default();
+        let seen = log.clone();
+        let fake = FakeHttp::keeping(move |request, out| {
+            seen.lock().unwrap().push(request.clone());
+            handler(request, out);
+        });
+        (fake, log)
+    }
+
+    /// The connections that brought the tool calls received so far, in the
+    /// order the calls came.
+    fn calls_came_on(log: &Log) -> Vec<usize> {
+        let log = log.lock().unwrap();
+        let calls = log.iter().filter(|r| r.message()["method"] == "tools/call");
+        calls.map(|r| r.connection).collect()
+    }
+
+    /// Connect to `fake` and wait until the `GET` asking for its stream has
+    /// arrived: from then on no connection is opened but for a call.
+    fn connected(fake: &FakeHttp, log: &Log) -> Vec<Box<dyn Tool>> {
+        let tools = connect_http(&server_at(fake)).unwrap().tools;
+        eventually("the GET for the server's stream", || {
+            !received(log, "GET").is_empty()
+        });
+        tools
     }
 
     /// What a server with one tool, `echo`, answers to `request` when it
@@ -1168,6 +1302,11 @@ mod tests {
             "user: Hello, http world!"
         );
 
+        // The stream is asked for on a thread of its own, which may not
+        // have got that far yet.
+        eventually("the GET for the server's stream", || {
+            !received(&log, "GET").is_empty()
+        });
         // Dropping the last tool ends the session, and waits for the
         // server to have heard.
         drop(tools);
@@ -1451,7 +1590,7 @@ mod tests {
             )
             .send(out)
         });
-        let tools = connect_http(&server_at(&fake)).unwrap().tools;
+        let tools = connected(&fake, &log);
         let err = format!("{:#}", call_tool(&tools, "cut", json!({})).unwrap_err());
         assert!(err.contains("the response stream ended before"), "{err}");
         assert!(err.contains("without an event id"), "{err}");
@@ -1948,5 +2087,133 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1_500));
         assert!(format!("{err:#}").contains("no answer from the MCP HTTP server within"));
         assert_eq!(call("mcp__fake__fast").unwrap(), "called \"fast\"");
+    }
+
+    #[test]
+    fn a_server_that_keeps_its_connections_is_not_connected_to_again_for_each_call() {
+        let (fake, log) = keeping(|request, out| plainly(request, None).send_keeping(out));
+        let tools = connected(&fake, &log);
+        // One connection carried the handshake and the lists. The `GET`
+        // found it busy or took it, and one more was opened for whichever of
+        // the two came second.
+        let before = fake.connections();
+        assert!(before <= 2, "{before} connections for the handshake");
+        for _ in 0..5 {
+            assert_eq!(
+                call_tool(&tools, "echo", json!({})).unwrap(),
+                "called \"echo\""
+            );
+        }
+        assert_eq!(fake.connections(), before);
+    }
+
+    #[test]
+    fn a_response_that_came_on_a_stream_leaves_its_connection_to_a_later_call() {
+        let (fake, log) = keeping(|request, out| {
+            if request.message()["method"] != "tools/call" {
+                return plainly(request, None).send_keeping(out);
+            }
+            let mut stream = Sse::chunked(out, &[]);
+            stream.event(None, &result_for(request, said("streamed")));
+            // The end comes on its own, after the response: the client has
+            // to have read on for it.
+            thread::sleep(Duration::from_millis(20));
+            stream.end();
+        });
+        let tools = connected(&fake, &log);
+        // The stream is read to its end once the call has its answer, so a
+        // call made at once may come too early for the connection. One made
+        // later does not: it comes on a connection that brought a call
+        // before, which one that was closed after its response never does.
+        eventually("a call on a connection that brought one before", || {
+            assert_eq!(call_tool(&tools, "echo", json!({})).unwrap(), "streamed");
+            let mut came_on = calls_came_on(&log);
+            let calls = came_on.len();
+            came_on.sort_unstable();
+            came_on.dedup();
+            came_on.len() < calls
+        });
+    }
+
+    #[test]
+    fn a_stream_the_server_leaves_open_after_the_response_holds_nothing_up_and_is_closed() {
+        let (closed, was_closed) = channel();
+        let closed = Mutex::new(closed);
+        let (fake, log) = keeping(move |request, out| {
+            if request.message()["method"] != "tools/call" {
+                return plainly(request, None).send_keeping(out);
+            }
+            let started = Instant::now();
+            let mut stream = Sse::chunked(out, &[]);
+            stream.event(None, &result_for(request, said("streamed")));
+            // No end: the server waits for the client to go.
+            let gone = out.read(&mut [0u8; 1]);
+            assert!(matches!(gone, Ok(0) | Err(_)), "{gone:?}");
+            let _ = closed.lock().unwrap().send(started.elapsed());
+        });
+        let tools = connected(&fake, &log);
+        assert_eq!(call_tool(&tools, "echo", json!({})).unwrap(), "streamed");
+        // The call had its answer while the stream was still open...
+        assert!(was_closed.try_recv().is_err());
+        // ...which it is for a while, and no longer.
+        let open_for = was_closed.recv_timeout(Duration::from_secs(10));
+        assert!(open_for.expect("the stream to be closed") >= LINGER);
+        // A connection closed that way is not one a call is given.
+        assert_eq!(call_tool(&tools, "echo", json!({})).unwrap(), "streamed");
+        let came_on = calls_came_on(&log);
+        assert_ne!(came_on[0], came_on[1], "{came_on:?}");
+    }
+
+    #[test]
+    fn a_connection_the_server_closed_meanwhile_is_replaced_and_the_call_sent_once() {
+        let (fake, log) = keeping(|request, out| {
+            plainly(request, None).send_keeping(out);
+            if request.message()["method"] == "tools/call" {
+                // Answered, and closed: what a server does with a
+                // connection it has kept for long enough.
+                let _ = out.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let tools = connected(&fake, &log);
+        // Three calls find at most two connections left from connecting, so
+        // one of them at least is given a connection the server has closed.
+        for _ in 0..3 {
+            assert_eq!(
+                call_tool(&tools, "echo", json!({})).unwrap(),
+                "called \"echo\""
+            );
+        }
+        let mut came_on = calls_came_on(&log);
+        assert_eq!(came_on.len(), 3, "each call reached the server once");
+        came_on.dedup();
+        assert_eq!(came_on.len(), 3, "and none on a closed connection");
+    }
+
+    #[test]
+    fn a_call_given_up_on_does_not_leave_its_answer_to_the_next_one() {
+        let (fake, log) = keeping(|request, out| {
+            let msg = request.message();
+            if msg["method"] == "tools/call" && msg["params"]["name"] == "slow" {
+                thread::sleep(Duration::from_millis(400));
+            }
+            let tools = tools_only(json!([{ "name": "slow" }, { "name": "fast" }]));
+            mcp_reply(request, &tools).send_keeping(out);
+        });
+        let tools = connect_http(&server(&fake, 5_000, 100)).unwrap().tools;
+        let err = call_tool(&tools, "slow", json!({})).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("no answer from the MCP HTTP server"), "{err}");
+        // The server answers the slow call while these are made. A call
+        // given the connection it does that on would take that answer for
+        // its own.
+        let slow_came_on = calls_came_on(&log)[0];
+        for _ in 0..6 {
+            assert_eq!(
+                call_tool(&tools, "fast", json!({})).unwrap(),
+                "called \"fast\""
+            );
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(!calls_came_on(&log)[1..].contains(&slow_came_on));
     }
 }

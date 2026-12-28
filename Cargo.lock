@@ -1175,9 +1175,9 @@ dependencies = [
 
 [[package]]
 name = "rsurl"
-version = "0.1.23"
+version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
+checksum = "9bb8fb2397d85057c97342596efe80e9fd98394677eb9e6067c3a09769e4bc76"
 dependencies = [
  "compcol 0.8.3",
  "futures-channel",
