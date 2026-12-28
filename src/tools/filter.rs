@@ -407,7 +407,7 @@ fn grep_parameters(args: &[String]) -> Option<String> {
                         });
                         break;
                     }
-                    'A' | 'B' | 'C' => {
+                    'A'..='C' => {
                         let glued = &flags[at + 1..];
                         let lines = if glued.is_empty() {
                             args.next()?.as_str()
