@@ -61,6 +61,17 @@ pub const WORKTREES: &str = "worktrees";
 /// Where a project kept atelier's state before it moved here.
 pub const LEGACY: &str = ".atelier";
 
+/// User data shared by projects (global memory and the optional Git vault).
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    let abs = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = abs("XDG_DATA_HOME").or_else(|| abs("HOME").map(|h| h.join(".local/share")))?;
+    Some(base.join("atelier"))
+}
+
 /// The longest slug, in bytes: file names stop at 255 on most file
 /// systems, and a name beside it (a temporary one) needs room too.
 const MAX_SLUG_BYTES: usize = 200;

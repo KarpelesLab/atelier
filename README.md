@@ -32,6 +32,10 @@ project layout) — from a deliberately small terminal interface.
   who calls it, what is in this file" from the project's language server
   when one is installed (rust-analyzer, gopls, …) and from the text when
   not — saying which. See [Tools](docs/tools.md#symbols).
+- **Optional [Brainmaxxing vault](docs/brain.md).** Set `[brain] repo` in
+  your user settings to share Markdown notes across projects and machines.
+  Atelier pulls the vault, shows the agent its index, and pushes note
+  changes. Use `/brain reflect` to capture lessons from a conversation.
 - **Delegate edits in Git projects.** Atelier defaults to
   [Azusa workers](docs/workers.md) in Git checkouts. Inspect locally,
   run independent jobs in parallel, and test in offline guests. Open
@@ -149,6 +153,7 @@ first conversation, the REPL/TUI fallback).
 | [Configuration](docs/configuration.md) | Env vars reference + `atelier.toml` (`[[mcp]]`, `[[mcp_http]]`, `[permissions]`, `[defaults]`, `[review]`, `[[diagnostics]]`, `[search]`, `[[hooks]]`, `[goals]`, `[sandbox]`, `[instructions]`), named providers, a model per role, effort/sampling variants, the usage log, [session budgets](docs/configuration.md#session-spending-limit) and `atelier stats`, instruction files (`AGENTS.md`), the `/config` settings screen |
 | [Tools](docs/tools.md) | Every built-in tool's parameters and behavior |
 | [Memory](docs/memory.md) | What the agent remembers between sessions: the `memory` tool, where notes are kept, `/memory` |
+| [Brainmaxxing](docs/brain.md) | Connect a private Git vault, sync notes and use `/brain` workflows |
 | [Custom commands](docs/commands.md) | Your own slash commands as Markdown files: `.atelier/commands/`, `$ARGUMENTS`/`$1`, `` !`command` `` output |
 | [Plugins](docs/plugins.md) | Manage Codex and Claude Code marketplaces, install native skills, commands and agents, and enable plugin hooks and MCP servers |
 | [Skills](docs/skills.md) | `SKILL.md` directories the agent loads on demand: `.atelier/skills/` (also `.claude/skills/`, `.agents/skills/`), the `skill` tool, `/skills` |

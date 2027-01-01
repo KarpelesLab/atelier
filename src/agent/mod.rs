@@ -465,6 +465,14 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("/memory forget <name>", "delete one memory"),
     (
+        "/brain [sync]",
+        "show or sync your Git-backed Brainmaxxing vault",
+    ),
+    (
+        "/brain <workflow> [focus]",
+        "reflect, meditate, ruminate, plan or review",
+    ),
+    (
         "/skills",
         "list the skills the agent can load, and where they are",
     ),
@@ -582,6 +590,22 @@ pub fn dispatch(session: &mut Session, line: &str, ui: &mut dyn Ui) -> Dispatch 
             prompt.chars().count()
         ));
         return Dispatch::Expanded(prompt.into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("/brain")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let Some(brain) = session.brain.as_mut() else {
+            ui.info(
+                "Set [brain] repo in your user atelier.toml and restart to enable Brainmaxxing.",
+            );
+            return Dispatch::Handled;
+        };
+        match brain.command(&session.root, session.mode, rest.trim(), ui) {
+            Ok(Some(prompt)) => return Dispatch::Expanded(prompt.into()),
+            Ok(None) => {}
+            Err(e) => ui.info(&format!("/brain: {e:#}")),
+        }
+        return Dispatch::Handled;
     }
     // File-defined commands take their arguments as typed (prose, where an
     // apostrophe is not a quote), so they are looked up before the line is
@@ -1178,6 +1202,7 @@ pub struct Session {
     /// Only app-owned sessions alter their tool sets on mode changes.
     /// Library and MCP callers supply a potentially restricted registry.
     project_tools: bool,
+    brain: Option<crate::brain::Brain>,
     /// Prompt+completion tokens of the most recent request (the live context
     /// size), and the cumulative completion tokens generated this session.
     usage_ctx: u32,
@@ -1367,6 +1392,7 @@ impl Session {
             user,
             mode,
             project_tools: false,
+            brain: None,
             usage_ctx: 0,
             usage_out: 0,
             steps: 0,
@@ -1631,6 +1657,11 @@ impl Session {
     }
     pub(crate) fn start_project_tools(&mut self, mode: Option<Mode>) {
         self.project_tools = true;
+        self.brain = crate::brain::Brain::install(&self.user, &mut self.tools, &mut self.context)
+            .unwrap_or_else(|e| {
+                eprintln!("warning: brain disabled: {e:#}");
+                None
+            });
         let mode = mode.unwrap_or_else(|| Mode::for_project(&self.layered().defaults, &self.root));
         self.set_mode(mode);
     }
@@ -2443,6 +2474,9 @@ impl Session {
         let own = self.child.is_none() && self.standalone.is_none();
         if own {
             crate::own::turn(true);
+            if let Some(brain) = &mut self.brain {
+                brain.refresh(self.mode, false, ui);
+            }
         }
         let point = (own && !self.unsaved).then(|| self.begin_point());
         self.stop = None;

@@ -22,6 +22,7 @@ pub mod agent;
 pub mod agents;
 pub mod app;
 pub mod auth;
+mod brain;
 pub mod claude;
 pub mod cli;
 mod cli_bridge;

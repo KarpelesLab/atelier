@@ -52,6 +52,8 @@ What each mode does with each class of tool, when no rule matches the call:
 | Read-only, confined | `read` (in the project), `grep`, `glob`, `ls`, `tree`, `symbols`, `todo`, `skill`, `memory` `read`/`list`, `bash_output`, `bash_kill`, `peers`, `peer_answer`, `peer_lock` | run | run | run | run | run |
 | Read-only, unconfined | `web_fetch`, `web_search`, `read` outside the project, MCP tools their server marks `readOnlyHint: true`, MCP `read_resource` / `get_prompt` | ask | ask | ask | ask | run |
 | Modifying, confined | `write`, `edit`, `multiedit`, `apply_patch`, `notebook_edit`, `node` (its `fs` can write), `memory` `save`/`delete` | **refused** | **refused** | **ask** | run | run |
+| [Brainmaxxing](brain.md) vault, when configured | `brain` `list`/`read` | run | run | run | run | run |
+| Vault changes with automatic Git sync | `brain` `save`/`delete` | **refused** | run | **ask** | run | run |
 | Modifying, unconfined | `bash`, `node` with `network: true` or outside paths, every other MCP tool, `peer_send`, `peer_ask` | **refused** (but see `bash` below) | **refused** | ask | ask | run |
 
 In [delegate mode](workers.md), `vm_test` runs offline, `vm_task` asks

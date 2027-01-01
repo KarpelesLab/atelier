@@ -69,6 +69,10 @@ pub struct Settings {
     /// A spending limit on priced model requests, from the user's file only.
     #[serde(default, skip_serializing_if = "BudgetSettings::is_unset")]
     pub budget: BudgetSettings,
+    /// The user's personal Brainmaxxing vault. A project may never supply
+    /// the repository that receives notes, even after /trust.
+    #[serde(default, skip_serializing_if = "BrainSettings::is_unset")]
+    pub brain: BrainSettings,
     /// Bounds on the pursuit of a `/goal`.
     #[serde(default, skip_serializing_if = "GoalSettings::is_unset")]
     pub goals: GoalSettings,
@@ -107,6 +111,18 @@ pub struct Settings {
     /// How long a session in the background stays when nobody uses it.
     #[serde(default, skip_serializing_if = "SessionSettings::is_unset")]
     pub session: SessionSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrainSettings {
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+impl BrainSettings {
+    fn is_unset(&self) -> bool {
+        self.repo.is_none()
+    }
 }
 
 /// `[plan]`: commands the user vouches for as only reading, on top of the
@@ -892,7 +908,8 @@ impl Settings {
     ///   key — the user's key must not follow a project's choice of
     ///   provider) and `[permissions.reviewer]` (its `policy` path is
     ///   relative to the file it is in). The project's, when it has one.
-    /// - **The user's file only**: `[local]` and `[sandbox] root` — what to
+    /// - **The user's file only**: `[brain]` (where notes are pushed),
+    ///   `[local]` and `[sandbox] root` — what to
     ///   download and run, and what of the host the sandbox guest can read,
     ///   are not a repository's to choose — and `[manager]`: neither is who
     ///   answers tool approvals.
@@ -1012,6 +1029,7 @@ impl Settings {
                 max_background: p.agents.max_background.or(u.agents.max_background),
             },
             local: u.local.clone(),
+            brain: u.brain.clone(),
             manager: u.manager.clone(),
             oxinfer: OxinferSettings {
                 provider: pick(&p.oxinfer.provider, &u.oxinfer.provider),

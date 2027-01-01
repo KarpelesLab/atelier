@@ -1782,7 +1782,8 @@ fn judge_as(
         Decision::Deny => Ruling::Denied,
         _ if mode == Mode::Delegate
             && (req.tool == "task"
-                || (req.mutates && !matches!(req.tool, "vm_task" | "vm_test" | "vm_git"))) =>
+                // The user's opt-in Git vault is independent of the host checkout.
+                || (req.mutates && !matches!(req.tool, "vm_task" | "vm_test" | "vm_git" | "brain"))) =>
         {
             Ruling::Planning
         }
@@ -2420,6 +2421,9 @@ pub fn run_command(args: &[String]) -> Result<()> {
     // The built-in tools know their defaults; anything else (an MCP tool)
     // asks, and counts as able to modify.
     let mut registry = tools::builtin_registry();
+    if tool == "brain" {
+        crate::brain::Brain::install(&Settings::load_user()?, &mut registry, &mut Vec::new())?;
+    }
     if mode == Mode::Delegate {
         crate::workers::register(&mut registry, &crate::config::Backend::OpenAi);
     }

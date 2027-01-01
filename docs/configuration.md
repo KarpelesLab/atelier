@@ -114,6 +114,7 @@ Between the two files (`Settings::layered` in `src/settings.rs`):
 | `[[provider]]`, `[variant.*]` | both | by name; a project's providers once trusted | |
 | `[[price]]` | both | the project's, then yours: the first for a model counts | |
 | `[budget] session` | yours only | | a repository cannot raise your spending limit |
+| [`[brain] repo`](brain.md) | yours only | | only you can choose the Git repository that receives shared notes |
 | `[[lsp]]` | both | by name, the project's first (the first entry listing an extension serves it); started only in a trusted project | a language server runs the project's code, whoever configured it |
 | `[search]` | both | whole table: the project's, when it has one | your key must not follow a project's provider or endpoint; its `url` and `key_env` count once trusted |
 | `[sandbox] enabled`, `memory_mb` | both | per key; the project's `enabled` once trusted | |

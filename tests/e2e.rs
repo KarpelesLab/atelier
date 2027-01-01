@@ -9082,3 +9082,72 @@ fn a_subagents_search_in_the_project_leaves_out_what_the_sessions_rules_name() {
         "{tree}"
     );
 }
+
+#[test]
+fn brain_is_user_only_and_syncs_across_sessions_in_delegate_mode() {
+    let remote = unique_dir("brain");
+    git(&remote, &["init", "--bare", "-q", "-b", "main"]);
+    let project = unique_dir("brain-project");
+    std::fs::write(
+        project.join("atelier.toml"),
+        "[brain]\nrepo = '/ignored.git'\n",
+    )
+    .unwrap();
+    trust_project(&project);
+    let mock = Mock::start(Arc::new(|n| match n {
+        1 | 4 => json_tool_call(
+            "save",
+            "brain",
+            serde_json::json!({
+                "action": "save", "path": "principles/sample.md", "content": "# Original body"
+            }),
+        ),
+        3 => json_tool_call(
+            "read",
+            "brain",
+            serde_json::json!({
+                "action": "read", "path": "principles/sample"
+            }),
+        ),
+        _ => text_response("done"),
+    }));
+    let out = run_print(&mock.base_url(), &project, "no brain");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!tool_names(&request(&mock.body(0))).contains(&"brain".to_string()));
+
+    let config = unique_dir("brain-config");
+    std::fs::create_dir(config.join("atelier")).unwrap();
+    std::fs::write(
+        config.join("atelier/atelier.toml"),
+        format!("[brain]\nrepo = '{}'\n", remote.display()),
+    )
+    .unwrap();
+    let run = |mode: &str, user: &str| {
+        let mut cmd = atelier(&mock.base_url(), &project);
+        cmd.env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", unique_dir(user))
+            .env_remove("ATELIER_APPROVE")
+            .args(["--mode", mode, "--print", "remember"]);
+        let out = finish(cmd, None);
+        assert!(out.status.success(), "{out:?}");
+    };
+    run("delegate", "writer");
+    assert!(
+        mock.body(2).contains("committed and pushed"),
+        "{}",
+        mock.body(2)
+    );
+    run("plan", "reader");
+    let first = request(&mock.body(3));
+    let system = messages_of(&first, "system").join("\n");
+    assert!(system.contains("[[principles/sample]]"), "{system}");
+    assert!(!system.contains("Original body"));
+    assert!(
+        messages_of(&request(&mock.body(4)), "tool")
+            .join("\n")
+            .contains("Original body")
+    );
+    assert!(mock.body(5).contains("plan mode: brain is not available"));
+    assert!(!project.join("brain").exists());
+    assert!(!project.join(".git").exists());
+}

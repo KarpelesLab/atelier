@@ -938,6 +938,11 @@ const COMMANDS: &[(&str, &str, Option<&str>)] = &[
         "List what the agent remembers, or forget one memory",
         Some("forget <name> (optional)"),
     ),
+    (
+        "brain",
+        "Show or sync your Brainmaxxing vault, or start a workflow",
+        Some("sync, reflect, meditate, ruminate, plan or review (optional)"),
+    ),
     ("skills", "List the skills the agent can load", None),
     (
         "agents",

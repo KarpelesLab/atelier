@@ -63,7 +63,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// a hook hands back: both end up in front of a model or a small script.
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Cap on what is kept of a hook's stdout or stderr at all.
-const MAX_CAPTURE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_CAPTURE_BYTES: usize = 1 << 20;
 /// How often a running hook is polled for exit.
 const POLL: Duration = Duration::from_millis(10);
 /// How long to wait for a hook's output pipes to close once it has exited.
@@ -896,8 +896,24 @@ fn run_command(
     cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
-        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
-        .stdin(Stdio::piped())
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+    let (code, stdout, stderr) = run_process(cmd, input, timeout)?;
+    Ok(Finished {
+        code,
+        stdout,
+        stderr,
+        sandbox: None,
+    })
+}
+
+/// Bounded capture for hooks and for non-interactive Git operations. The
+/// caller supplies the executable and arguments, without an implicit shell.
+pub(crate) fn run_process(
+    mut cmd: Command,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String), String> {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a timeout reaches whatever it spawned.
@@ -942,12 +958,7 @@ fn run_command(
     let text = |buf: &Mutex<Vec<u8>>| {
         String::from_utf8_lossy(&buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
     };
-    Ok(Finished {
-        code: status.code(),
-        stdout: text(&stdout),
-        stderr: text(&stderr),
-        sandbox: None,
-    })
+    Ok((status.code(), text(&stdout), text(&stderr)))
 }
 
 /// [`run_command`] in the sandbox's guest, for a project hook while the

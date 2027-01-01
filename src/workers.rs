@@ -47,7 +47,7 @@ fn nixvm() -> Result<PathBuf> {
 pub(crate) fn offered(tool: &dyn Tool) -> bool {
     match tool.name() {
         "task" => false,
-        "vm_task" | "vm_test" | "vm_git" | "memory" => true,
+        "vm_task" | "vm_test" | "vm_git" | "memory" | "brain" => true,
         _ => !tool.mutates(&Value::Null),
     }
 }

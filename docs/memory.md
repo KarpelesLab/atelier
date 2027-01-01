@@ -6,6 +6,10 @@ a fact it couldn't have read from the code still holds the next time you
 start it. Memory is plain Markdown files: you can read, edit or delete them
 like any other file.
 
+For an optional Markdown vault shared across projects and machines, see
+[Brainmaxxing](brain.md). Its Git sync applies only to the separate
+`brain` tool. The notes described here stay local.
+
 ## Where it lives
 
 | Scope | Directory | Holds |

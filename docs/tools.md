@@ -28,6 +28,7 @@ the model verbatim as the tool result.
 | `todo`      | auto     | yes |
 | `ask`       | auto (it only talks to you) | n/a |
 | `memory`    | auto     | to the memory directories (the project's, in its state directory, and the user-global one) |
+| [`brain`](#brain) | auto when configured | to the user's Git-backed Brainmaxxing vault |
 | `skill`     | auto     | to the skill directories (read-only; a skill's files only from inside that skill's directory) |
 | `task`      | auto to start; each call the subagent makes is approved like the agent's own | as the tools the subagent uses |
 | `notebook_edit` | auto | yes |
@@ -969,6 +970,23 @@ Errors the model can act on: an invalid name, a note over 8 KiB, a full
 directory (200 memories), and content that looks like a secret (private-key
 blocks, `sk-…`/`ghp_…`/AWS-style keys, `password=…` and the like) — the save
 is refused. Confined to the memory directories and auto-approved.
+
+## `brain`
+
+Setting [`[brain] repo`](brain.md) in your user file gives coding sessions
+a shared Markdown vault. Paths are relative to `brain/`. The `.md` suffix
+is optional. Read an existing note before replacing or deleting it.
+
+```jsonl
+{"action":"list"}
+{"action":"read","path":"principles/prove-it-works"}
+{"action":"save","path":"principles/small-steps","content":"# Small steps\n- Verify each change separately."}
+{"action":"delete","path":"principles/small-steps"}
+```
+
+Each save replaces the whole note, up to 8 KiB. Saves and deletions
+update the wikilink index and automatically commit and push to Git.
+Use `memory` for notes that should stay local.
 
 ## `skill`
 

@@ -547,6 +547,12 @@ pub const SPECS: &[Spec] = &[
     .both()
     .combined(),
     spec(
+        "brain.repo",
+        Kind::Text,
+        "Private Git repository for Brainmaxxing notes (address hidden)",
+    )
+    .user_only(),
+    spec(
         "local.model",
         Kind::Text,
         "The model `atelier --local` runs on this machine, as `SOURCE[,KEY=VALUE...]` (unset: chosen by what the machine can run)",
@@ -695,6 +701,7 @@ fn redact(key: &str, value: &Value) -> Value {
     let mut value = value.clone();
     let tables = value.as_array_mut().into_iter().flatten();
     match key {
+        "brain.repo" => return Value::String("(configured)".into()),
         // `"Name: Value"` strings: the name stays.
         "mcp_http" => {
             for table in tables {
